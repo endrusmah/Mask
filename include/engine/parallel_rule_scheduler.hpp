@@ -361,6 +361,14 @@ private:
         bool skipFirstAction = false
     ) noexcept;
 
+    /// Graph telemetry for a firing chain: trigger slot stamp + activation count (relaxed atomics).
+    void NoteGraphTriggerFired(
+        const CompiledRuleSnapshot& snap,
+        const CompiledRule& rule,
+        uint64_t tsc,
+        bool stampFirstAction
+    ) noexcept;
+
     void LaunchOnFreeWorker(
         uint32_t ruleIndex,
         uint16_t triggerVk,

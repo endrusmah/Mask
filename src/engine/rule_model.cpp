@@ -1247,7 +1247,7 @@ void SanitizeConditionNode(ConditionNode& node) {
 }
 
 void SanitizeActionNode(ActionNode& node) {
-    if (static_cast<uint8_t>(node.kind) > static_cast<uint8_t>(ActionNodeKind::RunCommand)) {
+    if (static_cast<uint8_t>(node.kind) > static_cast<uint8_t>(ActionNodeKind::StopFlow)) {
         node.kind = ActionNodeKind::Wait;
     }
 
@@ -1339,6 +1339,11 @@ void SanitizeActionNode(ActionNode& node) {
         case ActionNodeKind::WarpToMonitor:
             node.warpToMonitor.monitorIdx = std::clamp<int32_t>(node.warpToMonitor.monitorIdx, 0, 7);
             break;
+        case ActionNodeKind::StopFlow:
+            if (static_cast<uint8_t>(node.stopFlow.scope) > static_cast<uint8_t>(StopScope::AllFlows)) {
+                node.stopFlow.scope = StopScope::ThisRun;
+            }
+            break;
         default:
             break;
     }
@@ -1377,7 +1382,7 @@ void SanitizeRuleChain(RuleChain& rule) {
     if (static_cast<uint8_t>(tr.type) > static_cast<uint8_t>(TriggerType::AlwaysActive)) {
         tr.type = TriggerType::Key;
     }
-    if (static_cast<uint8_t>(tr.mode) > static_cast<uint8_t>(TriggerMode::AlwaysActive)) {
+    if (static_cast<uint8_t>(tr.mode) > static_cast<uint8_t>(TriggerMode::Release)) {
         tr.mode = TriggerMode::Hold;
     }
     if (static_cast<uint8_t>(tr.socdMode) > static_cast<uint8_t>(SocdMode::AbsolutePrimary)) {
