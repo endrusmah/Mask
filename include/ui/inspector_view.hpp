@@ -72,4 +72,7 @@ bool HandleInspectorCmd(EditorServices& svc, const Cmd& cmd, const std::wstring*
 /// Handles Settings* commands. Returns true when handled.
 bool HandleSettingsCmd(EditorServices& svc, const Cmd& cmd, const std::wstring* text);
 
+/// Self-test for the inspector / settings command handlers and titles (no GPU needed).
+[[nodiscard]] bool RunInspectorSelfTest() noexcept;
+
 } // namespace mask::ui
