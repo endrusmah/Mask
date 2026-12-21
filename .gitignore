@@ -33,3 +33,5 @@ sequences*.bin
 triggers*.bin
 remaps*.bin
 settings.bin
+src/provisioner/bin/
+src/provisioner/obj/

@@ -31,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <string_view>
 #include <type_traits>
 
 namespace mask::workflows {
@@ -287,12 +288,51 @@ void CleanupTempFileTriplet(const wchar_t* path) noexcept {
 struct AsyncLaunchSlot {
     std::atomic<bool> inUse{false};
     bool              isCommand{false};
-    wchar_t           text[128]{};
+    wchar_t           text[512]{};
 };
 
 [[nodiscard]] std::array<AsyncLaunchSlot, 16>& GetAsyncLaunchPool() noexcept {
     static std::array<AsyncLaunchSlot, 16> pool{};
     return pool;
+}
+
+[[nodiscard]] uint64_t HashBridgeCommand(
+    uint32_t ruleIndex,
+    uint32_t actionIndex,
+    bool isShellCmd,
+    const wchar_t* text
+) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mixByte = [&h](uint8_t b) noexcept {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    };
+    for (int i = 0; i < 4; ++i) mixByte(static_cast<uint8_t>((ruleIndex >> (i * 8)) & 0xFFU));
+    for (int i = 0; i < 4; ++i) mixByte(static_cast<uint8_t>((actionIndex >> (i * 8)) & 0xFFU));
+    mixByte(isShellCmd ? 1U : 0U);
+    if (text != nullptr) {
+        for (size_t i = 0; text[i] != L'\0' && i < 511U; ++i) {
+            const uint16_t ch = static_cast<uint16_t>(text[i]);
+            mixByte(static_cast<uint8_t>(ch & 0xFFU));
+            mixByte(static_cast<uint8_t>((ch >> 8U) & 0xFFU));
+        }
+    }
+    return (h != 0ULL) ? h : 1ULL;
+}
+
+void CopyUtf8ToWideCapped(std::string_view utf8, wchar_t* dst, size_t dstCap) noexcept {
+    if (dst == nullptr || dstCap == 0U) {
+        return;
+    }
+    dst[0] = L'\0';
+    if (utf8.empty()) {
+        return;
+    }
+    const int n = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), dst, static_cast<int>(dstCap - 1U));
+    if (n > 0) {
+        dst[static_cast<size_t>(n)] = L'\0';
+    }
 }
 
 DWORD WINAPI AsyncLaunchWorker(LPVOID param) noexcept {
@@ -301,7 +341,7 @@ DWORD WINAPI AsyncLaunchWorker(LPVOID param) noexcept {
         return 0;
     }
 
-    wchar_t localText[128]{};
+    wchar_t localText[512]{};
     std::memcpy(localText, slot->text, sizeof(localText));
     localText[std::size(localText) - 1] = L'\0';
     const bool isCmd = slot->isCommand;
@@ -312,7 +352,7 @@ DWORD WINAPI AsyncLaunchWorker(LPVOID param) noexcept {
     }
 
     if (isCmd) {
-        wchar_t cmdLine[160]{};
+        wchar_t cmdLine[544]{};
         if (std::swprintf(cmdLine, std::size(cmdLine), L"cmd.exe /C %ls", localText) > 0) {
             STARTUPINFOW si{};
             si.cb          = sizeof(si);
@@ -355,6 +395,8 @@ ComplexSequenceEngine::ComplexSequenceEngine(
     , configs_(new (std::nothrow) ConfigArray{})
     , workerConfigs_(new (std::nothrow) ConfigArray{}) {
     InitializeSRWLock(&configLock_);
+    InitializeSRWLock(&snapLock_);
+    InitializeSRWLock(&bridgeTrustLock_);
 
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
@@ -375,6 +417,10 @@ ComplexSequenceEngine::ComplexSequenceEngine(
         currentStepIndices_[i].store(0U, std::memory_order_relaxed);
         pendingApprovalDecision_[i].store(kApprovalDecisionNone, std::memory_order_relaxed);
         waitingApprovalTelemetry_[i].store(false, std::memory_order_relaxed);
+    }
+    for (size_t i = 0; i < kMaxBridgeApprovals; ++i) {
+        bridgeApprovalDecision_[i].store(kApprovalDecisionNone, std::memory_order_relaxed);
+        bridgeWaitingTelemetry_[i].store(false, std::memory_order_relaxed);
     }
 
     wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -419,6 +465,13 @@ void ComplexSequenceEngine::Stop() noexcept {
         waitingApprovalTelemetry_[i].store(false, std::memory_order_release);
         pendingApprovalDecision_[i].store(kApprovalDecisionNone, std::memory_order_release);
     }
+    AcquireSRWLockExclusive(&bridgeTrustLock_);
+    for (size_t i = 0; i < kMaxBridgeApprovals; ++i) {
+        bridgeApprovals_[i] = BridgeApprovalSlot{};
+        bridgeApprovalDecision_[i].store(kApprovalDecisionNone, std::memory_order_release);
+        bridgeWaitingTelemetry_[i].store(false, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&bridgeTrustLock_);
 }
 
 void ComplexSequenceEngine::SetPixelSampler(PixelSampleFn pixelSampler) noexcept {
@@ -433,7 +486,66 @@ void ComplexSequenceEngine::SetCommandApprovalCallback(CommandApprovalFn cb) noe
     commandApprovalCb_.store(cb, std::memory_order_release);
 }
 
+void ComplexSequenceEngine::SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holder) noexcept {
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> acquired;
+    uint64_t newGen = 0ULL;
+    if (holder != nullptr) {
+        newGen   = holder->PublishedGeneration();
+        acquired = holder->AcquireSnapshot();
+    }
+    AcquireSRWLockExclusive(&snapLock_);
+    snapshotHolder_ = holder;
+    activeSnapshot_ = std::move(acquired);
+    ReleaseSRWLockExclusive(&snapLock_);
+    cachedSnapshotGen_.store(newGen, std::memory_order_release);
+}
+
+void ComplexSequenceEngine::SetCompiledSnapshot(
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> snapshot
+) noexcept {
+    const uint64_t newGen = snapshot ? snapshot->generation : 0ULL;
+    AcquireSRWLockExclusive(&snapLock_);
+    snapshotHolder_ = nullptr;
+    activeSnapshot_ = std::move(snapshot);
+    ReleaseSRWLockExclusive(&snapLock_);
+    cachedSnapshotGen_.store(newGen, std::memory_order_release);
+}
+
+void ComplexSequenceEngine::SetBridgeNotifyCallback(BridgeNotifyFn cb) noexcept {
+    bridgeNotifyCb_.store(cb, std::memory_order_release);
+}
+
+bool ComplexSequenceEngine::EnqueueCompiledBridgeCommand(
+    const mask::runtime::RuntimeBridgeCommand& cmd
+) noexcept {
+    if (!bridgeCommandQueue_.try_push(cmd)) {
+        return false;
+    }
+    SignalWake();
+    return true;
+}
+
 void ComplexSequenceEngine::ResolveCommandApproval(uint8_t sequenceIndex, bool allowAndTrust) noexcept {
+    if (sequenceIndex >= kBridgeApprovalSlotBase) {
+        const size_t slotIdx = static_cast<size_t>(sequenceIndex - kBridgeApprovalSlotBase);
+        if (slotIdx >= kMaxBridgeApprovals) {
+            return;
+        }
+        if (allowAndTrust) {
+            AcquireSRWLockExclusive(&bridgeTrustLock_);
+            const uint64_t cmdHash = bridgeApprovals_[slotIdx].commandHash;
+            ReleaseSRWLockExclusive(&bridgeTrustLock_);
+            if (cmdHash != 0ULL) {
+                MarkBridgeCommandTrusted(cmdHash);
+            }
+        }
+        bridgeApprovalDecision_[slotIdx].store(
+            allowAndTrust ? kApprovalDecisionAllow : kApprovalDecisionDeny,
+            std::memory_order_release);
+        SignalWake();
+        return;
+    }
+
     if (sequenceIndex >= mask::core::kMaxComplexSequences) {
         return;
     }
@@ -561,10 +673,16 @@ uint16_t ComplexSequenceEngine::GetCurrentStepIndex(size_t index) const noexcept
 }
 
 bool ComplexSequenceEngine::IsSequenceWaitingForApproval(size_t index) const noexcept {
-    if (index >= mask::core::kMaxComplexSequences) {
-        return false;
+    if (index < mask::core::kMaxComplexSequences) {
+        return waitingApprovalTelemetry_[index].load(std::memory_order_acquire);
     }
-    return waitingApprovalTelemetry_[index].load(std::memory_order_acquire);
+    if (index >= kBridgeApprovalSlotBase) {
+        const size_t bIdx = index - kBridgeApprovalSlotBase;
+        if (bIdx < kMaxBridgeApprovals) {
+            return bridgeWaitingTelemetry_[bIdx].load(std::memory_order_acquire);
+        }
+    }
+    return false;
 }
 
 bool ComplexSequenceEngine::RunControlFlowSelfTest() noexcept {
@@ -916,6 +1034,152 @@ bool ComplexSequenceEngine::RunControlFlowSelfTest() noexcept {
         }
     }
 
+    // 7. Schema v3 CompiledBridgeCommand off-hot-path execution + untrusted-import CommandApprovalFn gate
+    {
+        static uint32_t s_bridgePrompts = 0U;
+        static uint8_t  s_bridgeSeqIdx  = 0U;
+        static uint16_t s_bridgeStepIdx = 0U;
+        static bool     s_bridgeIsCmd   = false;
+        static wchar_t  s_bridgeText[512]{};
+
+        s_bridgePrompts = 0U;
+        s_bridgeSeqIdx  = 0U;
+        s_bridgeStepIdx = 0U;
+        s_bridgeIsCmd   = false;
+        s_bridgeText[0] = L'\0';
+
+        CommandApprovalFn bridgeCb = [](
+            uint8_t sequenceIndex,
+            uint16_t stepIndex,
+            bool isShellCommand,
+            const wchar_t* commandText
+        ) noexcept {
+            ++s_bridgePrompts;
+            s_bridgeSeqIdx  = sequenceIndex;
+            s_bridgeStepIdx = stepIndex;
+            s_bridgeIsCmd   = isShellCommand;
+            if (commandText != nullptr) {
+                wcsncpy_s(s_bridgeText, commandText, _TRUNCATE);
+            } else {
+                s_bridgeText[0] = L'\0';
+            }
+        };
+
+        engine.SetCommandApprovalCallback(bridgeCb);
+        engine.testLaunchCount_      = 0U;
+        engine.testLastLaunchWasCmd_ = false;
+        engine.testLastLaunchText_[0] = L'\0';
+
+        mask::rules::RuleProfile prof{};
+        prof.profileId = "bridge_selftest";
+        prof.name      = "Bridge SelfTest";
+
+        auto addBridgeRule = [&](mask::rules::ActionNodeKind kind, const char* text, bool untrusted) {
+            mask::rules::RuleChain rc{};
+            rc.enabled        = true;
+            rc.category       = mask::rules::CategoryHint::Sequence;
+            rc.trigger.vkCode = 'B';
+            mask::rules::ActionNode an{};
+            an.kind                     = kind;
+            an.command.commandText      = text;
+            an.command.untrustedImport  = untrusted;
+            rc.actions.push_back(std::move(an));
+            prof.rules.push_back(std::move(rc));
+        };
+
+        addBridgeRule(mask::rules::ActionNodeKind::RunCommand, "echo bridge_v3_blocked", true);
+        addBridgeRule(mask::rules::ActionNodeKind::LaunchProgram, "calc.exe", true);
+        addBridgeRule(mask::rules::ActionNodeKind::LaunchProgram, "trusted_app.exe", false);
+
+        auto snap = mask::runtime::RuleCompiler::Compile(prof, 9ULL);
+        if (!snap || snap->commands.size() != 3U) {
+            return false;
+        }
+        mask::runtime::CompiledSnapshotHolder holder;
+        holder.PublishSnapshot(snap, state.get());
+        engine.SetSnapshotHolder(&holder);
+
+        auto makeBridgeCmd = [&](uint32_t idx) noexcept -> mask::runtime::RuntimeBridgeCommand {
+            const auto& cc = snap->commands[idx];
+            mask::runtime::RuntimeBridgeCommand cmd{};
+            cmd.kind            = cc.isShellCommand
+                                    ? mask::runtime::RuntimeBridgeKind::RunCommand
+                                    : mask::runtime::RuntimeBridgeKind::LaunchProgram;
+            cmd.untrustedImport = cc.untrustedImport;
+            cmd.ruleIndex       = cc.ruleIndex;
+            cmd.actionIndex     = cc.actionIndex;
+            cmd.resourceIndex   = idx;
+            cmd.snapshotGen     = snap->generation;
+            return cmd;
+        };
+
+        // 7a. Untrusted RunCommand prompts, stays blocked while pending, and denies cleanly
+        if (!engine.EnqueueCompiledBridgeCommand(makeBridgeCmd(0U))) return false;
+        engine.ProcessBridgeCommands();
+        if (s_bridgePrompts != 1U ||
+            s_bridgeSeqIdx < kBridgeApprovalSlotBase ||
+            !s_bridgeIsCmd ||
+            std::wcscmp(s_bridgeText, L"echo bridge_v3_blocked") != 0 ||
+            !engine.IsSequenceWaitingForApproval(s_bridgeSeqIdx) ||
+            engine.testLaunchCount_ != 0U) {
+            return false;
+        }
+        engine.ProcessBridgeCommands();
+        if (s_bridgePrompts != 1U || engine.testLaunchCount_ != 0U) {
+            return false;
+        }
+        engine.ResolveCommandApproval(s_bridgeSeqIdx, false);
+        engine.ProcessBridgeCommands();
+        if (engine.IsSequenceWaitingForApproval(s_bridgeSeqIdx) || engine.testLaunchCount_ != 0U) {
+            return false;
+        }
+
+        // 7b. Untrusted LaunchProgram prompts -> Allow & Trust -> runs + caches trust for subsequent calls
+        if (!engine.EnqueueCompiledBridgeCommand(makeBridgeCmd(1U))) return false;
+        engine.ProcessBridgeCommands();
+        if (s_bridgePrompts != 2U ||
+            s_bridgeIsCmd ||
+            std::wcscmp(s_bridgeText, L"calc.exe") != 0 ||
+            !engine.IsSequenceWaitingForApproval(s_bridgeSeqIdx) ||
+            engine.testLaunchCount_ != 0U) {
+            return false;
+        }
+        engine.ResolveCommandApproval(s_bridgeSeqIdx, true);
+        engine.ProcessBridgeCommands();
+        if (engine.IsSequenceWaitingForApproval(s_bridgeSeqIdx) ||
+            engine.testLaunchCount_ != 1U ||
+            engine.testLastLaunchWasCmd_ ||
+            std::wcscmp(engine.testLastLaunchText_, L"calc.exe") != 0) {
+            return false;
+        }
+
+        // 7c. Re-running the Allow & Trusted command skips prompt and executes immediately
+        if (!engine.EnqueueCompiledBridgeCommand(makeBridgeCmd(1U))) return false;
+        engine.ProcessBridgeCommands();
+        if (s_bridgePrompts != 2U || engine.testLaunchCount_ != 2U) {
+            return false;
+        }
+
+        // 7d. Already-trusted compiled command runs immediately with zero prompt
+        if (!engine.EnqueueCompiledBridgeCommand(makeBridgeCmd(2U))) return false;
+        engine.ProcessBridgeCommands();
+        if (s_bridgePrompts != 2U ||
+            engine.testLaunchCount_ != 3U ||
+            std::wcscmp(engine.testLastLaunchText_, L"trusted_app.exe") != 0) {
+            return false;
+        }
+
+        // 7e. Fail-closed when CommandApprovalFn is nullptr on untrusted import
+        engine.SetCommandApprovalCallback(nullptr);
+        if (!engine.EnqueueCompiledBridgeCommand(makeBridgeCmd(0U))) return false;
+        engine.ProcessBridgeCommands();
+        if (engine.testLaunchCount_ != 3U) {
+            return false;
+        }
+
+        engine.SetSnapshotHolder(nullptr);
+    }
+
     return true;
 }
 
@@ -1216,6 +1480,13 @@ void ComplexSequenceEngine::AbortAllWorker() noexcept {
         runtime_[i].lastSeenToggleEdges = toggleEdgeCounts_[i].load(std::memory_order_acquire);
     }
     activeSequenceBitmask_.store(0U, std::memory_order_release);
+    AcquireSRWLockExclusive(&bridgeTrustLock_);
+    for (size_t i = 0; i < kMaxBridgeApprovals; ++i) {
+        bridgeApprovals_[i] = BridgeApprovalSlot{};
+        bridgeApprovalDecision_[i].store(kApprovalDecisionNone, std::memory_order_release);
+        bridgeWaitingTelemetry_[i].store(false, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&bridgeTrustLock_);
 }
 
 void ComplexSequenceEngine::StartSequenceSlot(size_t index, bool manualOneShot) noexcept {
@@ -1273,15 +1544,14 @@ void ComplexSequenceEngine::SyncDirtyConfigs() noexcept {
     }
 }
 
-void ComplexSequenceEngine::DispatchAsyncLaunch(const wchar_t text[128], bool isCommand) noexcept {
-    if (text[0] == L'\0') {
+void ComplexSequenceEngine::DispatchAsyncLaunch(const wchar_t* text, bool isCommand) noexcept {
+    if (text == nullptr || text[0] == L'\0') {
         return;
     }
     if (dryRunLaunchesForTest_) {
         ++testLaunchCount_;
         testLastLaunchWasCmd_ = isCommand;
-        std::memcpy(testLastLaunchText_, text, sizeof(testLastLaunchText_));
-        testLastLaunchText_[std::size(testLastLaunchText_) - 1] = L'\0';
+        wcsncpy_s(testLastLaunchText_, std::size(testLastLaunchText_), text, _TRUNCATE);
         return;
     }
     auto& pool = GetAsyncLaunchPool();
@@ -1289,12 +1559,174 @@ void ComplexSequenceEngine::DispatchAsyncLaunch(const wchar_t text[128], bool is
         bool expected = false;
         if (pool[i].inUse.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             pool[i].isCommand = isCommand;
-            std::memcpy(pool[i].text, text, sizeof(pool[i].text));
-            pool[i].text[std::size(pool[i].text) - 1] = L'\0';
+            wcsncpy_s(pool[i].text, std::size(pool[i].text), text, _TRUNCATE);
             if (QueueUserWorkItem(&AsyncLaunchWorker, &pool[i], WT_EXECUTEDEFAULT) == FALSE) {
                 pool[i].inUse.store(false, std::memory_order_release);
             }
             return;
+        }
+    }
+}
+
+std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> ComplexSequenceEngine::AcquireActiveSnapshot() noexcept {
+    mask::runtime::CompiledSnapshotHolder* holder = nullptr;
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> copy;
+    AcquireSRWLockShared(&snapLock_);
+    holder = snapshotHolder_;
+    copy   = activeSnapshot_;
+    ReleaseSRWLockShared(&snapLock_);
+
+    if (holder != nullptr) {
+        const uint64_t pubGen = holder->PublishedGeneration();
+        if (pubGen != cachedSnapshotGen_.load(std::memory_order_acquire)) {
+            auto acquired = holder->AcquireSnapshot();
+            AcquireSRWLockExclusive(&snapLock_);
+            if (snapshotHolder_ == holder) {
+                activeSnapshot_ = acquired;
+                copy            = std::move(acquired);
+                cachedSnapshotGen_.store(pubGen, std::memory_order_release);
+            }
+            ReleaseSRWLockExclusive(&snapLock_);
+        }
+    }
+    return copy;
+}
+
+bool ComplexSequenceEngine::IsBridgeCommandTrusted(uint64_t cmdHash) const noexcept {
+    if (cmdHash == 0ULL) {
+        return false;
+    }
+    bool found = false;
+    AcquireSRWLockShared(&bridgeTrustLock_);
+    for (const uint64_t h : trustedBridgeHashes_) {
+        if (h == cmdHash) {
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&bridgeTrustLock_);
+    return found;
+}
+
+void ComplexSequenceEngine::MarkBridgeCommandTrusted(uint64_t cmdHash) noexcept {
+    if (cmdHash == 0ULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&bridgeTrustLock_);
+    for (const uint64_t h : trustedBridgeHashes_) {
+        if (h == cmdHash) {
+            ReleaseSRWLockExclusive(&bridgeTrustLock_);
+            return;
+        }
+    }
+    trustedBridgeHashes_[trustedBridgeWriteIdx_ % kMaxTrustedBridgeCommands] = cmdHash;
+    trustedBridgeWriteIdx_ = (trustedBridgeWriteIdx_ + 1U) % kMaxTrustedBridgeCommands;
+    ReleaseSRWLockExclusive(&bridgeTrustLock_);
+}
+
+void ComplexSequenceEngine::ProcessBridgeCommands() noexcept {
+    // 1. Resolve any completed CommandApprovalFn user decisions for queued compiled commands.
+    for (size_t i = 0U; i < kMaxBridgeApprovals; ++i) {
+        const uint8_t dec = bridgeApprovalDecision_[i].load(std::memory_order_acquire);
+        if (dec == kApprovalDecisionNone) {
+            continue;
+        }
+        bool shouldLaunch  = false;
+        bool isShell       = false;
+        wchar_t localCmd[512]{};
+
+        AcquireSRWLockExclusive(&bridgeTrustLock_);
+        auto& slot = bridgeApprovals_[i];
+        if (slot.active) {
+            if (dec == kApprovalDecisionAllow) {
+                shouldLaunch = true;
+                isShell      = slot.isShellCommand;
+                wcsncpy_s(localCmd, std::size(localCmd), slot.commandText, _TRUNCATE);
+            }
+            slot = BridgeApprovalSlot{};
+        }
+        bridgeApprovalDecision_[i].store(kApprovalDecisionNone, std::memory_order_release);
+        bridgeWaitingTelemetry_[i].store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&bridgeTrustLock_);
+
+        if (shouldLaunch && localCmd[0] != L'\0') {
+            DispatchAsyncLaunch(localCmd, isShell);
+        }
+    }
+
+    // 2. Drain lock-free RuntimeBridgeCommand queue without blocking MacroRuntime real-time thread.
+    mask::runtime::RuntimeBridgeCommand cmd{};
+    while (bridgeCommandQueue_.try_pop(cmd)) {
+        const auto snap = AcquireActiveSnapshot();
+
+        if (cmd.kind == mask::runtime::RuntimeBridgeKind::LaunchProgram ||
+            cmd.kind == mask::runtime::RuntimeBridgeKind::RunCommand) {
+            if (!snap || cmd.resourceIndex >= snap->commands.size()) {
+                continue;
+            }
+            const auto& cc = snap->commands[cmd.resourceIndex];
+            if (cmd.snapshotGen != 0ULL && snap->generation != cmd.snapshotGen &&
+                (cc.ruleIndex != cmd.ruleIndex || cc.actionIndex != cmd.actionIndex)) {
+                continue;
+            }
+
+            const std::string_view cmdUtf8 = snap->GetString(cc.commandTextRef);
+            wchar_t wCmd[512]{};
+            CopyUtf8ToWideCapped(cmdUtf8, wCmd, std::size(wCmd));
+            if (wCmd[0] == L'\0') {
+                continue;
+            }
+
+            const bool untrusted = cmd.untrustedImport || cc.untrustedImport;
+            const uint64_t cmdHash = HashBridgeCommand(
+                cmd.ruleIndex, cmd.actionIndex, cc.isShellCommand, wCmd);
+
+            if (untrusted && !IsBridgeCommandTrusted(cmdHash)) {
+                const CommandApprovalFn cb = commandApprovalCb_.load(std::memory_order_acquire);
+                if (cb == nullptr) {
+                    // Fail closed when untrusted import has no approval handler registered.
+                    continue;
+                }
+
+                uint8_t approvalSlotId = 0xFFU;
+                const uint16_t stepIdx = static_cast<uint16_t>(cmd.actionIndex & 0xFFFFU);
+                AcquireSRWLockExclusive(&bridgeTrustLock_);
+                for (size_t k = 0U; k < kMaxBridgeApprovals; ++k) {
+                    if (!bridgeApprovals_[k].active) {
+                        auto& slot          = bridgeApprovals_[k];
+                        slot.active         = true;
+                        slot.isShellCommand = cc.isShellCommand;
+                        slot.commandHash    = cmdHash;
+                        slot.stepIndex      = stepIdx;
+                        wcsncpy_s(slot.commandText, std::size(slot.commandText), wCmd, _TRUNCATE);
+                        bridgeApprovalDecision_[k].store(kApprovalDecisionNone, std::memory_order_release);
+                        bridgeWaitingTelemetry_[k].store(true, std::memory_order_release);
+                        approvalSlotId = static_cast<uint8_t>(kBridgeApprovalSlotBase + k);
+                        break;
+                    }
+                }
+                ReleaseSRWLockExclusive(&bridgeTrustLock_);
+
+                if (approvalSlotId != 0xFFU) {
+                    cb(approvalSlotId, stepIdx, cc.isShellCommand, wCmd);
+                }
+            } else {
+                DispatchAsyncLaunch(wCmd, cc.isShellCommand);
+            }
+            continue;
+        }
+
+        if (const BridgeNotifyFn notify = bridgeNotifyCb_.load(std::memory_order_acquire)) {
+            char resolvedBuf[128]{};
+            if (snap && !cmd.profileIdRef.Empty()) {
+                const std::string_view sv = snap->GetString(cmd.profileIdRef);
+                const size_t n = std::min(sv.size(), sizeof(resolvedBuf) - 1U);
+                if (n > 0U) {
+                    std::memcpy(resolvedBuf, sv.data(), n);
+                }
+                resolvedBuf[n] = '\0';
+            }
+            notify(cmd, resolvedBuf);
         }
     }
 }
@@ -1843,6 +2275,7 @@ void ComplexSequenceEngine::WorkerLoop() noexcept {
     while (!stopRequested_.load(std::memory_order_acquire)) {
         SyncDirtyConfigs();
         ProcessPendingTriggers();
+        ProcessBridgeCommands();
 
         if (stopRequested_.load(std::memory_order_acquire)) {
             break;

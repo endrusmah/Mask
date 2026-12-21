@@ -3,65 +3,72 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstdio>
-#include <iterator>
 
 namespace mask::app {
 
 void App::ApplyWin11Chrome(HWND hwnd) noexcept {
-    if (hwnd == nullptr) return;
-    const BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-    const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
-    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-    const COLORREF caption = RGB(0x03, 0x07, 0x12);
-    const COLORREF border  = RGB(0x15, 0x36, 0x5C);
-    const COLORREF text    = RGB(0xE2, 0xF1, 0xFF);
-    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
-    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
-    DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text, sizeof(text));
+    if (hwnd == nullptr) {
+        return;
+    }
+    const BOOL darkMode = TRUE;
+    (void)DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+
+    const DWORD cornerPref = 2U; /* DWMWCP_ROUND */
+    (void)DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
+
+    const COLORREF borderClr = RGB(0x28, 0x31, 0x45);
+    (void)DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &borderClr, sizeof(borderClr));
+
+    const COLORREF captionClr = RGB(0x09, 0x0C, 0x14);
+    (void)DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionClr, sizeof(captionClr));
+
+    // Extend 1px at top so Win11 DWM keeps borderless drop-shadow & crisp frame
+    const MARGINS shadow{0, 0, 1, 0};
+    (void)DwmExtendFrameIntoClientArea(hwnd, &shadow);
+    SetWindowPos(
+        hwnd,
+        nullptr,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    );
 }
 
 void App::ApplyAlwaysOnTop(HWND hwnd) noexcept {
-    if (hwnd == nullptr) return;
-    const HWND insertAfter = model_.settings.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST;
-    SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hwnd == nullptr) {
+        return;
+    }
+    SetWindowPos(
+        hwnd,
+        model_.settings.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    );
 }
 
 void App::RefreshAppIcons(HWND hwnd) noexcept {
-    const UINT rawDpi = (hwnd != nullptr && IsWindow(hwnd)) ? GetDpiForWindow(hwnd) : GetDpiForSystem();
-    const UINT dpi = (rawDpi > 0U) ? rawDpi : 96U;
+    DestroyAppIcons();
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
-    const int cxBig   = GetSystemMetricsForDpi(SM_CXICON, dpi);
-    const int cyBig   = GetSystemMetricsForDpi(SM_CYICON, dpi);
-    const int cxSmall = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-    const int cySmall = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+    const int cxLarge = (std::max)(32, GetSystemMetrics(SM_CXICON));
+    const int cyLarge = (std::max)(32, GetSystemMetrics(SM_CYICON));
+    const int cxSmall = (std::max)(16, GetSystemMetrics(SM_CXSMICON));
+    const int cySmall = (std::max)(16, GetSystemMetrics(SM_CYSMICON));
 
-    HICON newLarge = static_cast<HICON>(LoadImageW(
-        hInst, MAKEINTRESOURCEW(IDI_MASK_ICON), IMAGE_ICON, cxBig, cyBig, LR_DEFAULTCOLOR));
-    HICON newSmall = static_cast<HICON>(LoadImageW(
-        hInst, MAKEINTRESOURCEW(IDI_MASK_ICON), IMAGE_ICON, cxSmall, cySmall, LR_DEFAULTCOLOR));
+    iconLarge_ = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(IDI_MASK_ICON), IMAGE_ICON, cxLarge, cyLarge, LR_DEFAULTCOLOR
+    ));
+    iconSmall_ = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(IDI_MASK_ICON), IMAGE_ICON, cxSmall, cySmall, LR_DEFAULTCOLOR
+    ));
 
-    if (newLarge != nullptr) {
-        if (hwnd != nullptr) {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(newLarge));
-        }
+    if (hwnd != nullptr) {
         if (iconLarge_ != nullptr) {
-            DestroyIcon(iconLarge_);
-        }
-        iconLarge_ = newLarge;
-    }
-    if (newSmall != nullptr) {
-        if (hwnd != nullptr) {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(newSmall));
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconLarge_));
         }
         if (iconSmall_ != nullptr) {
-            DestroyIcon(iconSmall_);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
         }
-        iconSmall_ = newSmall;
-    }
-    if (hwnd != nullptr) {
-        UpdateTrayTooltip(hwnd);
     }
 }
 
@@ -77,24 +84,38 @@ void App::DestroyAppIcons() noexcept {
 }
 
 void App::UpdateTrayTooltip(HWND hwnd) noexcept {
-    if (!trayAdded_ || hwnd == nullptr) return;
+    if (!trayAdded_ || hwnd == nullptr) {
+        return;
+    }
     NOTIFYICONDATAW nid{};
-    nid.cbSize        = sizeof(nid);
-    nid.hWnd          = hwnd;
-    nid.uID           = kTrayIconId;
-    nid.uFlags        = NIF_ICON | NIF_TIP;
-    nid.hIcon         = (iconSmall_ != nullptr) ? iconSmall_ : iconLarge_;
-    const bool paused = sharedState_.automationPaused.load(std::memory_order_relaxed);
-    std::swprintf(nid.szTip, std::size(nid.szTip), L"Mask \u2014 %ls (Bank %u)",
-                  paused ? L"Paused" : L"Active",
-                  static_cast<unsigned>(model_.settings.activeProfileBank + 1U));
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    nid.cbSize           = sizeof(nid);
+    nid.hWnd             = hwnd;
+    nid.uID              = kTrayIconId;
+    nid.uFlags           = NIF_TIP;
+
+    const std::wstring profName = mask::rules::Utf8ToWide(model_.EditableTargetProfile().name);
+    const bool paused = sharedState_.automationPaused.load(std::memory_order_acquire);
+    const bool sim    = sharedState_.simulateOnly.load(std::memory_order_acquire);
+
+    const wchar_t* stateLabel = paused ? L"Paused" : L"Active";
+    if (sim && paused) {
+        stateLabel = L"SIM | Paused";
+    } else if (sim) {
+        stateLabel = L"SIM | Active";
+    }
+
+    swprintf_s(
+        nid.szTip,
+        L"Mask \u2014 %.*ls [%ls]",
+        48,
+        profName.empty() ? L"Default" : profName.c_str(),
+        stateLabel
+    );
+    (void)Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 void App::AddTrayIcon(HWND hwnd) noexcept {
-    if (hwnd == nullptr) return;
-    if (trayAdded_) {
-        UpdateTrayTooltip(hwnd);
+    if (trayAdded_ || hwnd == nullptr) {
         return;
     }
     NOTIFYICONDATAW nid{};
@@ -103,28 +124,32 @@ void App::AddTrayIcon(HWND hwnd) noexcept {
     nid.uID              = kTrayIconId;
     nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY_ICON;
-    nid.hIcon            = (iconSmall_ != nullptr) ? iconSmall_ : iconLarge_;
-    wcscpy_s(nid.szTip, L"Mask \u2014 Active");
+    nid.hIcon            = (iconSmall_ != nullptr) ? iconSmall_ : LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"Mask");
+
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        (void)Shell_NotifyIconW(NIM_SETVERSION, &nid);
         trayAdded_ = true;
         UpdateTrayTooltip(hwnd);
     }
 }
 
 void App::RemoveTrayIcon(HWND hwnd) noexcept {
-    if (!trayAdded_) return;
+    if (!trayAdded_ || hwnd == nullptr) {
+        return;
+    }
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd   = hwnd;
     nid.uID    = kTrayIconId;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    (void)Shell_NotifyIconW(NIM_DELETE, &nid);
     trayAdded_ = false;
 }
 
 void App::StartTrimTimerIfEnabled(HWND hwnd) noexcept {
     if (hwnd != nullptr && model_.settings.trimMemoryWhenMinimized && !trimTimerActive_) {
-        SetTimer(hwnd, kTrimMemTimerId, kTrimMemDelayMs, nullptr);
-        trimTimerActive_ = true;
+        trimTimerActive_ = (SetTimer(hwnd, kTrimMemTimerId, kTrimMemDelayMs, nullptr) != 0);
     }
 }
 
@@ -136,53 +161,92 @@ void App::CancelTrimTimer(HWND hwnd) noexcept {
 }
 
 void App::HideToTray(HWND hwnd) noexcept {
-    if (hwnd == nullptr) return;
+    if (hwnd == nullptr) {
+        return;
+    }
     AddTrayIcon(hwnd);
+    UpdateTrayTooltip(hwnd);
     hiddenToTray_  = true;
     windowFocused_ = false;
-    animator_.SetCursorPosition(animator_.cursorX.value, animator_.cursorY.value, false, true);
-    animator_.OnPointerUp();
-    animator_.appOpen.Snap(animator_.appOpen.target);
-    animator_.viewTransition.Snap(animator_.viewTransition.target);
-    animator_.SnapAll();
-    ShowWindow(hwnd, SW_HIDE);
+
+    if (animTimerActive_) {
+        KillTimer(hwnd, kAnimTimerId);
+        animTimerActive_ = false;
+    }
     renderer_.TrimGpu();
-    UpdateUiTimerCadence(hwnd);
+    ShowWindow(hwnd, SW_HIDE);
     StartTrimTimerIfEnabled(hwnd);
+    UpdateUiTimerCadence(hwnd);
+    UpdateTriggerPreviewState(hwnd);
 }
 
 void App::RestoreFromTray(HWND hwnd) noexcept {
-    if (hwnd == nullptr) return;
+    if (hwnd == nullptr) {
+        return;
+    }
     CancelTrimTimer(hwnd);
-    hiddenToTray_       = false;
-    windowFocused_      = true;
-    settingsTabSnapped_ = false;
-    sidebarIndSnapped_  = false;
-    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    hiddenToTray_ = false;
+    if (IsIconic(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
     SetForegroundWindow(hwnd);
+    if (!model_.settings.minimizeToTray) {
+        RemoveTrayIcon(hwnd);
+    }
+    windowFocused_ = true;
     UpdateUiTimerCadence(hwnd);
+    EnsureAnimTimer(hwnd);
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void App::ShowTrayContextMenu(HWND hwnd) noexcept {
-    if (hwnd == nullptr) return;
+    if (hwnd == nullptr) {
+        return;
+    }
     HMENU menu = CreatePopupMenu();
-    if (menu == nullptr) return;
+    if (menu == nullptr) {
+        return;
+    }
     const bool paused = sharedState_.automationPaused.load(std::memory_order_acquire);
     AppendMenuW(menu, MF_STRING, kTrayCmdOpen, L"Open Mask");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kTrayCmdPause, paused ? L"Resume" : L"Pause");
-    AppendMenuW(menu, MF_STRING, kTrayCmdStopAll, L"Stop All");
+    AppendMenuW(menu, MF_STRING, kTrayCmdPause, paused ? L"Resume Engine" : L"Pause Engine");
+    AppendMenuW(menu, MF_STRING, kTrayCmdStopAll, L"Stop All Rules");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
-    SetMenuDefaultItem(menu, kTrayCmdOpen, FALSE);
 
     POINT pt{};
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+    const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        nullptr
+    ));
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+
+    switch (cmd) {
+        case kTrayCmdOpen:
+            RestoreFromTray(hwnd);
+            break;
+        case kTrayCmdPause:
+            CmdTogglePause(hwnd, UiAction{}, false, false);
+            break;
+        case kTrayCmdStopAll:
+            CmdStopAll(hwnd, UiAction{}, false, false);
+            break;
+        case kTrayCmdExit:
+            DestroyWindow(hwnd);
+            break;
+        default:
+            break;
+    }
 }
 
 } // namespace mask::app

@@ -1,1828 +1,1623 @@
 #include "app_model.hpp"
-#include "profile_json.hpp"
+#include "profile_json_v3.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <cwchar>
-#include <iterator>
-#include <limits>
+#include <cwctype>
 #include <memory>
-#include <new>
+#include <shlobj.h>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace mask::app {
 
-namespace {
-
-[[nodiscard]] inline bool RawBool(const bool& b) noexcept {
-    uint8_t raw = 0U;
-    std::memcpy(&raw, &b, 1U);
-    return raw != 0U;
-}
-
-[[nodiscard]] inline uint8_t NormalizeAutoclickerMode(uint8_t mode) noexcept {
-    if (mode < static_cast<uint8_t>(kModeCount)) {
-        return mode;
-    }
-    return static_cast<uint8_t>(MacroMode::HoldToLoop);
-}
-
-} // namespace
-
 // =====================================================================================
-//  Names & Step / Remap / Trigger Descriptions
+//  Key Naming Helper (`NameOf`)
 // =====================================================================================
 
 KeyName NameOf(uint16_t vk) noexcept {
     KeyName out{};
-    const wchar_t* fixed = nullptr;
-    switch (vk & 0xFFU) {
-        case 0:                         fixed = L"Not set"; break;
-        case mask::core::kVkWheelUp:    fixed = L"Scroll up"; break;
-        case mask::core::kVkWheelDown:  fixed = L"Scroll down"; break;
-        case VK_LBUTTON:                fixed = L"Left click"; break;
-        case VK_RBUTTON:                fixed = L"Right click"; break;
-        case VK_MBUTTON:                fixed = L"Middle click"; break;
-        case VK_XBUTTON1:               fixed = L"Mouse 4"; break;
-        case VK_XBUTTON2:               fixed = L"Mouse 5"; break;
-        case VK_BACK:                   fixed = L"Backspace"; break;
-        case VK_TAB:                    fixed = L"Tab"; break;
-        case VK_RETURN:                 fixed = L"Enter"; break;
-        case VK_SHIFT:                  fixed = L"Shift"; break;
-        case VK_CONTROL:                fixed = L"Ctrl"; break;
-        case VK_MENU:                   fixed = L"Alt"; break;
-        case VK_PAUSE:                  fixed = L"Pause"; break;
-        case VK_CAPITAL:                fixed = L"Caps Lock"; break;
-        case VK_ESCAPE:                 fixed = L"Esc"; break;
-        case VK_SPACE:                  fixed = L"Space"; break;
-        case VK_PRIOR:                  fixed = L"Page Up"; break;
-        case VK_NEXT:                   fixed = L"Page Down"; break;
-        case VK_END:                    fixed = L"End"; break;
-        case VK_HOME:                   fixed = L"Home"; break;
-        case VK_LEFT:                   fixed = L"Left arrow"; break;
-        case VK_UP:                     fixed = L"Up arrow"; break;
-        case VK_RIGHT:                  fixed = L"Right arrow"; break;
-        case VK_DOWN:                   fixed = L"Down arrow"; break;
-        case VK_SNAPSHOT:               fixed = L"Print Screen"; break;
-        case VK_INSERT:                 fixed = L"Insert"; break;
-        case VK_DELETE:                 fixed = L"Delete"; break;
-        case VK_LWIN:                   fixed = L"Left Win"; break;
-        case VK_RWIN:                   fixed = L"Right Win"; break;
-        case VK_APPS:                   fixed = L"Menu"; break;
-        case VK_MULTIPLY:               fixed = L"Num *"; break;
-        case VK_ADD:                    fixed = L"Num +"; break;
-        case VK_SUBTRACT:               fixed = L"Num -"; break;
-        case VK_DECIMAL:                fixed = L"Num ."; break;
-        case VK_DIVIDE:                 fixed = L"Num /"; break;
-        case VK_NUMLOCK:                fixed = L"Num Lock"; break;
-        case VK_SCROLL:                 fixed = L"Scroll Lock"; break;
-        case VK_LSHIFT:                 fixed = L"Left Shift"; break;
-        case VK_RSHIFT:                 fixed = L"Right Shift"; break;
-        case VK_LCONTROL:               fixed = L"Left Ctrl"; break;
-        case VK_RCONTROL:               fixed = L"Right Ctrl"; break;
-        case VK_LMENU:                  fixed = L"Left Alt"; break;
-        case VK_RMENU:                  fixed = L"Right Alt"; break;
-        case VK_OEM_1:                  fixed = L";"; break;
-        case VK_OEM_PLUS:               fixed = L"="; break;
-        case VK_OEM_COMMA:              fixed = L","; break;
-        case VK_OEM_MINUS:              fixed = L"-"; break;
-        case VK_OEM_PERIOD:             fixed = L"."; break;
-        case VK_OEM_2:                  fixed = L"/"; break;
-        case VK_OEM_3:                  fixed = L"`"; break;
-        case VK_OEM_4:                  fixed = L"["; break;
-        case VK_OEM_5:                  fixed = L"\\"; break;
-        case VK_OEM_6:                  fixed = L"]"; break;
-        case VK_OEM_7:                  fixed = L"'"; break;
-        default: break;
-    }
-    if (fixed != nullptr) {
-        wcscpy_s(out.text, fixed);
+    auto set = [&](const wchar_t* s) noexcept {
+        if (s != nullptr) {
+            wcsncpy_s(out.text, s, _TRUNCATE);
+        }
+    };
+
+    if (vk == 0U) {
+        set(L"Unbound");
         return out;
     }
-    const unsigned c = vk & 0xFFU;
-    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) {
-        out.text[0] = static_cast<wchar_t>(c);
-    } else if (c >= VK_F1 && c <= VK_F24) {
-        std::swprintf(out.text, std::size(out.text), L"F%u", c - VK_F1 + 1U);
-    } else if (c >= VK_NUMPAD0 && c <= VK_NUMPAD9) {
-        std::swprintf(out.text, std::size(out.text), L"Num %u", c - VK_NUMPAD0);
-    } else {
-        std::swprintf(out.text, std::size(out.text), L"Key 0x%02X", c);
+
+    switch (vk) {
+        case VK_LBUTTON:   set(L"LMB");       return out;
+        case VK_RBUTTON:   set(L"RMB");       return out;
+        case VK_MBUTTON:   set(L"MMB");       return out;
+        case VK_XBUTTON1:  set(L"M4");        return out;
+        case VK_XBUTTON2:  set(L"M5");        return out;
+        case VK_BACK:      set(L"Backspace"); return out;
+        case VK_TAB:       set(L"Tab");       return out;
+        case VK_RETURN:    set(L"Enter");     return out;
+        case VK_SHIFT:     set(L"Shift");     return out;
+        case VK_LSHIFT:    set(L"LShift");    return out;
+        case VK_RSHIFT:    set(L"RShift");    return out;
+        case VK_CONTROL:   set(L"Ctrl");      return out;
+        case VK_LCONTROL:  set(L"LCtrl");     return out;
+        case VK_RCONTROL:  set(L"RCtrl");     return out;
+        case VK_MENU:      set(L"Alt");       return out;
+        case VK_LMENU:     set(L"LAlt");      return out;
+        case VK_RMENU:     set(L"RAlt");      return out;
+        case VK_PAUSE:     set(L"Pause");     return out;
+        case VK_CAPITAL:   set(L"CapsLock");  return out;
+        case VK_ESCAPE:    set(L"Esc");       return out;
+        case VK_SPACE:     set(L"Space");     return out;
+        case VK_PRIOR:     set(L"PgUp");      return out;
+        case VK_NEXT:      set(L"PgDn");      return out;
+        case VK_END:       set(L"End");       return out;
+        case VK_HOME:      set(L"Home");      return out;
+        case VK_LEFT:      set(L"Left");      return out;
+        case VK_UP:        set(L"Up");        return out;
+        case VK_RIGHT:     set(L"Right");     return out;
+        case VK_DOWN:      set(L"Down");      return out;
+        case VK_SNAPSHOT:  set(L"PrtSc");     return out;
+        case VK_INSERT:    set(L"Insert");    return out;
+        case VK_DELETE:    set(L"Delete");    return out;
+        case VK_LWIN:      set(L"LWin");      return out;
+        case VK_RWIN:      set(L"RWin");      return out;
+        case VK_APPS:      set(L"Menu");      return out;
+        case VK_NUMLOCK:   set(L"NumLock");   return out;
+        case VK_SCROLL:    set(L"ScrLk");     return out;
+        case VK_MULTIPLY:  set(L"Num *");     return out;
+        case VK_ADD:       set(L"Num +");     return out;
+        case VK_SUBTRACT:  set(L"Num -");     return out;
+        case VK_DECIMAL:   set(L"Num .");     return out;
+        case VK_DIVIDE:    set(L"Num /");     return out;
+        case VK_OEM_1:     set(L";");         return out;
+        case VK_OEM_PLUS:  set(L"=");         return out;
+        case VK_OEM_COMMA: set(L",");         return out;
+        case VK_OEM_MINUS: set(L"-");         return out;
+        case VK_OEM_PERIOD:set(L".");         return out;
+        case VK_OEM_2:     set(L"/");         return out;
+        case VK_OEM_3:     set(L"`");         return out;
+        case VK_OEM_4:     set(L"[");         return out;
+        case VK_OEM_5:     set(L"\\");        return out;
+        case VK_OEM_6:     set(L"]");         return out;
+        case VK_OEM_7:     set(L"'");         return out;
+        default: break;
     }
+
+    if (vk >= '0' && vk <= '9') {
+        out.text[0] = static_cast<wchar_t>(vk);
+        out.text[1] = L'\0';
+        return out;
+    }
+    if (vk >= 'A' && vk <= 'Z') {
+        out.text[0] = static_cast<wchar_t>(vk);
+        out.text[1] = L'\0';
+        return out;
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        swprintf_s(out.text, L"F%u", static_cast<unsigned>(vk - VK_F1 + 1U));
+        return out;
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        swprintf_s(out.text, L"Num %u", static_cast<unsigned>(vk - VK_NUMPAD0));
+        return out;
+    }
+
+    const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    if (scan != 0U) {
+        LONG lParam = static_cast<LONG>(scan << 16U);
+        if (vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_PRIOR || vk == VK_NEXT ||
+            vk == VK_END || vk == VK_HOME || vk == VK_LEFT || vk == VK_UP ||
+            vk == VK_RIGHT || vk == VK_DOWN || vk == VK_INSERT || vk == VK_DELETE) {
+            lParam |= (1L << 24);
+        }
+        wchar_t buf[32]{};
+        if (GetKeyNameTextW(lParam, buf, static_cast<int>(std::size(buf))) > 0) {
+            wcsncpy_s(out.text, buf, _TRUNCATE);
+            return out;
+        }
+    }
+
+    swprintf_s(out.text, L"VK 0x%02X", static_cast<unsigned>(vk));
     return out;
 }
 
-const wchar_t* ModeName(int mode) noexcept {
-    switch (static_cast<MacroMode>(mode)) {
-        case MacroMode::HoldToLoop:         return L"Hold";
-        case MacroMode::InfiniteToggleLoop: return L"Toggle";
-        case MacroMode::RepeatNTimes:       return L"Burst";
-        default:                            return L"Hold";
-    }
-}
-
-const wchar_t* ModeDescription(int mode) noexcept {
-    switch (static_cast<MacroMode>(mode)) {
-        case MacroMode::HoldToLoop:         return L"Clicks repeatedly for as long as the trigger is held down.";
-        case MacroMode::InfiniteToggleLoop: return L"Press the trigger to start clicking. Press it again to stop.";
-        case MacroMode::RepeatNTimes:       return L"Press the trigger once to burst a set number of clicks.";
-        default:                            return L"Clicks repeatedly for as long as the trigger is held down.";
-    }
-}
-
-bool IsTimedMode(int mode) noexcept {
-    return mode >= 0 && mode < kModeCount;
-}
-
-const wchar_t* StepKindName(ComplexStepKind kind) noexcept {
-    switch (kind) {
-        case ComplexStepKind::KeyClick:      return L"Click key";
-        case ComplexStepKind::KeyDown:       return L"Hold key";
-        case ComplexStepKind::KeyUp:         return L"Release key";
-        case ComplexStepKind::MouseMoveRel:  return L"Move mouse";
-        case ComplexStepKind::MouseMoveAbs:  return L"Move to spot";
-        case ComplexStepKind::MouseScroll:   return L"Scroll wheel";
-        case ComplexStepKind::WaitMs:        return L"Wait";
-        case ComplexStepKind::WaitForColor:  return L"Wait for color";
-        case ComplexStepKind::LoopStart:     return L"Start loop";
-        case ComplexStepKind::LoopEnd:       return L"End loop";
-        case ComplexStepKind::LaunchProgram: return L"Open app";
-        case ComplexStepKind::RunCommand:    return L"Run command";
-        case ComplexStepKind::SetLayer:      return L"Switch layer";
-        case ComplexStepKind::ToggleMacro:   return L"Toggle clicker";
-        case ComplexStepKind::IfCheck:       return L"If check";
-        case ComplexStepKind::ElseBranch:    return L"Else";
-        case ComplexStepKind::EndIf:         return L"End if";
-        default:                             return L"Step";
-    }
-}
-
-const wchar_t* ConditionKindName(ComplexConditionKind cond) noexcept {
-    switch (cond) {
-        case ComplexConditionKind::KeyHeld:       return L"Key held";
-        case ComplexConditionKind::ColorMatches:  return L"Pixel color";
-        case ComplexConditionKind::LayerIs:       return L"Layer";
-        case ComplexConditionKind::UnlockStateIs: return L"Lock state";
-        case ComplexConditionKind::MacroActive:   return L"Clicker on";
-        case ComplexConditionKind::RandomChance:  return L"Random %";
-        default:                                  return L"Key held";
-    }
-}
-
-int CountStepKind(const ComplexSequenceConfig& seq, ComplexStepKind target) noexcept {
-    const int cnt = std::clamp<int>(seq.stepCount, 0, kComplexStepMax);
-    int total = 0;
-    for (int i = 0; i < cnt; ++i) {
-        if (seq.steps[static_cast<size_t>(i)].kind == static_cast<uint8_t>(target)) {
-            ++total;
-        }
-    }
-    return total;
-}
-
-int FindMatchingEndIf(const ComplexSequenceConfig& seq, int ifIndex) noexcept {
-    const int cnt = std::clamp<int>(seq.stepCount, 0, kComplexStepMax);
-    int depth = 0;
-    for (int i = ifIndex + 1; i < cnt; ++i) {
-        const auto k = static_cast<ComplexStepKind>(seq.steps[static_cast<size_t>(i)].kind);
-        if (k == ComplexStepKind::IfCheck) {
-            ++depth;
-        } else if (k == ComplexStepKind::EndIf) {
-            if (depth == 0) {
-                return i;
-            }
-            --depth;
-        }
-    }
-    return -1;
-}
-
-bool HasElseInIfBlock(const ComplexSequenceConfig& seq, int ifIndex) noexcept {
-    const int cnt = std::clamp<int>(seq.stepCount, 0, kComplexStepMax);
-    int depth = 0;
-    for (int i = ifIndex + 1; i < cnt; ++i) {
-        const auto k = static_cast<ComplexStepKind>(seq.steps[static_cast<size_t>(i)].kind);
-        if (k == ComplexStepKind::IfCheck) {
-            ++depth;
-        } else if (k == ComplexStepKind::ElseBranch) {
-            if (depth == 0) {
-                return true;
-            }
-        } else if (k == ComplexStepKind::EndIf) {
-            if (depth == 0) {
-                return false;
-            }
-            --depth;
-        }
-    }
-    return false;
-}
-
-const wchar_t* SeqTriggerModeName(uint8_t mode) noexcept {
-    switch (mode) {
-        case 0:  return L"Once";
-        case 1:  return L"Toggle";
-        case 2:  return L"Hold";
-        default: return L"Once";
-    }
-}
-
-const wchar_t* LayerName(uint8_t layer) noexcept {
-    switch (layer & 3U) {
-        case 0:  return L"Base";
-        case 1:  return L"L1";
-        case 2:  return L"L2";
-        case 3:  return L"L3";
-        default: return L"Base";
-    }
-}
-
-void DescribeComplexStep(const ComplexStep& st, wchar_t* buf, size_t n) noexcept {
-    const auto kind = static_cast<ComplexStepKind>(st.kind);
-    switch (kind) {
-        case ComplexStepKind::KeyClick:
-            std::swprintf(buf, n, L"Click %ls (%u ms)", NameOf(st.vk).text, static_cast<unsigned>(st.durationMs));
-            break;
-        case ComplexStepKind::KeyDown:
-            std::swprintf(buf, n, L"Hold %ls down", NameOf(st.vk).text);
-            break;
-        case ComplexStepKind::KeyUp:
-            std::swprintf(buf, n, L"Release %ls", NameOf(st.vk).text);
-            break;
-        case ComplexStepKind::MouseMoveRel:
-            std::swprintf(buf, n, L"Move mouse (%+d, %+d)", static_cast<int>(st.x), static_cast<int>(st.y));
-            break;
-        case ComplexStepKind::MouseMoveAbs:
-            std::swprintf(buf, n, L"Move cursor to (%d, %d)", static_cast<int>(st.x), static_cast<int>(st.y));
-            break;
-        case ComplexStepKind::MouseScroll: {
-            const int32_t delta = static_cast<int32_t>(st.param != 0U ? static_cast<int32_t>(st.param) : st.y);
-            const int32_t mag = delta >= 0 ? delta : -delta;
-            std::swprintf(buf, n, L"Scroll %ls (%d)", delta >= 0 ? L"up" : L"down", static_cast<int>(mag));
-            break;
-        }
-        case ComplexStepKind::WaitMs:
-            std::swprintf(buf, n, L"Wait %u ms", static_cast<unsigned>(st.durationMs));
-            break;
-        case ComplexStepKind::WaitForColor:
-            std::swprintf(buf, n, L"Wait for color at (%d, %d)", static_cast<int>(st.x), static_cast<int>(st.y));
-            break;
-        case ComplexStepKind::LoopStart:
-            if (st.param == 0U) wcscpy_s(buf, n, L"Repeat forever");
-            else if (st.param == 1U) wcscpy_s(buf, n, L"Repeat 1 time");
-            else std::swprintf(buf, n, L"Repeat %u times", static_cast<unsigned>(st.param));
-            break;
-        case ComplexStepKind::LoopEnd:
-            wcscpy_s(buf, n, L"End repeat block");
-            break;
-        case ComplexStepKind::LaunchProgram:
-            if (st.text[0] != L'\0') std::swprintf(buf, n, L"Open %ls", st.text);
-            else wcscpy_s(buf, n, L"Open an app");
-            break;
-        case ComplexStepKind::RunCommand:
-            if (st.text[0] != L'\0') std::swprintf(buf, n, L"Run %ls", st.text);
-            else wcscpy_s(buf, n, L"Run a command");
-            break;
-        case ComplexStepKind::SetLayer:
-            std::swprintf(buf, n, L"Switch to layer %ls", LayerName(static_cast<uint8_t>(st.param)));
-            break;
-        case ComplexStepKind::ToggleMacro:
-            std::swprintf(buf, n, L"Toggle clicker #%u", static_cast<unsigned>((st.param % mask::core::kMaxMacroSlots) + 1U));
-            break;
-        case ComplexStepKind::IfCheck: {
-            const bool neg = mask::core::IsStepConditionNegated(st);
-            switch (mask::core::GetStepConditionKind(st)) {
-                case ComplexConditionKind::KeyHeld:
-                    std::swprintf(buf, n, L"If %ls is %ls",
-                                  st.vk != 0U ? NameOf(st.vk).text : L"(pick key)",
-                                  neg ? L"not held" : L"held");
-                    break;
-                case ComplexConditionKind::ColorMatches:
-                    std::swprintf(buf, n,
-                                  neg ? L"If color isn\u2019t at (%d, %d)" : L"If color matches at (%d, %d)",
-                                  static_cast<int>(st.x), static_cast<int>(st.y));
-                    break;
-                case ComplexConditionKind::LayerIs:
-                    std::swprintf(buf, n,
-                                  neg ? L"If layer isn\u2019t %ls" : L"If layer is %ls",
-                                  LayerName(static_cast<uint8_t>(st.param)));
-                    break;
-                case ComplexConditionKind::UnlockStateIs: {
-                    const bool effLocked = (st.param != 0U) ^ neg;
-                    wcscpy_s(buf, n, effLocked ? L"If controls are locked" : L"If controls are unlocked");
-                    break;
-                }
-                case ComplexConditionKind::MacroActive:
-                    std::swprintf(buf, n,
-                                  neg ? L"If Clicker #%u isn\u2019t running" : L"If Clicker #%u is running",
-                                  static_cast<unsigned>((st.param % mask::core::kMaxMacroSlots) + 1U));
-                    break;
-                case ComplexConditionKind::RandomChance:
-                    std::swprintf(buf, n,
-                                  neg ? L"If %u%% chance misses" : L"If %u%% chance hits",
-                                  static_cast<unsigned>((std::min)(st.param, 100U)));
-                    break;
-                default:
-                    wcscpy_s(buf, n, L"If check");
-                    break;
-            }
-            break;
-        }
-        case ComplexStepKind::ElseBranch:
-            wcscpy_s(buf, n, L"Otherwise (Else)");
-            break;
-        case ComplexStepKind::EndIf:
-            wcscpy_s(buf, n, L"End if block");
-            break;
-        default:
-            wcscpy_s(buf, n, L"Step");
-            break;
-    }
-}
-
-void DescribeComplexSequence(const ComplexSequenceConfig& q, wchar_t* buf, size_t n) noexcept {
-    const unsigned cnt = static_cast<unsigned>(q.stepCount);
-    const wchar_t* noun = (cnt == 1U) ? L"step" : L"steps";
-    if (q.triggerVk == 0U) {
-        std::swprintf(buf, n, L"Choose a trigger key to run this %u-step sequence.", cnt);
-        return;
-    }
-    const KeyName trig = NameOf(q.triggerVk);
-    switch (q.triggerMode) {
-        case 1:
-            std::swprintf(buf, n, L"Press %ls to start or stop looping %u %ls.", trig.text, cnt, noun);
-            break;
-        case 2:
-            std::swprintf(buf, n, L"Hold %ls to repeat %u %ls.", trig.text, cnt, noun);
-            break;
-        default:
-            std::swprintf(buf, n, L"Press %ls to run %u %ls once.", trig.text, cnt, noun);
-            break;
-    }
-}
-
-const wchar_t* RemapActionName(RemapLayerAction action) noexcept {
-    switch (action) {
-        case RemapLayerAction::RemapKey:          return L"Remap";
-        case RemapLayerAction::BlockKey:          return L"Block";
-        case RemapLayerAction::ShiftLayerHold:    return L"Hold layer";
-        case RemapLayerAction::ToggleLayer:       return L"Toggle layer";
-        case RemapLayerAction::ToggleUnlockState: return L"Lock";
-        case RemapLayerAction::WarpToMonitor:     return L"Warp";
-        default:                                  return L"Remap";
-    }
-}
-
-const wchar_t* UnlockPolicyName(RemapUnlockPolicy pol) noexcept {
-    switch (pol) {
-        case RemapUnlockPolicy::Always:       return L"Always";
-        case RemapUnlockPolicy::WhenUnlocked: return L"When unlocked";
-        case RemapUnlockPolicy::WhenLocked:   return L"When locked";
-        default:                              return L"Always";
-    }
-}
-
-void DescribeRemapRule(const RemapRuleConfig& r, wchar_t* buf, size_t n) noexcept {
-    if (r.sourceVk == 0U) {
-        wcscpy_s(buf, n, L"Choose a source key to finish setting up this remap rule.");
-        return;
-    }
-    const KeyName src = NameOf(r.sourceVk);
-    const auto actKind = static_cast<RemapLayerAction>(r.actionKind);
-    switch (actKind) {
-        case RemapLayerAction::RemapKey:
-            std::swprintf(buf, n, L"%ls on %ls sends %ls (%ls%ls).",
-                          src.text, r.anyDevice ? L"any device" : r.deviceLabel,
-                          NameOf(r.targetVk).text, LayerName(r.layerIndex),
-                          r.suppressOriginal ? L", original suppressed" : L"");
-            break;
-        case RemapLayerAction::BlockKey:
-            std::swprintf(buf, n, L"Blocks %ls on %ls while on layer %ls.",
-                          src.text, r.anyDevice ? L"any device" : r.deviceLabel, LayerName(r.layerIndex));
-            break;
-        case RemapLayerAction::ShiftLayerHold:
-            std::swprintf(buf, n, L"Holding %ls temporarily shifts remap layer to %ls.",
-                          src.text, LayerName(r.targetLayer));
-            break;
-        case RemapLayerAction::ToggleLayer:
-            std::swprintf(buf, n, L"Pressing %ls toggles remap layer %ls.",
-                          src.text, LayerName(r.targetLayer));
-            break;
-        case RemapLayerAction::ToggleUnlockState:
-            std::swprintf(buf, n, L"Pressing %ls toggles global remap Lock / Unlock state.", src.text);
-            break;
-        case RemapLayerAction::WarpToMonitor:
-            std::swprintf(buf, n, L"Pressing %ls warps cursor to Monitor %u center.",
-                          src.text, static_cast<unsigned>((r.monitorIndex >= 0 ? r.monitorIndex : 0) + 1));
-            break;
-        default:
-            buf[0] = L'\0';
-            break;
-    }
-}
-
-const wchar_t* TriggerModeName(ColorTriggerMode mode) noexcept {
-    switch (mode) {
-        case ColorTriggerMode::ColorChanged: return L"Color Change";
-        case ColorTriggerMode::MatchColor:
-        default:                             return L"Color Match";
-    }
-}
-
-const wchar_t* TriggerMatchRuleName(ColorTriggerMatchRule rule) noexcept {
-    switch (rule) {
-        case ColorTriggerMatchRule::ZoneAverage: return L"Zone Average";
-        case ColorTriggerMatchRule::AnyPixel:
-        default:                                 return L"Any Pixel";
-    }
-}
-
-const wchar_t* ToleranceWord(uint8_t tol) noexcept {
-    if (tol <= 12U) return L"Very strict";
-    if (tol <= 26U) return L"Strict";
-    if (tol <= 48U) return L"Balanced";
-    if (tol <= 85U) return L"Wide";
-    return L"Very wide";
-}
-
-void DescribeColorTrigger(const ColorTriggerConfig& t, wchar_t* buf, size_t n) noexcept {
-    wchar_t spotBuf[48]{};
-    const unsigned monNum = static_cast<unsigned>(t.monitorIndex + 1U);
-    if (t.sampleX < 0 || t.sampleY < 0) {
-        std::swprintf(spotBuf, std::size(spotBuf), L"the center of Screen %u", monNum);
-    } else {
-        std::swprintf(spotBuf, std::size(spotBuf), L"Screen %u (%d, %d)",
-                      monNum, static_cast<int>(t.sampleX), static_cast<int>(t.sampleY));
-    }
-
-    const wchar_t* modeStr = (static_cast<ColorTriggerMode>(t.mode) == ColorTriggerMode::ColorChanged)
-        ? L"for any color change"
-        : L"for this color";
-    const wchar_t* ruleStr = (GetTriggerMatchRule(t) == ColorTriggerMatchRule::ZoneAverage && t.sampleRadius > 0U)
-        ? L" (zone average)"
-        : L"";
-
-    wchar_t armBuf[48]{};
-    if (t.armMode == 1U) {
-        std::swprintf(armBuf, std::size(armBuf), L" while holding %ls", NameOf(t.armVk).text);
-    } else if (t.armMode == 2U) {
-        std::swprintf(armBuf, std::size(armBuf), L" when toggled with %ls", NameOf(t.armVk).text);
-    }
-
-    wchar_t actBuf[56]{};
-    switch (static_cast<ColorTriggerActionKind>(t.actionKind)) {
-        case ColorTriggerActionKind::ClickKey:
-            std::swprintf(actBuf, std::size(actBuf), L"clicks %ls", NameOf(t.actionVk).text);
-            break;
-        case ColorTriggerActionKind::HoldKey:
-            std::swprintf(actBuf, std::size(actBuf), L"holds %ls", NameOf(t.actionVk).text);
-            break;
-        case ColorTriggerActionKind::RunMacroSlot:
-            std::swprintf(actBuf, std::size(actBuf), L"runs Clicker #%u", static_cast<unsigned>(t.linkedIndex + 1U));
-            break;
-        case ColorTriggerActionKind::RunComplexSeq:
-            std::swprintf(actBuf, std::size(actBuf), L"runs Sequence #%u", static_cast<unsigned>(t.linkedIndex + 1U));
-            break;
-        default:
-            wcscpy_s(actBuf, L"runs an action");
-            break;
-    }
-    std::swprintf(buf, n, L"Watches %ls %ls%ls%ls, then %ls.", spotBuf, modeStr, ruleStr, armBuf, actBuf);
-}
-
 // =====================================================================================
-//  Number formatting & unrestricted timing maths
-// =====================================================================================
-
-void FormatNumber(double value, int maxDecimals, wchar_t* buf, size_t n) noexcept {
-    if (!std::isfinite(value)) {
-        wcscpy_s(buf, n, L"0");
-        return;
-    }
-    std::swprintf(buf, n, L"%.*f", maxDecimals, value);
-    if (std::wcschr(buf, L'.') == nullptr) {
-        return;
-    }
-    size_t len = std::wcslen(buf);
-    while (len > 0U && buf[len - 1U] == L'0') {
-        buf[--len] = L'\0';
-    }
-    if (len > 0U && buf[len - 1U] == L'.') {
-        buf[--len] = L'\0';
-    }
-    if (std::wcscmp(buf, L"-0") == 0) {
-        wcscpy_s(buf, n, L"0");
-    }
-}
-
-void FormatMs(double ms, wchar_t* buf, size_t n) noexcept {
-    int dec = 0;
-    if (ms > 0.0 && ms < 0.001) {
-        dec = 6;
-    } else if (ms < 1.0) {
-        dec = 3;
-    } else if (ms < 100.0) {
-        dec = 2;
-    }
-    FormatNumber(ms, dec, buf, n);
-}
-
-void FormatDuration(double ms, wchar_t* buf, size_t n) noexcept {
-    wchar_t num[32]{};
-    if (ms >= 1000.0) {
-        FormatNumber(ms / 1000.0, 2, num, std::size(num));
-        std::swprintf(buf, n, L"%ls s", num);
-    } else {
-        FormatMs(ms, num, std::size(num));
-        std::swprintf(buf, n, L"%ls ms", num);
-    }
-}
-
-double RatePerSecond(const MacroConfig& c) noexcept {
-    const double period = PeriodMs(c);
-    if (!(period > 0.0) || !std::isfinite(period)) {
-        return 0.0;
-    }
-    return 1000.0 / period;
-}
-
-double DutyPercent(const MacroConfig& c) noexcept {
-    const double period = PeriodMs(c);
-    if (!(period > 0.0) || !std::isfinite(period)) {
-        return 50.0;
-    }
-    return std::clamp(100.0 * DownMs(c) / period, 0.0, 100.0);
-}
-
-uint64_t MsToNs(double ms) noexcept {
-    if (!(ms > 0.0) || !std::isfinite(ms)) {
-        return 0ULL;
-    }
-    constexpr double kMaxSafeNs = 9.0e18; // safely inside signed int64_t for llround (~285 years)
-    const double scaled = ms * 1e6;
-    if (scaled >= kMaxSafeNs) {
-        return static_cast<uint64_t>(kMaxSafeNs);
-    }
-    return static_cast<uint64_t>(std::llround(scaled));
-}
-
-void SetPeriodAndDuty(MacroConfig& c, double periodMs, double dutyFraction) noexcept {
-    if (!(periodMs > 0.0) || !std::isfinite(periodMs)) {
-        c.dwellDurationNs = 0ULL;
-        c.recoveryDurationNs = 0ULL;
-        return;
-    }
-    const double frac = std::isfinite(dutyFraction) ? std::clamp(dutyFraction, 0.0, 1.0) : 0.5;
-    const double down = periodMs * frac;
-    const double up   = periodMs - down;
-    c.dwellDurationNs    = MsToNs(down);
-    c.recoveryDurationNs = MsToNs(up);
-}
-
-void SetRate(MacroConfig& c, double perSecond) noexcept {
-    if (!(perSecond > 0.0) || !std::isfinite(perSecond)) {
-        return;
-    }
-    const double period = PeriodMs(c);
-    const double fraction = (period > 0.0 && std::isfinite(period))
-        ? std::clamp(DownMs(c) / period, 0.0, 1.0)
-        : 0.5;
-    SetPeriodAndDuty(c, 1000.0 / perSecond, fraction);
-}
-
-void SetDuty(MacroConfig& c, double percent) noexcept {
-    const double clamped = std::isfinite(percent) ? std::clamp(percent, 0.0, 100.0) : 50.0;
-    SetPeriodAndDuty(c, PeriodMs(c), clamped / 100.0);
-}
-
-void FormatDuty(const MacroConfig& c, wchar_t* buf, size_t n) noexcept {
-    const double duty = DutyPercent(c);
-    const int dec = (duty < 10.0) ? 2 : 1;
-    FormatNumber(duty, dec, buf, n);
-}
-
-void FormatRate(double perSecond, wchar_t* buf, size_t n) noexcept {
-    if (!(perSecond > 0.0) || !std::isfinite(perSecond)) {
-        wcscpy_s(buf, n, L"0");
-        return;
-    }
-    const int dec = (perSecond >= 100.0) ? 0 : (perSecond >= 10.0 ? 1 : 2);
-    FormatNumber(perSecond, dec, buf, n);
-}
-
-bool IsAutoclickerTimingRisky(const MacroConfig& c) noexcept {
-    const double down = DownMs(c);
-    const double up = UpMs(c);
-    const double period = PeriodMs(c);
-    return (down < 0.05) || (up < 0.05) || (period > 0.0 && RatePerSecond(c) > 1000.0);
-}
-
-void DescribeRate(double perSecond, wchar_t* buf, size_t n) noexcept {
-    if (!(perSecond > 0.0) || !std::isfinite(perSecond)) {
-        wcscpy_s(buf, n, L"with 0 ms period");
-        return;
-    }
-    wchar_t num[32]{};
-    if (perSecond < 0.995) {
-        FormatNumber(1.0 / perSecond, 2, num, std::size(num));
-        std::swprintf(buf, n, L"once every %ls s", num);
-    } else if (std::fabs(perSecond - 1.0) < 0.005) {
-        wcscpy_s(buf, n, L"once a second");
-    } else {
-        FormatRate(perSecond, num, std::size(num));
-        std::swprintf(buf, n, L"%ls times a second", num);
-    }
-}
-
-void DescribeAutoclicker(const MacroConfig& c, wchar_t* buf, size_t n) noexcept {
-    const auto mode = static_cast<MacroMode>(NormalizeAutoclickerMode(c.mode));
-    const KeyName trig = NameOf(c.triggerVk);
-    const KeyName out = NameOf(c.outputVk);
-
-    if (c.triggerVk == 0U) {
-        wcscpy_s(buf, n, L"Choose a trigger to finish setting up this autoclicker.");
-        return;
-    }
-
-    wchar_t rate[48]{};
-    DescribeRate(RatePerSecond(c), rate, std::size(rate));
-
-    switch (mode) {
-        case MacroMode::HoldToLoop:
-            std::swprintf(buf, n, L"While %ls is held, clicks %ls %ls.", trig.text, out.text, rate);
-            break;
-        case MacroMode::InfiniteToggleLoop:
-            std::swprintf(buf, n, L"%ls starts and stops clicking %ls %ls.", trig.text, out.text, rate);
-            break;
-        case MacroMode::RepeatNTimes:
-            if (c.repeatCount == 1U) {
-                std::swprintf(buf, n, L"%ls clicks %ls 1 time, %ls.", trig.text, out.text, rate);
-            } else {
-                std::swprintf(buf, n, L"%ls clicks %ls %u times, %ls.", trig.text, out.text,
-                              static_cast<unsigned>(c.repeatCount), rate);
-            }
-            break;
-        default:
-            buf[0] = L'\0';
-            break;
-    }
-
-    const uint8_t hum = mask::core::HumanizePercent(c);
-    if (hum > 0U) {
-        const size_t len = std::wcslen(buf);
-        if (len > 0U && buf[len - 1U] == L'.' && len + 26U < n) {
-            std::swprintf(buf + len - 1U, n - (len - 1U), L" (\u00B1%u%% jitter).", static_cast<unsigned>(hum));
-        } else if (len + 26U < n) {
-            std::swprintf(buf + len, n - len, L" (\u00B1%u%% jitter)", static_cast<unsigned>(hum));
-        }
-    }
-}
-
-// =====================================================================================
-//  Editable fields
-// =====================================================================================
-
-double FieldGet(const MacroConfig& s, Field f) noexcept {
-    switch (f) {
-        case Field::Rate:   return RatePerSecond(s);
-        case Field::Duty:   return DutyPercent(s);
-        case Field::Down:   return DownMs(s);
-        case Field::Up:     return UpMs(s);
-        case Field::Repeat: return static_cast<double>(s.repeatCount);
-        case Field::MoveX:  return static_cast<double>(s.mouseDeltaX);
-        case Field::MoveY:  return static_cast<double>(s.mouseDeltaY);
-        default:            return 0.0;
-    }
-}
-
-void FieldSet(MacroConfig& s, Field f, double v) noexcept {
-    if (!std::isfinite(v)) {
-        return;
-    }
-    switch (f) {
-        case Field::Rate:   SetRate(s, v); return;
-        case Field::Duty:   SetDuty(s, v); return;
-        case Field::Down:   s.dwellDurationNs = MsToNs(std::max(v, 0.0)); return;
-        case Field::Up:     s.recoveryDurationNs = MsToNs(std::max(v, 0.0)); return;
-        case Field::Repeat:
-            s.repeatCount = static_cast<uint32_t>(std::clamp<long long>(
-                std::llround(v), 1LL, static_cast<long long>((std::numeric_limits<int32_t>::max)())));
-            return;
-        case Field::MoveX:  s.mouseDeltaX = static_cast<int32_t>(std::clamp<long long>(std::llround(v), -500LL, 500LL)); return;
-        case Field::MoveY:  s.mouseDeltaY = static_cast<int32_t>(std::clamp<long long>(std::llround(v), -500LL, 500LL)); return;
-        default:            return;
-    }
-}
-
-void FormatFieldNumber(const MacroConfig& s, Field f, wchar_t* buf, size_t n) noexcept {
-    if (f == Field::Duty) {
-        FormatDuty(s, buf, n);
-    } else if (f == Field::Rate) {
-        FormatRate(RatePerSecond(s), buf, n);
-    } else if (IsTimeField(f)) {
-        FormatMs(FieldGet(s, f), buf, n);
-    } else {
-        std::swprintf(buf, n, L"%lld", static_cast<long long>(std::llround(FieldGet(s, f))));
-    }
-}
-
-const wchar_t* FieldSuffix(Field f) noexcept {
-    if (IsTimeField(f) || f == Field::SeqStepDuration || f == Field::SettingsAutosaveMs ||
-        f == Field::TriggerDelay || f == Field::TriggerHold || f == Field::TriggerCooldown) {
-        return L" ms";
-    }
-    if (f == Field::Rate) return L" CPS";
-    if (f == Field::Duty) return L"%";
-    if (f == Field::MoveX || f == Field::MoveY) return L" px";
-    if (f == Field::Repeat) return L"\u00D7";
-    return L"";
-}
-
-void FieldStep(MacroConfig& s, Field f, int direction, bool coarse, bool fine) noexcept {
-    const double cur = FieldGet(s, f);
-    const bool fractional = AllowsDecimal(f);
-    double step = coarse ? 10.0 : 1.0;
-
-    if (IsTimeField(f)) {
-        if (fine) {
-            step = 0.01;
-        } else if (!coarse && (cur < 1.0 || (cur == 1.0 && direction < 0))) {
-            step = 0.1;
-        }
-    } else if (f == Field::Rate) {
-        if (coarse) {
-            step = (cur >= 1000.0) ? 100.0 : 10.0;
-        } else if (fine) {
-            step = 0.1;
-        } else if (cur >= 1000.0) {
-            step = 10.0;
-        }
-    } else if (fine && fractional) {
-        step = 0.1;
-    }
-
-    double next = cur + static_cast<double>(direction) * step;
-    if (fractional && step >= 1.0 && cur >= 1.0 && step == 1.0) {
-        next = (direction > 0 ? std::floor(cur + 1e-9) : std::ceil(cur - 1e-9)) + static_cast<double>(direction) * step;
-    }
-
-    if (f == Field::Duty) {
-        next = std::clamp(next, 0.0, 100.0);
-    } else if (IsTimeField(f)) {
-        next = std::max(0.0, next);
-    } else if (f == Field::Rate) {
-        if (cur <= 0.0 && direction > 0) {
-            next = 100.0;
-        } else if (next <= 0.0) {
-            next = (cur > 0.1) ? 0.1 : 0.01;
-        }
-    }
-    FieldSet(s, f, next);
-}
-
-// =====================================================================================
-//  Profile storage helpers (v1 / v2 -> v3 migration + unrestricted timings)
+//  Legacy Binary Storage Helpers & Self-Test (`mask::app::storage`)
 // =====================================================================================
 
 namespace storage {
 
+namespace {
+
+inline constexpr uint32_t kMaxLegacyRepeatCount = 1'000'000U;
+inline constexpr uint64_t kMaxLegacyNs          = 60'000'000'000ULL;
+
+struct MacroConfigLegacyV1 {
+    uint8_t  slotIndex{0};
+    bool     enabled{false};
+    uint8_t  mode{0};
+    uint16_t triggerVk{0};
+    uint16_t outputVk{0};
+    uint32_t repeatCount{10};
+    uint32_t downMs{5};
+    uint32_t upMs{5};
+    wchar_t  name[24]{L"Macro Slot"};
+};
+
+static_assert(std::is_trivially_copyable_v<MacroConfigLegacyV1>);
+
+} // namespace
+
 bool WriteFileAtomic(const wchar_t* path, const void* data, size_t size) noexcept {
-    if (path == nullptr || path[0] == L'\0' || data == nullptr) {
-        return false;
-    }
-    wchar_t tmp[MAX_PATH + 16]{};
-    wchar_t bak[MAX_PATH + 16]{};
-    if (std::swprintf(tmp, std::size(tmp), L"%ls.tmp", path) < 0 ||
-        std::swprintf(bak, std::size(bak), L"%ls.bak", path) < 0) {
+    if (path == nullptr || path[0] == L'\0' || (data == nullptr && size > 0U)) {
         return false;
     }
 
-    wchar_t dir[MAX_PATH + 16]{};
-    if (wcscpy_s(dir, path) == 0) {
-        if (wchar_t* slash = std::wcsrchr(dir, L'\\')) {
-            *slash = L'\0';
-            if (dir[0] != L'\0') {
-                CreateDirectoryW(dir, nullptr);
-            }
+    std::wstring tmpPath = std::wstring(path) + L".tmp";
+    HANDLE hFile = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0U,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool writeOk = true;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t remaining = size;
+    size_t offset = 0U;
+    while (remaining > 0U) {
+        const DWORD chunk = (remaining > 0x40000000ULL)
+            ? 0x40000000UL
+            : static_cast<DWORD>(remaining);
+        DWORD written = 0U;
+        if (!WriteFile(hFile, bytes + offset, chunk, &written, nullptr) || written != chunk) {
+            writeOk = false;
+            break;
         }
+        offset += written;
+        remaining -= written;
     }
 
-    const HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
+    if (writeOk) {
+        (void)FlushFileBuffers(hFile);
     }
-    DWORD written = 0;
-    const bool ok = WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) != FALSE &&
-                    written == size &&
-                    FlushFileBuffers(h) != FALSE;
-    CloseHandle(h);
-    if (!ok) {
-        DeleteFileW(tmp);
-        return false;
-    }
+    CloseHandle(hFile);
 
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES &&
-        ReplaceFileW(path, tmp, bak, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE) {
-        return true;
-    }
-    if (MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
-        return true;
-    }
-    DeleteFileW(tmp);
-    return false;
-}
-
-bool ReadProfileFile(const wchar_t* path,
-                     std::array<MacroConfig, mask::core::kMaxMacroSlots>& out,
-                     uint32_t* outFileVersion) noexcept {
-    if (path == nullptr || path[0] == L'\0') {
-        return false;
-    }
-    const HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+    if (!writeOk) {
+        DeleteFileW(tmpPath.c_str());
         return false;
     }
 
-    LARGE_INTEGER fileSize{};
-    const bool sizeOk = GetFileSizeEx(h, &fileSize) != FALSE &&
-                        fileSize.QuadPart == static_cast<LONGLONG>(kHeaderBytes + kPayloadBytes);
-    if (!sizeOk) {
-        CloseHandle(h);
+    if (!MoveFileExW(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
         return false;
-    }
-
-    uint32_t header[2]{0U, 0U};
-    DWORD got = 0U;
-    bool ok = ReadFile(h, header, sizeof(header), &got, nullptr) != FALSE &&
-              got == sizeof(header) &&
-              header[0] == kMagic &&
-              (header[1] == kVersion || header[1] == kVersionV2 || header[1] == kVersionV1);
-
-    auto staging = std::make_unique<std::array<MacroConfig, mask::core::kMaxMacroSlots>>();
-    if (ok && staging) {
-        ok = ReadFile(h, static_cast<void*>(staging->data()), static_cast<DWORD>(kPayloadBytes), &got, nullptr) != FALSE &&
-             got == kPayloadBytes;
-    } else {
-        ok = false;
-    }
-    CloseHandle(h);
-
-    if (!ok) {
-        return false;
-    }
-
-    // Migrate legacy v1/v2 MacroMode::Sequence (3) / SocdPair (4) -> HoldToLoop (0)
-    if (header[1] < kVersion) {
-        for (auto& s : *staging) {
-            s.mode = NormalizeAutoclickerMode(s.mode);
-        }
-    }
-
-    out = *staging;
-    if (outFileVersion != nullptr) {
-        *outFileVersion = header[1];
     }
     return true;
 }
 
-void Sanitize(MacroConfig& s, int index) noexcept {
-    s.slotIndex = static_cast<uint8_t>(index);
-    s.enabled   = RawBool(s.enabled);
-    s.name[std::size(s.name) - 1] = L'\0';
+void Sanitize(mask::core::MacroConfig& s, int index) noexcept {
+    if (index >= 0 && index < static_cast<int>(mask::core::kMaxMacroSlots)) {
+        s.slotIndex = static_cast<uint8_t>(index);
+    }
+    if (s.mode > static_cast<uint8_t>(mask::core::MacroMode::SocdPair)) {
+        s.mode = static_cast<uint8_t>(mask::core::MacroMode::HoldToLoop);
+    }
+    if (s.dwellDurationNs > kMaxLegacyNs) {
+        s.dwellDurationNs = kMaxLegacyNs;
+    }
+    if (s.recoveryDurationNs > kMaxLegacyNs) {
+        s.recoveryDurationNs = kMaxLegacyNs;
+    }
+    if (s.repeatCount > kMaxLegacyRepeatCount) {
+        s.repeatCount = kMaxLegacyRepeatCount;
+    }
+    if (s.triggerVk > 0xFFU) {
+        s.triggerVk = 0U;
+    }
+    if (s.outputVk > 0xFFU) {
+        s.outputVk = VK_LBUTTON;
+    }
+    if (s.stepCount == 0U || s.stepCount > mask::core::kMaxSequenceSteps) {
+        s.stepCount = 4U;
+    }
+    s.name[std::size(s.name) - 1U] = L'\0';
     if (s.name[0] == L'\0') {
-        std::swprintf(s.name, std::size(s.name), L"Autoclicker %d", index + 1);
-    }
-    s.mode        = NormalizeAutoclickerMode(s.mode);
-    s.triggerVk   = static_cast<uint16_t>(s.triggerVk & 0xFFU);
-    s.outputVk    = static_cast<uint16_t>(s.outputVk & 0xFFU);
-    s.isMouse     = mask::input::InputDispatcher::IsMouseVirtualKey(s.outputVk);
-    s.stepCount   = static_cast<uint8_t>(std::clamp<int>(s.stepCount, 1, static_cast<int>(mask::core::kMaxSequenceSteps)));
-    s.repeatCount = (std::max<uint32_t>)(s.repeatCount, 1U);
-    s.mouseDeltaX = std::clamp<int32_t>(s.mouseDeltaX, -500, 500);
-    s.mouseDeltaY = std::clamp<int32_t>(s.mouseDeltaY, -500, 500);
-    // Preserve raw dwellDurationNs / recoveryDurationNs with zero floor/ceiling clamping (supports 0 ms and <0.05 ms).
-    if (s.triggerVk == 0U) {
-        s.enabled = false;
-    }
-    s.reserved[0] = (s.reserved[0] != 0U || s.triggerVk != 0U || s.enabled) ? 1U : 0U;
-    s.reserved[1] = (s.reserved[1] <= 50U) ? s.reserved[1] : 0U;
-    s.reserved[2] = 0U;
-    for (auto& step : s.steps) {
-        step.outputVk = static_cast<uint16_t>(step.outputVk & 0xFFU);
-        step.isMouse  = mask::input::InputDispatcher::IsMouseVirtualKey(step.outputVk);
-        step.enabled  = RawBool(step.enabled);
+        swprintf_s(s.name, L"Rule %d", index + 1);
     }
 }
 
-void SanitizeTrigger(ColorTriggerConfig& c, int index) noexcept {
-    c.slotIndex = static_cast<uint8_t>(index);
-    c.inUse     = RawBool(c.inUse);
-    c.enabled   = c.inUse ? RawBool(c.enabled) : false;
-    if (c.mode > static_cast<uint8_t>(ColorTriggerMode::ColorChanged)) {
-        c.mode = static_cast<uint8_t>(ColorTriggerMode::MatchColor);
+void SanitizeTrigger(mask::core::ColorTriggerConfig& c, int index) noexcept {
+    if (index >= 0) {
+        c.slotIndex = static_cast<uint8_t>(index & 0xFF);
     }
-    SetTriggerMatchRule(c, GetTriggerMatchRule(c));
-    if (c.actionKind > static_cast<uint8_t>(ColorTriggerActionKind::RunComplexSeq)) {
-        c.actionKind = static_cast<uint8_t>(ColorTriggerActionKind::ClickKey);
+    if (c.mode > static_cast<uint8_t>(mask::core::ColorTriggerMode::ColorChanged)) {
+        c.mode = static_cast<uint8_t>(mask::core::ColorTriggerMode::MatchColor);
     }
-    if (c.armMode > 2U) c.armMode = 0U;
-    if (c.monitorIndex >= static_cast<uint8_t>(mask::triggers::kMaxMonitors)) c.monitorIndex = 0U;
-    if (c.sampleRadius > 7U) c.sampleRadius = 7U;
-    c.armVk    = static_cast<uint16_t>(c.armVk & 0xFFU);
-    c.actionVk = static_cast<uint16_t>(c.actionVk & 0xFFU);
-    c.reserved[1] = 0U;
-    c.reserved[2] = 0U;
-    if (c.actionKind == static_cast<uint8_t>(ColorTriggerActionKind::RunMacroSlot) &&
-        c.linkedIndex >= static_cast<uint8_t>(kSlotCount)) {
-        c.linkedIndex = 0U;
-    } else if (c.actionKind == static_cast<uint8_t>(ColorTriggerActionKind::RunComplexSeq) &&
-               c.linkedIndex >= static_cast<uint8_t>(kComplexSeqCount)) {
-        c.linkedIndex = 0U;
+    if (c.actionKind > static_cast<uint8_t>(mask::core::ColorTriggerActionKind::RunComplexSeq)) {
+        c.actionKind = static_cast<uint8_t>(mask::core::ColorTriggerActionKind::ClickKey);
+    }
+    if (c.sampleRadius > 32U) {
+        c.sampleRadius = 32U;
+    }
+    if (c.holdMs > 60000U) {
+        c.holdMs = 60000U;
+    }
+    if (c.cooldownMs > 60000U) {
+        c.cooldownMs = 60000U;
+    }
+    if (c.reserved[0] > static_cast<uint8_t>(mask::core::ColorTriggerMatchRule::ZoneAverage)) {
+        mask::core::SetTriggerMatchRule(c, mask::core::ColorTriggerMatchRule::AnyPixel);
     }
     c.name[std::size(c.name) - 1U] = L'\0';
-    if (c.name[0] == L'\0') {
-        std::swprintf(c.name, std::size(c.name), L"Color Trigger %d", index + 1);
+}
+
+bool ReadProfileFile(
+    const wchar_t* path,
+    std::array<mask::core::MacroConfig, mask::core::kMaxMacroSlots>& out,
+    uint32_t* outFileVersion
+) noexcept {
+    if (outFileVersion != nullptr) {
+        *outFileVersion = 0U;
     }
+    if (path == nullptr || path[0] == L'\0') {
+        return false;
+    }
+
+    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < static_cast<LONGLONG>(kHeaderBytes) ||
+        fileSize.QuadPart > static_cast<LONGLONG>(kHeaderBytes + kPayloadBytes * 2U)) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(fileSize.QuadPart));
+    DWORD readBytes = 0U;
+    const bool readOk = ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &readBytes, nullptr) &&
+                        readBytes == buf.size();
+    CloseHandle(hFile);
+    if (!readOk) {
+        return false;
+    }
+
+    uint32_t hdr[2]{};
+    std::memcpy(hdr, buf.data(), kHeaderBytes);
+    if (hdr[0] != kMagic || hdr[1] < kVersionV1 || hdr[1] > kVersion) {
+        return false;
+    }
+    if (outFileVersion != nullptr) {
+        *outFileVersion = hdr[1];
+    }
+
+    if (hdr[1] == kVersionV1) {
+        const size_t legacyV1Payload = sizeof(MacroConfigLegacyV1) * mask::core::kMaxMacroSlots;
+        if (buf.size() < kHeaderBytes + legacyV1Payload) {
+            return false;
+        }
+        std::array<MacroConfigLegacyV1, mask::core::kMaxMacroSlots> v1{};
+        std::memcpy(v1.data(), buf.data() + kHeaderBytes, legacyV1Payload);
+        for (int i = 0; i < static_cast<int>(mask::core::kMaxMacroSlots); ++i) {
+            mask::core::MacroConfig& dst = out[static_cast<size_t>(i)];
+            dst = mask::core::MacroConfig{};
+            dst.slotIndex          = v1[static_cast<size_t>(i)].slotIndex;
+            dst.enabled            = v1[static_cast<size_t>(i)].enabled;
+            dst.mode               = v1[static_cast<size_t>(i)].mode;
+            dst.triggerVk          = v1[static_cast<size_t>(i)].triggerVk;
+            dst.outputVk           = v1[static_cast<size_t>(i)].outputVk;
+            dst.repeatCount        = v1[static_cast<size_t>(i)].repeatCount;
+            dst.dwellDurationNs    = static_cast<uint64_t>(v1[static_cast<size_t>(i)].downMs) * 1'000'000ULL;
+            dst.recoveryDurationNs = static_cast<uint64_t>(v1[static_cast<size_t>(i)].upMs) * 1'000'000ULL;
+            wcsncpy_s(dst.name, v1[static_cast<size_t>(i)].name, _TRUNCATE);
+            Sanitize(dst, i);
+        }
+        return true;
+    }
+
+    if (buf.size() < kHeaderBytes + kPayloadBytes) {
+        return false;
+    }
+    std::memcpy(out.data(), buf.data() + kHeaderBytes, kPayloadBytes);
+    for (int i = 0; i < static_cast<int>(mask::core::kMaxMacroSlots); ++i) {
+        Sanitize(out[static_cast<size_t>(i)], i);
+    }
+    return true;
 }
 
 bool RunProfileMigrationSelfTest() noexcept {
     wchar_t tempDir[MAX_PATH]{};
-    const DWORD tLen = GetTempPathW(MAX_PATH, tempDir);
-    if (tLen == 0U || tLen >= MAX_PATH - 48U) {
+    if (GetTempPathW(MAX_PATH, tempDir) == 0U) {
         return false;
     }
+    wchar_t path[MAX_PATH + 64]{};
+    swprintf_s(path, L"%lsmask_legacy_prof_test_%lu.bin",
+               tempDir, static_cast<unsigned long>(GetCurrentProcessId()));
+    const std::wstring tmpPath = std::wstring(path) + L".tmp";
+    DeleteFileW(path);
+    DeleteFileW(tmpPath.c_str());
 
-    const unsigned long long stamp = static_cast<unsigned long long>(GetCurrentProcessId()) ^
-                                     (GetTickCount64() << 16);
-    wchar_t v1Path[MAX_PATH]{};
-    wchar_t v2Path[MAX_PATH]{};
-    wchar_t v3Path[MAX_PATH]{};
-    wchar_t badPath[MAX_PATH]{};
-    std::swprintf(v1Path,  std::size(v1Path),  L"%lsmask_prof_v1_%llu.bin",  tempDir, stamp);
-    std::swprintf(v2Path,  std::size(v2Path),  L"%lsmask_prof_v2_%llu.bin",  tempDir, stamp);
-    std::swprintf(v3Path,  std::size(v3Path),  L"%lsmask_prof_v3_%llu.bin",  tempDir, stamp);
-    std::swprintf(badPath, std::size(badPath), L"%lsmask_prof_bad_%llu.bin", tempDir, stamp);
-
-    auto writeLegacy = [](const wchar_t* path, uint32_t ver,
-                          const std::array<MacroConfig, mask::core::kMaxMacroSlots>& slots) noexcept -> bool {
-        auto buf = std::make_unique<uint8_t[]>(kHeaderBytes + kPayloadBytes);
-        if (!buf) return false;
-        std::memcpy(buf.get(), &kMagic, 4U);
-        std::memcpy(buf.get() + 4U, &ver, 4U);
-        std::memcpy(buf.get() + kHeaderBytes, slots.data(), kPayloadBytes);
-        return WriteFileAtomic(path, buf.get(), kHeaderBytes + kPayloadBytes);
-    };
-
-    auto cleanup = [&]() noexcept {
-        wchar_t bak[MAX_PATH + 16]{};
-        for (const wchar_t* p : { v1Path, v2Path, v3Path, badPath }) {
-            DeleteFileW(p);
-            std::swprintf(bak, std::size(bak), L"%ls.bak", p);
-            DeleteFileW(bak);
-        }
-    };
-
-    auto seed = std::make_unique<std::array<MacroConfig, mask::core::kMaxMacroSlots>>();
-    auto loaded = std::make_unique<std::array<MacroConfig, mask::core::kMaxMacroSlots>>();
-    if (!seed || !loaded) {
-        return false;
-    }
-
-    // Slot 0: Legacy Sequence (3) -> must migrate to HoldToLoop (0)
-    (*seed)[0].slotIndex = 0U;
-    (*seed)[0].triggerVk = VK_F7;
-    (*seed)[0].outputVk  = '1';
-    (*seed)[0].mode      = static_cast<uint8_t>(MacroMode::Sequence);
-    (*seed)[0].enabled   = true;
-    (*seed)[0].reserved[0] = 1U;
-    wcscpy_s((*seed)[0].name, L"Legacy Seq");
-
-    // Slot 1: Legacy SocdPair (4) -> must migrate to HoldToLoop (0)
-    (*seed)[1].slotIndex = 1U;
-    (*seed)[1].triggerVk = 'A';
-    (*seed)[1].outputVk  = 'D';
-    (*seed)[1].mode      = static_cast<uint8_t>(MacroMode::SocdPair);
-    (*seed)[1].enabled   = true;
-    (*seed)[1].reserved[0] = 1U;
-    wcscpy_s((*seed)[1].name, L"Legacy SOCD");
-
-    // Slot 2: Unrestricted 0 ms dwell & 0 ms recovery
-    (*seed)[2].slotIndex = 2U;
-    (*seed)[2].triggerVk = VK_XBUTTON1;
-    (*seed)[2].outputVk  = VK_LBUTTON;
-    (*seed)[2].mode      = static_cast<uint8_t>(MacroMode::HoldToLoop);
-    (*seed)[2].dwellDurationNs    = 0ULL;
-    (*seed)[2].recoveryDurationNs = 0ULL;
-    (*seed)[2].reserved[0] = 1U;
-
-    // Slot 3: Sub-0.05 ms (0.01 ms = 10,000 ns) & >1000 CPS (50,000 CPS) & Repeat > 9999
-    (*seed)[3].slotIndex = 3U;
-    (*seed)[3].triggerVk = VK_F6;
-    (*seed)[3].outputVk  = VK_LBUTTON;
-    (*seed)[3].mode      = static_cast<uint8_t>(MacroMode::RepeatNTimes);
-    (*seed)[3].dwellDurationNs    = 10'000ULL;
-    (*seed)[3].recoveryDurationNs = 10'000ULL;
-    (*seed)[3].repeatCount        = 25000U;
-    (*seed)[3].reserved[0]        = 1U;
-
-    bool pass = true;
-    uint32_t readVer = 0U;
-
-    // 1. Test v1 -> v3 migration
-    if (!writeLegacy(v1Path, kVersionV1, *seed) || !ReadProfileFile(v1Path, *loaded, &readVer) || readVer != kVersionV1) {
-        pass = false;
-    } else {
-        for (int i = 0; i < kSlotCount; ++i) Sanitize((*loaded)[static_cast<size_t>(i)], i);
-        pass &= ((*loaded)[0].mode == static_cast<uint8_t>(MacroMode::HoldToLoop));
-        pass &= ((*loaded)[1].mode == static_cast<uint8_t>(MacroMode::HoldToLoop));
-        pass &= ((*loaded)[2].dwellDurationNs == 0ULL && (*loaded)[2].recoveryDurationNs == 0ULL);
-        pass &= ((*loaded)[3].dwellDurationNs == 10'000ULL && (*loaded)[3].recoveryDurationNs == 10'000ULL);
-        pass &= ((*loaded)[3].repeatCount == 25000U);
-    }
-
-    // 2. Test v2 -> v3 migration
-    (*loaded) = {};
-    readVer = 0U;
-    if (!writeLegacy(v2Path, kVersionV2, *seed) || !ReadProfileFile(v2Path, *loaded, &readVer) || readVer != kVersionV2) {
-        pass = false;
-    } else {
-        for (int i = 0; i < kSlotCount; ++i) Sanitize((*loaded)[static_cast<size_t>(i)], i);
-        pass &= ((*loaded)[0].mode == static_cast<uint8_t>(MacroMode::HoldToLoop));
-        pass &= ((*loaded)[1].mode == static_cast<uint8_t>(MacroMode::HoldToLoop));
-        pass &= ((*loaded)[2].dwellDurationNs == 0ULL && (*loaded)[2].recoveryDurationNs == 0ULL);
-        pass &= ((*loaded)[3].dwellDurationNs == 10'000ULL && (*loaded)[3].recoveryDurationNs == 10'000ULL);
-    }
-
-    // 3. Test v3 write + read round-trip
-    if (!writeLegacy(v3Path, kVersion, *loaded)) {
-        pass = false;
-    } else {
-        auto v3Round = std::make_unique<std::array<MacroConfig, mask::core::kMaxMacroSlots>>();
-        readVer = 0U;
-        if (!v3Round || !ReadProfileFile(v3Path, *v3Round, &readVer) || readVer != kVersion) {
-            pass = false;
-        } else {
-            pass &= ((*v3Round)[0].mode == 0U && (*v3Round)[1].mode == 0U);
-            pass &= ((*v3Round)[2].dwellDurationNs == 0ULL && (*v3Round)[2].recoveryDurationNs == 0ULL);
-            pass &= ((*v3Round)[3].dwellDurationNs == 10'000ULL && (*v3Round)[3].recoveryDurationNs == 10'000ULL);
-            pass &= ((*v3Round)[3].repeatCount == 25000U);
-        }
-    }
-
-    // 4. Reject corrupt magic / unsupported future version without mutating output
+    // 1. V1 round-trip + Sanitize check
     {
-        uint32_t badPayload[2]{ 0xDEADBEEFU, kVersion };
-        if (!WriteFileAtomic(badPath, badPayload, sizeof(badPayload))) {
-            pass = false;
-        } else {
-            const uint16_t sentinelVk = (*loaded)[0].triggerVk;
-            if (ReadProfileFile(badPath, *loaded, &readVer)) {
-                pass = false;
-            }
-            pass &= ((*loaded)[0].triggerVk == sentinelVk);
+        std::array<MacroConfigLegacyV1, mask::core::kMaxMacroSlots> v1{};
+        v1[0].slotIndex   = 0U;
+        v1[0].enabled     = true;
+        v1[0].triggerVk   = VK_F6;
+        v1[0].outputVk    = VK_LBUTTON;
+        v1[0].downMs      = 0U;
+        v1[0].upMs        = 2U;
+        v1[0].repeatCount = 99999999U; // Clamps to kMaxLegacyRepeatCount
+        wcscpy_s(v1[0].name, L"Legacy V1");
+
+        const size_t total = kHeaderBytes + sizeof(v1);
+        std::vector<uint8_t> img(total);
+        const uint32_t hdr[2]{kMagic, kVersionV1};
+        std::memcpy(img.data(), hdr, kHeaderBytes);
+        std::memcpy(img.data() + kHeaderBytes, v1.data(), sizeof(v1));
+        if (!WriteFileAtomic(path, img.data(), img.size())) {
+            DeleteFileW(path);
+            return false;
+        }
+
+        auto loaded = std::make_unique<std::array<mask::core::MacroConfig, mask::core::kMaxMacroSlots>>();
+        uint32_t ver = 0U;
+        if (!ReadProfileFile(path, *loaded, &ver) ||
+            ver != kVersionV1 ||
+            !(*loaded)[0].enabled ||
+            (*loaded)[0].triggerVk != VK_F6 ||
+            (*loaded)[0].dwellDurationNs != 0ULL ||
+            (*loaded)[0].recoveryDurationNs != 2'000'000ULL ||
+            (*loaded)[0].repeatCount != kMaxLegacyRepeatCount) {
+            DeleteFileW(path);
+            return false;
         }
     }
 
-    cleanup();
-    return pass;
+    // 2. V3 round-trip preserving sub-ms nanosecond timing
+    {
+        auto slots = std::make_unique<std::array<mask::core::MacroConfig, mask::core::kMaxMacroSlots>>();
+        (*slots)[0].slotIndex          = 0U;
+        (*slots)[0].enabled            = true;
+        (*slots)[0].triggerVk          = VK_XBUTTON1;
+        (*slots)[0].outputVk           = VK_LBUTTON;
+        (*slots)[0].dwellDurationNs    = 0ULL;
+        (*slots)[0].recoveryDurationNs = 25'000ULL; // 25 us (0.025 ms)
+        wcscpy_s((*slots)[0].name, L"Rapid V3");
+
+        const size_t total = kHeaderBytes + kPayloadBytes;
+        std::vector<uint8_t> img(total);
+        const uint32_t hdr[2]{kMagic, kVersion};
+        std::memcpy(img.data(), hdr, kHeaderBytes);
+        std::memcpy(img.data() + kHeaderBytes, slots->data(), kPayloadBytes);
+        if (!WriteFileAtomic(path, img.data(), img.size())) {
+            DeleteFileW(path);
+            return false;
+        }
+
+        auto loaded = std::make_unique<std::array<mask::core::MacroConfig, mask::core::kMaxMacroSlots>>();
+        uint32_t ver = 0U;
+        if (!ReadProfileFile(path, *loaded, &ver) ||
+            ver != kVersion ||
+            (*loaded)[0].recoveryDurationNs != 25'000ULL) {
+            DeleteFileW(path);
+            return false;
+        }
+    }
+
+    // 3. Reject bad magic
+    {
+        const uint8_t bad[16]{0x11, 0x22, 0x33, 0x44, 3, 0, 0, 0};
+        if (!WriteFileAtomic(path, bad, sizeof(bad))) {
+            DeleteFileW(path);
+            return false;
+        }
+        auto loaded = std::make_unique<std::array<mask::core::MacroConfig, mask::core::kMaxMacroSlots>>();
+        if (ReadProfileFile(path, *loaded, nullptr)) {
+            DeleteFileW(path);
+            return false;
+        }
+    }
+
+    // 4. SanitizeTrigger clamp verification
+    {
+        mask::core::ColorTriggerConfig tc{};
+        tc.mode         = 99U;
+        tc.sampleRadius = 99U;
+        tc.reserved[0]  = 77U;
+        SanitizeTrigger(tc, 2);
+        if (tc.mode != 0U || tc.sampleRadius != 32U ||
+            mask::core::GetTriggerMatchRule(tc) != mask::core::ColorTriggerMatchRule::AnyPixel ||
+            tc.slotIndex != 2U) {
+            DeleteFileW(path);
+            return false;
+        }
+    }
+
+    DeleteFileW(path);
+    DeleteFileW(tmpPath.c_str());
+    return true;
 }
 
 } // namespace storage
 
 // =====================================================================================
-//  AppModel implementation
+//  Internal Helpers
 // =====================================================================================
 
-AppModel::AppModel(mask::core::EngineSharedState& sharedState) noexcept
-    : sharedState_(sharedState) {}
+namespace {
 
-void AppModel::RefreshDevicesAndMonitors(const mask::remap::RemapEngine* remap) noexcept {
-    physicalDeviceCount = 0;
-    physicalDevices = {};
-
-    // 1. Immediate Raw Input device list from RemapEngine (available right at startup)
-    if (remap != nullptr) {
-        std::array<mask::input::PhysicalDeviceInfo, mask::input::kMaxPhysicalGameInputDevices> rawDevs{};
-        const int rawCnt = std::clamp<int>(remap->GetRawDevices(rawDevs), 0, static_cast<int>(physicalDevices.size()));
-        for (int i = 0; i < rawCnt; ++i) {
-            physicalDevices[static_cast<size_t>(physicalDeviceCount++)] = rawDevs[static_cast<size_t>(i)];
-        }
-    }
-
-    // 2. Merge any active GameInput physical devices not already present
-    std::array<mask::input::PhysicalDeviceInfo, mask::input::kMaxPhysicalGameInputDevices> giDevs{};
-    const int giCnt = std::clamp<int>(mask::input::CopyPhysicalDeviceInventory(giDevs), 0, static_cast<int>(giDevs.size()));
-    for (int g = 0; g < giCnt && physicalDeviceCount < static_cast<int>(physicalDevices.size()); ++g) {
-        const auto& d = giDevs[static_cast<size_t>(g)];
-        bool duplicate = false;
-        for (int e = 0; e < physicalDeviceCount; ++e) {
-            const auto& existing = physicalDevices[static_cast<size_t>(e)];
-            if (std::memcmp(existing.deviceIdBytes, d.deviceIdBytes, sizeof(existing.deviceIdBytes)) == 0) {
-                duplicate = true;
-                break;
-            }
-            const bool sameKind = (existing.isKeyboard && d.isKeyboard) || (existing.isMouse && d.isMouse);
-            if (sameKind && d.vendorId != 0U && existing.vendorId == d.vendorId && existing.productId == d.productId) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate) {
-            physicalDevices[static_cast<size_t>(physicalDeviceCount++)] = d;
-        }
-    }
-
-    monitorCount = 0;
-    if (remap != nullptr) {
-        monitorCount = remap->GetMonitors(monitors);
-    }
-    if (monitorCount <= 0) {
-        std::array<mask::triggers::MonitorInfoEntry, mask::triggers::kMaxMonitors> tmp{};
-        const int cnt = mask::triggers::PixelTriggerEngine::EnumerateMonitors(tmp);
-        monitorCount = std::clamp(cnt, 0, 8);
-        for (int i = 0; i < monitorCount; ++i) {
-            monitors[static_cast<size_t>(i)].left      = tmp[static_cast<size_t>(i)].left;
-            monitors[static_cast<size_t>(i)].top       = tmp[static_cast<size_t>(i)].top;
-            monitors[static_cast<size_t>(i)].right     = tmp[static_cast<size_t>(i)].left + tmp[static_cast<size_t>(i)].width;
-            monitors[static_cast<size_t>(i)].bottom    = tmp[static_cast<size_t>(i)].top + tmp[static_cast<size_t>(i)].height;
-            monitors[static_cast<size_t>(i)].dpi       = tmp[static_cast<size_t>(i)].dpi;
-            monitors[static_cast<size_t>(i)].isPrimary = tmp[static_cast<size_t>(i)].isPrimary;
-            wcsncpy_s(monitors[static_cast<size_t>(i)].name, tmp[static_cast<size_t>(i)].name, _TRUNCATE);
-        }
-    }
-}
-
-bool AppModel::IsAutoclickerInUse(int i) const noexcept {
-    if (i < 0 || i >= kSlotCount) {
+[[nodiscard]] bool FileExistsW(const wchar_t* path) noexcept {
+    if (path == nullptr || path[0] == L'\0') {
         return false;
     }
-    const auto& s = slots[static_cast<size_t>(i)];
-    return s.reserved[0] != 0U || s.triggerVk != 0U || s.enabled;
+    const DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U;
 }
 
-bool AppModel::IsSeqInUse(int i) const noexcept {
-    return i >= 0 && i < kComplexSeqCount && sequences[static_cast<size_t>(i)].inUse;
-}
-
-bool AppModel::IsTriggerInUse(int i) const noexcept {
-    return i >= 0 && i < kColorTriggerCount && triggers[static_cast<size_t>(i)].inUse;
-}
-
-bool AppModel::IsRemapInUse(int i) const noexcept {
-    return i >= 0 && i < kRemapRuleCount && remaps[static_cast<size_t>(i)].inUse;
-}
-
-bool AppModel::IsItemInUse(ItemKind kind, int idx) const noexcept {
-    switch (kind) {
-        case ItemKind::Autoclicker: return IsAutoclickerInUse(idx);
-        case ItemKind::Sequence:    return IsSeqInUse(idx);
-        case ItemKind::Trigger:     return IsTriggerInUse(idx);
-        case ItemKind::Remap:       return IsRemapInUse(idx);
-        default:                    return false;
+[[nodiscard]] bool HasAnyLegacyBins(const wchar_t* dir) noexcept {
+    if (dir == nullptr || dir[0] == L'\0') {
+        return false;
     }
-}
-
-bool AppModel::HasSelection() const noexcept {
-    return IsItemInUse(selectedKind, selectedIndex);
-}
-
-MacroConfig& AppModel::SelectedAutoclicker() noexcept {
-    const int idx = (selectedKind == ItemKind::Autoclicker && selectedIndex >= 0 && selectedIndex < kSlotCount)
-        ? selectedIndex : std::clamp(selectedSlot, 0, kSlotCount - 1);
-    return slots[static_cast<size_t>(idx)];
-}
-
-const MacroConfig& AppModel::SelectedAutoclicker() const noexcept {
-    const int idx = (selectedKind == ItemKind::Autoclicker && selectedIndex >= 0 && selectedIndex < kSlotCount)
-        ? selectedIndex : std::clamp(selectedSlot, 0, kSlotCount - 1);
-    return slots[static_cast<size_t>(idx)];
-}
-
-ComplexSequenceConfig& AppModel::SelectedSeq() noexcept {
-    return sequences[static_cast<size_t>(std::clamp(selectedIndex, 0, kComplexSeqCount - 1))];
-}
-
-const ComplexSequenceConfig& AppModel::SelectedSeq() const noexcept {
-    return sequences[static_cast<size_t>(std::clamp(selectedIndex, 0, kComplexSeqCount - 1))];
-}
-
-ColorTriggerConfig& AppModel::SelectedTrigger() noexcept {
-    return triggers[static_cast<size_t>(std::clamp(selectedIndex, 0, kColorTriggerCount - 1))];
-}
-
-const ColorTriggerConfig& AppModel::SelectedTrigger() const noexcept {
-    return triggers[static_cast<size_t>(std::clamp(selectedIndex, 0, kColorTriggerCount - 1))];
-}
-
-RemapRuleConfig& AppModel::SelectedRemap() noexcept {
-    return remaps[static_cast<size_t>(std::clamp(selectedIndex, 0, kRemapRuleCount - 1))];
-}
-
-const RemapRuleConfig& AppModel::SelectedRemap() const noexcept {
-    return remaps[static_cast<size_t>(std::clamp(selectedIndex, 0, kRemapRuleCount - 1))];
-}
-
-bool AppModel::AnyRemapEnabled() const noexcept {
-    for (const auto& r : remaps) {
-        if (r.inUse && r.enabled) {
+    static constexpr const wchar_t* kLegacyNames[] = {
+        L"profiles.bin", L"profiles.bin.bak", L"profiles_2.bin",
+        L"sequences.bin", L"triggers.bin", L"remaps.bin"
+    };
+    for (const wchar_t* name : kLegacyNames) {
+        wchar_t full[MAX_PATH]{};
+        swprintf_s(full, L"%ls\\%ls", dir, name);
+        if (FileExistsW(full)) {
             return true;
         }
     }
     return false;
 }
 
-int AppModel::FindFirstFreeSlot() const noexcept {
-    for (int i = 0; i < kSlotCount; ++i) {
-        if (!IsAutoclickerInUse(i)) return i;
-    }
-    return -1;
-}
-
-int AppModel::FindFirstFreeSeq() const noexcept {
-    for (int i = 0; i < kComplexSeqCount; ++i) {
-        if (!sequences[static_cast<size_t>(i)].inUse) return i;
-    }
-    return -1;
-}
-
-int AppModel::FindFirstFreeTrigger() const noexcept {
-    for (int i = 0; i < kColorTriggerCount; ++i) {
-        if (!triggers[static_cast<size_t>(i)].inUse) return i;
-    }
-    return -1;
-}
-
-int AppModel::FindFirstFreeRemap() const noexcept {
-    for (int i = 0; i < kRemapRuleCount; ++i) {
-        if (!remaps[static_cast<size_t>(i)].inUse) return i;
-    }
-    return -1;
-}
-
-int AppModel::BuildSidebarList(std::array<SidebarEntry, 128>& out) const noexcept {
-    int count = 0;
-    if (sidebarFilter == 0 || sidebarFilter == 1) {
-        for (int i = 0; i < kSlotCount; ++i) {
-            if (IsAutoclickerInUse(i)) out[static_cast<size_t>(count++)] = SidebarEntry{ ItemKind::Autoclicker, i };
+[[nodiscard]] std::string GenerateUniqueRuleId(const mask::rules::RuleWorkspace& ws, const char* prefix) {
+    static std::atomic<uint64_t> seq{1ULL};
+    char buf[64]{};
+    for (;;) {
+        const uint64_t idNum = seq.fetch_add(1ULL, std::memory_order_relaxed);
+        snprintf(buf, sizeof(buf), "%s-%llu", prefix ? prefix : "rule", static_cast<unsigned long long>(idNum));
+        bool clash = false;
+        for (const auto& r : ws.globalBase.rules) {
+            if (r.id == buf) { clash = true; break; }
+        }
+        if (!clash) {
+            for (const auto& p : ws.profiles) {
+                for (const auto& r : p.rules) {
+                    if (r.id == buf) { clash = true; break; }
+                }
+                if (clash) break;
+            }
+        }
+        if (!clash) {
+            return std::string(buf);
         }
     }
-    if (sidebarFilter == 0 || sidebarFilter == 2) {
-        for (int i = 0; i < kComplexSeqCount; ++i) {
-            if (IsSeqInUse(i)) out[static_cast<size_t>(count++)] = SidebarEntry{ ItemKind::Sequence, i };
+}
+
+[[nodiscard]] std::string GenerateUniqueProfileId(const mask::rules::RuleWorkspace& ws) {
+    static std::atomic<uint64_t> seq{1ULL};
+    char buf[64]{};
+    for (;;) {
+        const uint64_t idNum = seq.fetch_add(1ULL, std::memory_order_relaxed);
+        snprintf(buf, sizeof(buf), "prof-%llu", static_cast<unsigned long long>(idNum));
+        bool clash = false;
+        for (const auto& p : ws.profiles) {
+            if (p.profileId == buf) { clash = true; break; }
+        }
+        if (!clash) {
+            return std::string(buf);
         }
     }
-    if (sidebarFilter == 0 || sidebarFilter == 3) {
-        for (int i = 0; i < kColorTriggerCount; ++i) {
-            if (IsTriggerInUse(i)) out[static_cast<size_t>(count++)] = SidebarEntry{ ItemKind::Trigger, i };
-        }
-    }
-    if (sidebarFilter == 0 || sidebarFilter == 4) {
-        for (int i = 0; i < kRemapRuleCount; ++i) {
-            if (IsRemapInUse(i)) out[static_cast<size_t>(count++)] = SidebarEntry{ ItemKind::Remap, i };
-        }
-    }
-    return count;
 }
 
-int AppModel::ListedCount() const noexcept {
-    std::array<SidebarEntry, 128> tmp{};
-    return BuildSidebarList(tmp);
-}
-
-void AppModel::EnsureValidSelection() noexcept {
-    if (HasSelection()) {
-        if (selectedKind == ItemKind::Autoclicker) selectedSlot = selectedIndex;
-        return;
-    }
-    std::array<SidebarEntry, 128> list{};
-    const int n = BuildSidebarList(list);
-    if (n > 0) {
-        selectedKind  = list[0].kind;
-        selectedIndex = list[0].index;
-        if (selectedKind == ItemKind::Autoclicker) selectedSlot = selectedIndex;
-        return;
-    }
-    for (int i = 0; i < kSlotCount; ++i) {
-        if (IsAutoclickerInUse(i)) { selectedKind = ItemKind::Autoclicker; selectedIndex = i; selectedSlot = i; return; }
-    }
-    for (int i = 0; i < kComplexSeqCount; ++i) {
-        if (IsSeqInUse(i)) { selectedKind = ItemKind::Sequence; selectedIndex = i; return; }
-    }
-    for (int i = 0; i < kColorTriggerCount; ++i) {
-        if (IsTriggerInUse(i)) { selectedKind = ItemKind::Trigger; selectedIndex = i; return; }
-    }
-    for (int i = 0; i < kRemapRuleCount; ++i) {
-        if (IsRemapInUse(i)) { selectedKind = ItemKind::Remap; selectedIndex = i; return; }
-    }
-    selectedKind  = ItemKind::Autoclicker;
-    selectedIndex = 0;
-    selectedSlot  = 0;
-}
-
-void AppModel::ResetSlot(int i) noexcept {
-    if (i < 0 || i >= kSlotCount) {
-        return;
-    }
-    auto& s = slots[static_cast<size_t>(i)];
-    s = MacroConfig{};
-    s.slotIndex          = static_cast<uint8_t>(i);
-    s.enabled            = false;
-    s.triggerVk          = 0;
-    s.outputVk           = VK_LBUTTON;
-    s.isMouse            = true;
-    s.mode               = static_cast<uint8_t>(MacroMode::HoldToLoop);
-    s.dwellDurationNs    = 5'000'000ULL;
-    s.recoveryDurationNs = 5'000'000ULL;
-    s.repeatCount        = 10;
-    s.stepCount          = 1;
-    std::swprintf(s.name, std::size(s.name), L"Autoclicker %d", i + 1);
-}
-
-void AppModel::ResetSequence(int i) noexcept {
-    if (i < 0 || i >= kComplexSeqCount) {
-        return;
-    }
-    auto& q = sequences[static_cast<size_t>(i)];
-    q = ComplexSequenceConfig{};
-    q.slotIndex   = static_cast<uint8_t>(i);
-    q.enabled     = false;
-    q.inUse       = false;
-    q.triggerMode = 0U;
-    q.triggerVk   = 0U;
-    q.stepCount   = 0U;
-    q.humanizePct = 0U;
-    std::swprintf(q.name, std::size(q.name), L"Sequence %d", i + 1);
-}
-
-void AppModel::ResetTrigger(int i) noexcept {
-    if (i < 0 || i >= kColorTriggerCount) {
-        return;
-    }
-    auto& t = triggers[static_cast<size_t>(i)];
-    t = ColorTriggerConfig{};
-    t.slotIndex    = static_cast<uint8_t>(i);
-    t.enabled      = false;
-    t.inUse        = false;
-    t.mode         = static_cast<uint8_t>(ColorTriggerMode::MatchColor);
-    SetTriggerMatchRule(t, ColorTriggerMatchRule::AnyPixel);
-    t.actionKind   = static_cast<uint8_t>(ColorTriggerActionKind::ClickKey);
-    t.armMode      = 0U;
-    t.r            = 255U;
-    t.g            = 60U;
-    t.b            = 60U;
-    t.tolerance    = 28U;
-    t.monitorIndex = 0U;
-    t.sampleRadius = 2U;
-    t.armVk        = 0U;
-    t.actionVk     = VK_LBUTTON;
-    t.sampleX      = -1;
-    t.sampleY      = -1;
-    t.delayMs      = 0U;
-    t.holdMs       = 15U;
-    t.cooldownMs   = 80U;
-    t.linkedIndex  = 0U;
-    std::swprintf(t.name, std::size(t.name), L"Color Trigger %d", i + 1);
-}
-
-int AppModel::CreateNewAutoclicker(MacroMode mode, uint32_t repeatCount) noexcept {
-    const int target = FindFirstFreeSlot();
-    if (target < 0) return -1;
-    ResetSlot(target);
-    auto& slot = slots[static_cast<size_t>(target)];
-    slot.reserved[0] = 1U;
-    slot.mode = NormalizeAutoclickerMode(static_cast<uint8_t>(mode));
-    slot.repeatCount = (std::max<uint32_t>)(repeatCount, 1U);
-    wcscpy_s(slot.name, (slot.mode == static_cast<uint8_t>(MacroMode::RepeatNTimes))
-        ? L"Burst clicker"
-        : L"New autoclicker");
-    return target;
-}
-
-int AppModel::CreateNewSequence() noexcept {
-    const int target = FindFirstFreeSeq();
-    if (target < 0) return -1;
-    ResetSequence(target);
-    auto& seq = sequences[static_cast<size_t>(target)];
-    seq.inUse = true;
-    seq.stepCount = 2;
-    seq.steps[0].kind = static_cast<uint8_t>(ComplexStepKind::KeyClick);
-    seq.steps[0].vk = '1';
-    seq.steps[0].durationMs = 25;
-    seq.steps[1].kind = static_cast<uint8_t>(ComplexStepKind::WaitMs);
-    seq.steps[1].durationMs = 100;
-    selectedSeqStep = 0;
-    return target;
-}
-
-int AppModel::CreateNewTrigger() noexcept {
-    const int target = FindFirstFreeTrigger();
-    if (target < 0) return -1;
-    ResetTrigger(target);
-    triggers[static_cast<size_t>(target)].inUse = true;
-    return target;
-}
-
-int AppModel::CreateNewRemap() noexcept {
-    const int target = FindFirstFreeRemap();
-    if (target < 0) return -1;
-    ResetRemap(target);
-    remaps[static_cast<size_t>(target)].inUse = true;
-    return target;
-}
-
-void AppModel::ResetRemap(int i) noexcept {
-    if (i < 0 || i >= kRemapRuleCount) {
-        return;
-    }
-    auto& r = remaps[static_cast<size_t>(i)];
-    r = RemapRuleConfig{};
-    r.slotIndex        = static_cast<uint8_t>(i);
-    r.enabled          = false;
-    r.inUse            = false;
-    r.suppressOriginal = false;
-    r.anyDevice        = true;
-    r.deviceKind       = 0U;
-    r.layerIndex       = 0U;
-    r.unlockPolicy     = static_cast<uint8_t>(RemapUnlockPolicy::Always);
-    r.actionKind       = static_cast<uint8_t>(RemapLayerAction::RemapKey);
-    r.targetLayer      = 0U;
-    r.monitorIndex     = -1;
-    r.sourceVk         = 0U;
-    r.targetVk         = 0U;
-    wcscpy_s(r.deviceLabel, L"Any device");
-    std::swprintf(r.name, std::size(r.name), L"Remap %d", i + 1);
-}
-
-void AppModel::InitializeDefaults() noexcept {
-    for (int i = 0; i < kSlotCount; ++i)         ResetSlot(i);
-    for (int i = 0; i < kComplexSeqCount; ++i)   ResetSequence(i);
-    for (int i = 0; i < kColorTriggerCount; ++i) ResetTrigger(i);
-    for (int i = 0; i < kRemapRuleCount; ++i)    ResetRemap(i);
-
-    auto& rapid = slots[0];
-    rapid.triggerVk = VK_XBUTTON1;
-    rapid.outputVk  = VK_LBUTTON;
-    rapid.mode      = static_cast<uint8_t>(MacroMode::HoldToLoop);
-    SetPeriodAndDuty(rapid, 10.0, 0.5);
-    wcscpy_s(rapid.name, L"Rapid click");
-
-    auto& toggle = slots[1];
-    toggle.triggerVk = VK_F6;
-    toggle.outputVk  = VK_LBUTTON;
-    toggle.mode      = static_cast<uint8_t>(MacroMode::InfiniteToggleLoop);
-    SetPeriodAndDuty(toggle, 10.0, 0.5);
-    wcscpy_s(toggle.name, L"Auto-clicker");
-
-    auto& burst = slots[2];
-    burst.triggerVk   = VK_F7;
-    burst.outputVk    = VK_LBUTTON;
-    burst.mode        = static_cast<uint8_t>(MacroMode::RepeatNTimes);
-    burst.repeatCount = 10U;
-    SetPeriodAndDuty(burst, 10.0, 0.5);
-    wcscpy_s(burst.name, L"Burst click");
-
-    for (int i = 0; i < 3; ++i) {
-        slots[static_cast<size_t>(i)].reserved[0] = 1U;
-    }
-    selectedKind  = ItemKind::Autoclicker;
-    selectedIndex = 0;
-    selectedSlot  = 0;
-}
-
-void AppModel::PublishWatchedKeys() noexcept {
-    uint64_t bits[4]{0ULL, 0ULL, 0ULL, 0ULL};
-    auto watch = [&bits](unsigned vk) noexcept {
-        vk &= 0xFFU;
-        if (vk != 0U) {
-            bits[vk >> 6] |= (1ULL << (vk & 63U));
-        }
-    };
-
-    if (settings.pauseHotkeyVk != 0U) {
-        watch(settings.pauseHotkeyVk);
-    }
-    if (settings.stopAllHotkeyVk != 0U) {
-        watch(settings.stopAllHotkeyVk);
-    }
-    if (settings.panicChordEnabled) {
-        watch(VK_LCONTROL);
-        watch(VK_RCONTROL);
-        watch(VK_ESCAPE);
-    }
-
-    bool anyEnabled = false;
-    for (const auto& s : slots) {
-        if (!s.enabled || s.triggerVk == 0U) continue;
-        anyEnabled = true;
-        watch(s.triggerVk);
-    }
-    for (const auto& q : sequences) {
-        if (!q.inUse || !q.enabled) continue;
-        if (q.triggerVk != 0U) {
-            anyEnabled = true;
-            watch(q.triggerVk);
-        }
-        const int cnt = std::clamp<int>(q.stepCount, 0, kComplexStepMax);
-        for (int si = 0; si < cnt; ++si) {
-            const auto& st = q.steps[static_cast<size_t>(si)];
-            if (st.kind == static_cast<uint8_t>(ComplexStepKind::IfCheck) &&
-                mask::core::GetStepConditionKind(st) == ComplexConditionKind::KeyHeld &&
-                st.vk != 0U) {
-                anyEnabled = true;
-                watch(st.vk);
+void MarkRuleCommandsUntrusted(mask::rules::RuleChain& rule, bool& outFound) noexcept {
+    for (auto& act : rule.actions) {
+        if (act.kind == mask::rules::ActionNodeKind::LaunchProgram ||
+            act.kind == mask::rules::ActionNodeKind::RunCommand) {
+            if (!act.command.commandText.empty()) {
+                act.command.untrustedImport = true;
+                outFound = true;
             }
         }
     }
-    for (const auto& t : triggers) {
-        if (!t.inUse || !t.enabled) continue;
-        anyEnabled = true;
-        if (t.armVk != 0U) watch(t.armVk);
+}
+
+void EnsureRuleIdAndTrigger(mask::rules::RuleChain& rule) noexcept {
+    if (rule.trigger.vkCode == 0U && !rule.trigger.codeStr.empty()) {
+        rule.trigger.vkCode = mask::rules::CodeStringToVk(rule.trigger.codeStr);
     }
-    for (const auto& r : remaps) {
-        if (!r.inUse || !r.enabled || r.sourceVk == 0U) continue;
-        anyEnabled = true;
-        watch(r.sourceVk);
+    if (rule.trigger.codeStr.empty() && rule.trigger.vkCode != 0U) {
+        rule.trigger.codeStr = mask::rules::VkToCodeString(rule.trigger.vkCode);
+    }
+}
+
+void CopyWcSafe(wchar_t* dst, size_t cap, const wchar_t* src) noexcept {
+    if (dst == nullptr || cap == 0U) {
+        return;
+    }
+    if (src == nullptr) {
+        dst[0] = L'\0';
+        return;
+    }
+    wcsncpy_s(dst, cap, src, _TRUNCATE);
+}
+
+struct EnumMonCtx {
+    std::array<mask::remap::MonitorRectInfo, 8>* out{nullptr};
+    int count{0};
+};
+
+BOOL CALLBACK FallbackMonitorEnumProc(HMONITOR hMon, HDC, LPRECT lprc, LPARAM lParam) noexcept {
+    auto* ctx = reinterpret_cast<EnumMonCtx*>(lParam);
+    if (ctx == nullptr || ctx->out == nullptr || ctx->count >= 8) {
+        return FALSE;
+    }
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    mask::remap::MonitorRectInfo info{};
+    info.dpi = 96U;
+    if (GetMonitorInfoW(hMon, &mi)) {
+        info.left      = mi.rcMonitor.left;
+        info.top       = mi.rcMonitor.top;
+        info.right     = mi.rcMonitor.right;
+        info.bottom    = mi.rcMonitor.bottom;
+        info.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0U;
+        wcsncpy_s(info.name, mi.szDevice, _TRUNCATE);
+    } else if (lprc != nullptr) {
+        info.left      = lprc->left;
+        info.top       = lprc->top;
+        info.right     = lprc->right;
+        info.bottom    = lprc->bottom;
+        info.isPrimary = (ctx->count == 0);
+        swprintf_s(info.name, L"Monitor %d", ctx->count + 1);
+    }
+    (*ctx->out)[static_cast<size_t>(ctx->count)] = info;
+    ++ctx->count;
+    return TRUE;
+}
+
+void SetVkBit(std::array<uint64_t, 4>& bits, uint16_t vk) noexcept {
+    if (vk == 0U || vk >= 256U) return;
+    bits[vk >> 6U] |= (1ULL << (vk & 63U));
+}
+
+} // namespace
+
+// =====================================================================================
+//  AppModel Construction & Inventory / Inspector
+// =====================================================================================
+
+AppModel::AppModel(
+    mask::core::EngineSharedState& sharedState,
+    mask::runtime::CompiledSnapshotHolder* snapshotHolder
+) noexcept
+    : sharedState_(sharedState)
+    , snapshotHolder_(snapshotHolder) {
+    ResolveProfilePaths();
+    InitializeDefaults();
+}
+
+void AppModel::RefreshDevicesAndMonitors(const mask::remap::RemapEngine* remap) noexcept {
+    physicalDeviceCount = mask::input::CopyPhysicalDeviceInventory(physicalDevices);
+
+    if (remap != nullptr) {
+        monitorCount = remap->GetMonitors(monitors);
+    } else {
+        monitorCount = 0;
     }
 
-    for (size_t i = 0; i < 4U; ++i) {
-        sharedState_.watchedVkBits[i].store(bits[i], std::memory_order_release);
+    if (monitorCount <= 0) {
+        EnumMonCtx ctx{&monitors, 0};
+        EnumDisplayMonitors(nullptr, nullptr, FallbackMonitorEnumProc, reinterpret_cast<LPARAM>(&ctx));
+        monitorCount = ctx.count;
     }
-    sharedState_.anyMacroEnabled.store(anyEnabled, std::memory_order_release);
+}
+
+void AppModel::RefreshRunningApps(HWND ownHwnd) noexcept {
+    runningApps.clear();
+    (void)mask::switcher::AppSwitcher::EnumerateRunningApps(runningApps, ownHwnd);
+}
+
+void AppModel::DrainInspectorEvents() noexcept {
+    const uint64_t writeSeq = sharedState_.inspectorRing.WriteSeq();
+    if (inspectorPaused) {
+        inspectorCursor = writeSeq;
+        return;
+    }
+    if (writeSeq <= inspectorCursor) {
+        return;
+    }
+
+    std::array<mask::core::InspectorEvent, 64> tmp{};
+    const size_t drained = sharedState_.inspectorRing.DrainSince(inspectorCursor, tmp.data(), tmp.size());
+    for (size_t i = 0U; i < drained; ++i) {
+        inspectorHistory.push_back(tmp[i]);
+    }
+
+    constexpr size_t kMaxHistory = 512U;
+    if (inspectorHistory.size() > kMaxHistory) {
+        const size_t excess = inspectorHistory.size() - kMaxHistory;
+        inspectorHistory.erase(inspectorHistory.begin(), inspectorHistory.begin() + static_cast<ptrdiff_t>(excess));
+        if (inspectorSelectedRow >= 0) {
+            inspectorSelectedRow = (std::max)(-1, inspectorSelectedRow - static_cast<int32_t>(excess));
+        }
+    }
+}
+
+void AppModel::ClearInspectorHistory() noexcept {
+    inspectorHistory.clear();
+    inspectorSelectedRow = -1;
+    inspectorScrollY     = 0.0f;
+    inspectorCursor      = sharedState_.inspectorRing.WriteSeq();
+}
+
+// =====================================================================================
+//  Effective Profile & Editable Rule Access
+// =====================================================================================
+
+mask::rules::RuleProfile& AppModel::EditableTargetProfile() noexcept {
+    if (editingGlobalBase || workspace.profiles.empty()) {
+        return workspace.globalBase;
+    }
+    const size_t idx = (std::min)(workspace.activeProfileIdx, workspace.profiles.size() - 1U);
+    return workspace.profiles[idx];
+}
+
+const mask::rules::RuleProfile& AppModel::EditableTargetProfile() const noexcept {
+    if (editingGlobalBase || workspace.profiles.empty()) {
+        return workspace.globalBase;
+    }
+    const size_t idx = (std::min)(workspace.activeProfileIdx, workspace.profiles.size() - 1U);
+    return workspace.profiles[idx];
+}
+
+mask::rules::RuleChain* AppModel::MutableRule(int32_t effectiveRuleIdx) noexcept {
+    if (effectiveRuleIdx < 0 ||
+        static_cast<size_t>(effectiveRuleIdx) >= effectiveProfile.rules.size()) {
+        return nullptr;
+    }
+
+    const std::string& targetId = effectiveProfile.rules[static_cast<size_t>(effectiveRuleIdx)].id;
+    if (editingGlobalBase) {
+        for (auto& r : workspace.globalBase.rules) {
+            if (r.id == targetId) {
+                return &r;
+            }
+        }
+        if (static_cast<size_t>(effectiveRuleIdx) < workspace.globalBase.rules.size()) {
+            return &workspace.globalBase.rules[static_cast<size_t>(effectiveRuleIdx)];
+        }
+        return nullptr;
+    }
+
+    if (!workspace.profiles.empty()) {
+        const size_t profIdx = (std::min)(workspace.activeProfileIdx, workspace.profiles.size() - 1U);
+        auto& prof = workspace.profiles[profIdx];
+        for (auto& r : prof.rules) {
+            if (r.id == targetId) {
+                return &r;
+            }
+        }
+    }
+
+    for (auto& r : workspace.globalBase.rules) {
+        if (r.id == targetId) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+const mask::rules::RuleChain* AppModel::GetRule(int32_t effectiveRuleIdx) const noexcept {
+    if (effectiveRuleIdx < 0 ||
+        static_cast<size_t>(effectiveRuleIdx) >= effectiveProfile.rules.size()) {
+        return nullptr;
+    }
+    return &effectiveProfile.rules[static_cast<size_t>(effectiveRuleIdx)];
+}
+
+void AppModel::RefreshEffectiveProfile() noexcept {
+    if (workspace.profiles.empty()) {
+        mask::rules::RuleProfile def{};
+        def.profileId = "prof-default";
+        def.name      = "Default";
+        def.inheritsGlobal = true;
+        workspace.profiles.push_back(std::move(def));
+        workspace.activeProfileIdx = 0U;
+    }
+    if (workspace.activeProfileIdx >= workspace.profiles.size()) {
+        workspace.activeProfileIdx = 0U;
+    }
+
+    if (editingGlobalBase) {
+        effectiveProfile = workspace.globalBase;
+    } else {
+        effectiveProfile = workspace.ResolveEffectiveProfile(workspace.activeProfileIdx);
+    }
+
+    if (effectiveProfile.layers.empty()) {
+        mask::rules::LayerDef base{};
+        base.id       = 0U;
+        base.name     = "Base Layer";
+        base.colorRgb = 0xA855F7U;
+        effectiveProfile.layers.push_back(base);
+    }
+
+    actionRailScrollX.resize(effectiveProfile.rules.size(), 0.0f);
+    EnsureValidSelection();
+}
+
+// =====================================================================================
+//  Workspace Defaults & Mutations
+// =====================================================================================
+
+void AppModel::InitializeDefaults() noexcept {
+    settings = mask::settings::AppSettings{};
+    mask::settings::SanitizeSettings(settings);
+
+    workspace = mask::rules::RuleWorkspace{};
+    editingGlobalBase = false;
+
+    // Global Base profile (shared layers + CapsLock navigation layer)
+    workspace.globalBase.profileId      = "global-base";
+    workspace.globalBase.name           = "Global Base";
+    workspace.globalBase.inheritsGlobal = false;
+    {
+        mask::rules::LayerDef l0{};
+        l0.id       = 0U;
+        l0.name     = "Base Layer";
+        l0.colorRgb = 0xA855F7U;
+
+        mask::rules::LayerDef l1{};
+        l1.id       = 1U;
+        l1.name     = "Precision";
+        l1.colorRgb = 0x38BDF8U;
+
+        mask::rules::LayerDef l2{};
+        l2.id       = 2U;
+        l2.name     = "Navigation";
+        l2.colorRgb = 0xF59E0BU;
+
+        workspace.globalBase.layers = {l0, l1, l2};
+
+        auto navRule = mask::rules::CreateRuleFromTemplate(mask::rules::TemplateKind::SimpleRemap);
+        navRule.id              = "global-capslock-nav";
+        navRule.name            = "CapsLock -> Navigation Layer";
+        navRule.enabled         = false;
+        navRule.expanded        = false;
+        navRule.category        = mask::rules::CategoryHint::Auto;
+        navRule.trigger.vkCode  = VK_CAPITAL;
+        navRule.trigger.codeStr = "VK_CAPITAL";
+        navRule.trigger.mode    = mask::rules::TriggerMode::Hold;
+        navRule.actions.clear();
+        mask::rules::ActionNode la{};
+        la.kind = mask::rules::ActionNodeKind::LayerAction;
+        la.layerAction.targetLayer = 2U;
+        la.layerAction.mode        = mask::rules::LayerActionMode::Momentary;
+        navRule.actions.push_back(la);
+        workspace.globalBase.rules.push_back(std::move(navRule));
+    }
+
+    // Active Default Profile with crisp starter rules
+    mask::rules::RuleProfile def{};
+    def.profileId      = "prof-default";
+    def.name           = "FPS & Desktop";
+    def.inheritsGlobal = true;
+    def.autoSwitch     = mask::rules::AutoSwitchConfig{};
+
+    {
+        auto r1 = mask::rules::CreateRuleFromTemplate(mask::rules::TemplateKind::RapidFireRepeat);
+        r1.id                              = "starter-rapid-left-click";
+        r1.name                            = "Rapid Left Click";
+        r1.enabled                         = true;
+        r1.pinned                          = true;
+        r1.expanded                        = true;
+        r1.category                        = mask::rules::CategoryHint::Macro;
+        r1.trigger.type                    = mask::rules::TriggerType::MouseButton;
+        r1.trigger.vkCode                  = VK_XBUTTON1;
+        r1.trigger.codeStr                 = "M4";
+        r1.trigger.mode                    = mask::rules::TriggerMode::Hold;
+        r1.settings.suppressTrigger        = false;
+        r1.settings.releaseToAbort         = true;
+        if (!r1.actions.empty() && r1.actions[0].kind == mask::rules::ActionNodeKind::RepeatOutput) {
+            r1.actions[0].repeatOutput.vkCode     = VK_LBUTTON;
+            r1.actions[0].repeatOutput.codeStr    = "LMB";
+            r1.actions[0].repeatOutput.timingMode = mask::rules::RepeatTimingMode::CpsDuty;
+            r1.actions[0].repeatOutput.cps        = 20.0;
+            r1.actions[0].repeatOutput.dutyPct    = 50.0;
+            r1.actions[0].repeatOutput.SyncDownUpFromCpsDuty();
+        }
+        def.rules.push_back(std::move(r1));
+    }
+
+    {
+        auto r2 = mask::rules::CreateRuleFromTemplate(mask::rules::TemplateKind::MultiStepSequence);
+        r2.id                              = "starter-double-interact";
+        r2.name                            = "Quick Interact Burst";
+        r2.enabled                         = false;
+        r2.expanded                        = false;
+        r2.category                        = mask::rules::CategoryHint::Sequence;
+        r2.trigger.type                    = mask::rules::TriggerType::Key;
+        r2.trigger.vkCode                  = VK_F6;
+        r2.trigger.codeStr                 = "F6";
+        r2.trigger.mode                    = mask::rules::TriggerMode::Tap;
+        def.rules.push_back(std::move(r2));
+    }
+
+    {
+        auto r3 = mask::rules::CreateRuleFromTemplate(mask::rules::TemplateKind::SimpleRemap);
+        r3.id                              = "starter-m5-reload";
+        r3.name                            = "Side Button -> Reload";
+        r3.enabled                         = false;
+        r3.expanded                        = false;
+        r3.category                        = mask::rules::CategoryHint::Remap;
+        r3.trigger.type                    = mask::rules::TriggerType::MouseButton;
+        r3.trigger.vkCode                  = VK_XBUTTON2;
+        r3.trigger.codeStr                 = "M5";
+        r3.trigger.mode                    = mask::rules::TriggerMode::Hold;
+        if (!r3.actions.empty() && r3.actions[0].kind == mask::rules::ActionNodeKind::KeyAction) {
+            r3.actions[0].keyAction.vkCode  = 'R';
+            r3.actions[0].keyAction.codeStr = "R";
+            r3.actions[0].keyAction.mode    = mask::rules::KeyActionMode::HoldWhileHeld;
+        }
+        def.rules.push_back(std::move(r3));
+    }
+
+    workspace.profiles.push_back(std::move(def));
+    workspace.activeProfileIdx = 0U;
+
+    mask::rules::SanitizeRuleWorkspace(workspace);
+    RefreshEffectiveProfile();
+    selectedRuleIdx = effectiveProfile.rules.empty() ? -1 : 0;
+    selectedNodeIdx = -1;
+}
+
+void AppModel::EnsureValidSelection() noexcept {
+    if (effectiveProfile.rules.empty()) {
+        selectedRuleIdx = -1;
+        selectedNodeIdx = -1;
+        return;
+    }
+    if (selectedRuleIdx < 0) {
+        selectedRuleIdx = 0;
+    } else if (static_cast<size_t>(selectedRuleIdx) >= effectiveProfile.rules.size()) {
+        selectedRuleIdx = static_cast<int32_t>(effectiveProfile.rules.size() - 1U);
+    }
+
+    const auto& rule = effectiveProfile.rules[static_cast<size_t>(selectedRuleIdx)];
+    if (selectedNodeIdx >= static_cast<int32_t>(rule.actions.size())) {
+        selectedNodeIdx = rule.actions.empty() ? -1 : static_cast<int32_t>(rule.actions.size() - 1U);
+    }
+}
+
+int32_t AppModel::ApplyTemplate(mask::rules::TemplateKind kind) noexcept {
+    return AddRuleFromTemplate(kind);
+}
+
+int32_t AppModel::AddRuleFromTemplate(mask::rules::TemplateKind kind) noexcept {
+    mask::rules::RuleChain rule = mask::rules::CreateRuleFromTemplate(kind);
+    rule.id = GenerateUniqueRuleId(workspace, "rule");
+    rule.enabled  = true;
+    rule.expanded = true;
+    return AddRule(std::move(rule));
+}
+
+int32_t AppModel::AddRule(mask::rules::RuleChain rule) noexcept {
+    if (rule.id.empty()) {
+        rule.id = GenerateUniqueRuleId(workspace, "rule");
+    }
+    EnsureRuleIdAndTrigger(rule);
+
+    auto& target = EditableTargetProfile();
+    for (const auto& existing : target.rules) {
+        if (existing.id == rule.id) {
+            rule.id = GenerateUniqueRuleId(workspace, "rule");
+            break;
+        }
+    }
+
+    target.rules.push_back(std::move(rule));
+    const std::string addedId = target.rules.back().id;
+
+    RefreshEffectiveProfile();
+    int32_t effIdx = static_cast<int32_t>(effectiveProfile.rules.size()) - 1;
+    for (size_t i = 0U; i < effectiveProfile.rules.size(); ++i) {
+        if (effectiveProfile.rules[i].id == addedId) {
+            effIdx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    selectedRuleIdx = effIdx;
+    selectedNodeIdx = -1;
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return effIdx;
+}
+
+bool AppModel::ReorderRule(int32_t fromEffectiveIdx, int32_t toEffectiveIdx) noexcept {
+    if (fromEffectiveIdx < 0 || toEffectiveIdx < 0 ||
+        fromEffectiveIdx == toEffectiveIdx ||
+        static_cast<size_t>(fromEffectiveIdx) >= effectiveProfile.rules.size() ||
+        static_cast<size_t>(toEffectiveIdx) >= effectiveProfile.rules.size()) {
+        return false;
+    }
+
+    const std::string fromId = effectiveProfile.rules[static_cast<size_t>(fromEffectiveIdx)].id;
+    const std::string toId   = effectiveProfile.rules[static_cast<size_t>(toEffectiveIdx)].id;
+
+    auto reorderVec = [&](std::vector<mask::rules::RuleChain>& vec) -> bool {
+        ptrdiff_t fi = -1;
+        ptrdiff_t ti = -1;
+        for (size_t i = 0U; i < vec.size(); ++i) {
+            if (vec[i].id == fromId) fi = static_cast<ptrdiff_t>(i);
+            if (vec[i].id == toId)   ti = static_cast<ptrdiff_t>(i);
+        }
+        if (fi < 0 || ti < 0 || fi == ti) {
+            return false;
+        }
+        mask::rules::RuleChain moved = std::move(vec[static_cast<size_t>(fi)]);
+        vec.erase(vec.begin() + fi);
+        vec.insert(vec.begin() + ti, std::move(moved));
+        return true;
+    };
+
+    bool movedOk = false;
+    if (editingGlobalBase) {
+        movedOk = reorderVec(workspace.globalBase.rules);
+    } else {
+        auto& prof = EditableTargetProfile();
+        movedOk = reorderVec(prof.rules);
+        if (!movedOk) {
+            movedOk = reorderVec(workspace.globalBase.rules);
+        }
+    }
+
+    if (!movedOk) {
+        return false;
+    }
+
+    RefreshEffectiveProfile();
+    for (size_t i = 0U; i < effectiveProfile.rules.size(); ++i) {
+        if (effectiveProfile.rules[i].id == fromId) {
+            selectedRuleIdx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+int32_t AppModel::DuplicateRule(int32_t effectiveRuleIdx) noexcept {
+    const auto* src = GetRule(effectiveRuleIdx);
+    if (src == nullptr) {
+        return -1;
+    }
+    mask::rules::RuleChain copy = *src;
+    copy.id = GenerateUniqueRuleId(workspace, "rule");
+    if (copy.name.size() < 56U) {
+        copy.name += " (Copy)";
+    }
+    copy.expanded = true;
+
+    auto& target = EditableTargetProfile();
+    size_t insertPos = target.rules.size();
+    for (size_t i = 0U; i < target.rules.size(); ++i) {
+        if (target.rules[i].id == src->id) {
+            insertPos = i + 1U;
+            break;
+        }
+    }
+    const std::string newId = copy.id;
+    target.rules.insert(target.rules.begin() + static_cast<ptrdiff_t>(insertPos), std::move(copy));
+
+    RefreshEffectiveProfile();
+    int32_t newEffIdx = effectiveRuleIdx;
+    for (size_t i = 0U; i < effectiveProfile.rules.size(); ++i) {
+        if (effectiveProfile.rules[i].id == newId) {
+            newEffIdx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    selectedRuleIdx = newEffIdx;
+    selectedNodeIdx = -1;
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return newEffIdx;
+}
+
+bool AppModel::DeleteRule(int32_t effectiveRuleIdx) noexcept {
+    if (effectiveRuleIdx < 0 ||
+        static_cast<size_t>(effectiveRuleIdx) >= effectiveProfile.rules.size()) {
+        return false;
+    }
+    const std::string targetId = effectiveProfile.rules[static_cast<size_t>(effectiveRuleIdx)].id;
+
+    auto eraseFrom = [&](std::vector<mask::rules::RuleChain>& vec, bool isGlobal) -> bool {
+        for (size_t i = 0U; i < vec.size(); ++i) {
+            if (vec[i].id == targetId) {
+                hasUndo           = true;
+                undoRule          = vec[i];
+                undoRuleIndex     = i;
+                undoWasGlobalBase = isGlobal;
+                vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool removed = false;
+    if (editingGlobalBase) {
+        removed = eraseFrom(workspace.globalBase.rules, true);
+    } else {
+        auto& active = EditableTargetProfile();
+        removed = eraseFrom(active.rules, false);
+        if (!removed) {
+            removed = eraseFrom(workspace.globalBase.rules, true);
+        }
+    }
+
+    if (!removed) {
+        return false;
+    }
+
+    RefreshEffectiveProfile();
+    EnsureValidSelection();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+bool AppModel::RestoreLastDeletedRule() noexcept {
+    if (!hasUndo) {
+        return false;
+    }
+    auto& targetVec = undoWasGlobalBase
+        ? workspace.globalBase.rules
+        : EditableTargetProfile().rules;
+    const size_t pos = (std::min)(undoRuleIndex, targetVec.size());
+    const std::string restoredId = undoRule.id;
+    targetVec.insert(targetVec.begin() + static_cast<ptrdiff_t>(pos), std::move(undoRule));
+    hasUndo = false;
+
+    RefreshEffectiveProfile();
+    for (size_t i = 0U; i < effectiveProfile.rules.size(); ++i) {
+        if (effectiveProfile.rules[i].id == restoredId) {
+            selectedRuleIdx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    selectedNodeIdx = -1;
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+bool AppModel::ToggleRuleEnabled(int32_t effectiveRuleIdx) noexcept {
+    auto* r = MutableRule(effectiveRuleIdx);
+    if (r == nullptr) {
+        return false;
+    }
+    r->enabled = !r->enabled;
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+bool AppModel::RenameRule(int32_t effectiveRuleIdx, std::string_view utf8Name) noexcept {
+    auto* r = MutableRule(effectiveRuleIdx);
+    if (r == nullptr) {
+        return false;
+    }
+    std::string trimmed(utf8Name);
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back()  == ' ' || trimmed.back()  == '\t')) trimmed.pop_back();
+    if (trimmed.empty()) {
+        return false;
+    }
+    if (trimmed.size() > 64U) {
+        trimmed.resize(64U);
+    }
+    r->name = std::move(trimmed);
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+bool AppModel::MoveRuleToProfile(int32_t effectiveRuleIdx, size_t targetProfileIdx) noexcept {
+    if (effectiveRuleIdx < 0 ||
+        static_cast<size_t>(effectiveRuleIdx) >= effectiveProfile.rules.size()) {
+        return false;
+    }
+    const bool toGlobalBase = (targetProfileIdx == SIZE_MAX);
+    if (!toGlobalBase && targetProfileIdx >= workspace.profiles.size()) {
+        return false;
+    }
+
+    const std::string targetId = effectiveProfile.rules[static_cast<size_t>(effectiveRuleIdx)].id;
+    mask::rules::RuleProfile& destProf = toGlobalBase
+        ? workspace.globalBase
+        : workspace.profiles[targetProfileIdx];
+
+    mask::rules::RuleChain extracted{};
+    bool foundSrc = false;
+
+    auto extractFrom = [&](std::vector<mask::rules::RuleChain>& vec) -> bool {
+        for (size_t i = 0U; i < vec.size(); ++i) {
+            if (vec[i].id == targetId) {
+                extracted = std::move(vec[i]);
+                vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (!editingGlobalBase && !workspace.profiles.empty()) {
+        const size_t activeIdx = (std::min)(workspace.activeProfileIdx, workspace.profiles.size() - 1U);
+        if (!toGlobalBase && activeIdx == targetProfileIdx) {
+            return false;
+        }
+        foundSrc = extractFrom(workspace.profiles[activeIdx].rules);
+    }
+    if (!foundSrc) {
+        if (toGlobalBase) {
+            return false;
+        }
+        foundSrc = extractFrom(workspace.globalBase.rules);
+    }
+    if (!foundSrc) {
+        return false;
+    }
+
+    for (size_t i = 0U; i < destProf.rules.size(); ++i) {
+        if (destProf.rules[i].id == extracted.id) {
+            destProf.rules[i] = std::move(extracted);
+            foundSrc = false;
+            break;
+        }
+    }
+    if (foundSrc) {
+        destProf.rules.push_back(std::move(extracted));
+    }
+
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+bool AppModel::SetActiveProfile(size_t profileIdx) noexcept {
+    if (workspace.profiles.empty()) {
+        return false;
+    }
+    if (profileIdx == SIZE_MAX) {
+        editingGlobalBase = true;
+        RefreshEffectiveProfile();
+        canvasScrollY = 0.0f;
+        SyncAndCompileToEngine();
+        return true;
+    }
+    if (profileIdx >= workspace.profiles.size()) {
+        return false;
+    }
+    editingGlobalBase = false;
+    workspace.activeProfileIdx = profileIdx;
+    RefreshEffectiveProfile();
+    canvasScrollY = 0.0f;
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+size_t AppModel::CreateNewProfile(
+    std::string_view name,
+    std::string_view matchExe,
+    bool autoSwitch
+) noexcept {
+    mask::rules::RuleProfile prof{};
+    prof.profileId           = GenerateUniqueProfileId(workspace);
+    prof.name                = name.empty() ? "New Profile" : std::string(name);
+    prof.inheritsGlobal      = true;
+    prof.autoSwitch.enabled  = autoSwitch;
+    prof.autoSwitch.matchExe = std::string(matchExe);
+
+    workspace.profiles.push_back(std::move(prof));
+    editingGlobalBase = false;
+    workspace.activeProfileIdx = workspace.profiles.size() - 1U;
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return workspace.activeProfileIdx;
+}
+
+size_t AppModel::DuplicateProfile(size_t profileIdx) noexcept {
+    if (profileIdx >= workspace.profiles.size()) {
+        return workspace.activeProfileIdx;
+    }
+    mask::rules::RuleProfile copy = workspace.profiles[profileIdx];
+    copy.profileId = GenerateUniqueProfileId(workspace);
+    if (copy.name.size() < 48U) {
+        copy.name += " (Copy)";
+    }
+    for (auto& r : copy.rules) {
+        r.id = GenerateUniqueRuleId(workspace, "rule");
+    }
+
+    workspace.profiles.push_back(std::move(copy));
+    editingGlobalBase = false;
+    workspace.activeProfileIdx = workspace.profiles.size() - 1U;
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return workspace.activeProfileIdx;
+}
+
+bool AppModel::DeleteProfile(size_t profileIdx) noexcept {
+    if (workspace.profiles.size() <= 1U || profileIdx >= workspace.profiles.size()) {
+        return false;
+    }
+    workspace.profiles.erase(workspace.profiles.begin() + static_cast<ptrdiff_t>(profileIdx));
+    if (workspace.activeProfileIdx >= workspace.profiles.size()) {
+        workspace.activeProfileIdx = workspace.profiles.size() - 1U;
+    }
+    editingGlobalBase = false;
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+// =====================================================================================
+//  Compile & Engine Sync
+// =====================================================================================
+
+void AppModel::PublishWatchedKeys() noexcept {
+    std::array<uint64_t, 4> bits{};
+
+    if (snapshotHolder_ != nullptr) {
+        if (auto snap = snapshotHolder_->AcquireSnapshot()) {
+            bits = snap->watchedVkMask;
+        }
+    }
+
+    for (const auto& rule : effectiveProfile.rules) {
+        if (!rule.enabled) {
+            continue;
+        }
+        if (rule.trigger.vkCode != 0U) {
+            SetVkBit(bits, rule.trigger.vkCode);
+        } else if (!rule.trigger.codeStr.empty()) {
+            SetVkBit(bits, mask::rules::CodeStringToVk(rule.trigger.codeStr));
+        }
+        for (const auto& sc : rule.trigger.secondaryCodes) {
+            const uint16_t vk = (sc.vkCode != 0U) ? sc.vkCode : mask::rules::CodeStringToVk(sc.codeStr);
+            SetVkBit(bits, vk);
+        }
+        for (const auto& cond : rule.conditions.nodes) {
+            if (cond.kind == mask::rules::ConditionKind::StateCheck &&
+                cond.stateCheck.vkCode != 0U) {
+                SetVkBit(bits, cond.stateCheck.vkCode);
+            }
+        }
+    }
+
+    // Always watch global safety & panic hotkeys
+    SetVkBit(bits, settings.pauseHotkeyVk);
+    SetVkBit(bits, settings.stopAllHotkeyVk);
+    SetVkBit(bits, VK_LCONTROL);
+    SetVkBit(bits, VK_RCONTROL);
+    SetVkBit(bits, VK_ESCAPE);
+
+    for (size_t w = 0U; w < 4U; ++w) {
+        sharedState_.watchedVkBits[w].store(bits[w], std::memory_order_release);
+    }
 }
 
 void AppModel::MarkDirty() noexcept {
-    saveState = SaveState::Pending;
+    saveState      = SaveState::Pending;
     lastChangeTick = GetTickCount64();
 }
 
-void AppModel::SyncSlotToEngine(int slotIndex, bool markChanged) noexcept {
-    if (slotIndex < 0 || slotIndex >= kSlotCount) {
-        return;
-    }
-    auto& s = slots[static_cast<size_t>(slotIndex)];
-    s.slotIndex = static_cast<uint8_t>(slotIndex);
-    s.mode      = NormalizeAutoclickerMode(s.mode);
-    s.name[std::size(s.name) - 1] = L'\0';
-    s.isMouse   = mask::input::InputDispatcher::IsMouseVirtualKey(s.outputVk);
-    for (auto& step : s.steps) {
-        step.isMouse = mask::input::InputDispatcher::IsMouseVirtualKey(step.outputVk);
-    }
-    pendingSyncMask |= (1ULL << slotIndex);
-    FlushPendingSync();
-    PublishWatchedKeys();
-    if (markChanged) {
-        MarkDirty();
-    }
-}
+void AppModel::SyncAndCompileToEngine() noexcept {
+    RefreshEffectiveProfile();
 
-void AppModel::FlushPendingSync() noexcept {
-    for (int i = 0; i < kSlotCount && pendingSyncMask != 0ULL; ++i) {
-        const uint64_t bit = (1ULL << i);
-        if ((pendingSyncMask & bit) == 0ULL) continue;
-        if (!sharedState_.uiCommandQueue.try_push(slots[static_cast<size_t>(i)])) {
-            break;
-        }
-        pendingSyncMask &= ~bit;
+    mask::rules::RuleWorkspace compileWs = workspace;
+    if (editingGlobalBase) {
+        compileWs.profiles.clear();
+        compileWs.profiles.push_back(workspace.globalBase);
+        compileWs.activeProfileIdx = 0U;
     }
-    mask::input::WakeEngine();
-}
 
-void AppModel::SyncAllSlotsToEngine() noexcept {
-    pendingSyncMask = ~0ULL;
-    FlushPendingSync();
+    const uint64_t gen = nextSnapshotGen++;
+    auto snap = mask::runtime::RuleCompiler::CompileWorkspace(compileWs, gen);
+    if (snapshotHolder_ != nullptr && snap != nullptr) {
+        snapshotHolder_->PublishSnapshot(snap, &sharedState_);
+    }
+
     PublishWatchedKeys();
 }
 
 void AppModel::ApplySettings() noexcept {
     mask::settings::SanitizeSettings(settings);
-    wcsncpy_s(mouseProfileId, settings.mouseProfileId, _TRUNCATE);
-    wcsncpy_s(keyboardProfileId, settings.keyboardProfileId, _TRUNCATE);
-    mask::settings::ApplySettingsToSharedState(settings, sharedState_);
+    const uint32_t hz = (settings.armedPollHz >= 250U) ? settings.armedPollHz : 1000U;
+    sharedState_.armedPollIntervalUs.store(
+        static_cast<uint32_t>(std::clamp(1'000'000U / hz, 250U, 16'000U)),
+        std::memory_order_release
+    );
+    sharedState_.spinPolicy.store(settings.spinPolicy, std::memory_order_release);
+    sharedState_.globalStopAllVk.store(settings.stopAllHotkeyVk, std::memory_order_release);
+    sharedState_.globalPauseVk.store(settings.pauseHotkeyVk, std::memory_order_release);
+    sharedState_.panicChordEnabled.store(settings.panicChordEnabled, std::memory_order_release);
+    sharedState_.soundFeedbackEnabled.store(settings.soundFeedback, std::memory_order_release);
+
+    CopyWcSafe(mouseProfileId,    std::size(mouseProfileId),    settings.mouseProfileId);
+    CopyWcSafe(keyboardProfileId, std::size(keyboardProfileId), settings.keyboardProfileId);
+    CopyWcSafe(gamepadProfileId,  std::size(gamepadProfileId),  settings.gamepadProfileId);
+
     PublishWatchedKeys();
 }
 
+// =====================================================================================
+//  Toast Helpers
+// =====================================================================================
+
 void AppModel::SetToast(const wchar_t* message, UiAction action, const wchar_t* actionLabel) noexcept {
-    wcsncpy_s(toast, message ? message : L"", _TRUNCATE);
-    wcsncpy_s(toastActionLabel, actionLabel ? actionLabel : L"", _TRUNCATE);
+    if (message == nullptr || message[0] == L'\0') {
+        ClearToast();
+        return;
+    }
+    CopyWcSafe(toast, std::size(toast), message);
+    toastTick   = GetTickCount64();
     toastAction = action;
-    toastTick = GetTickCount64();
+    CopyWcSafe(toastActionLabel, std::size(toastActionLabel), actionLabel);
 }
 
 void AppModel::ClearToast() noexcept {
-    toast[0] = L'\0';
-    toastAction = UiAction{};
+    toast[0]            = L'\0';
+    toastTick           = 0;
+    toastAction         = UiAction{};
+    toastActionLabel[0] = L'\0';
 }
+
+// =====================================================================================
+//  Persistence, Migration & JSON Import/Export
+// =====================================================================================
 
 void AppModel::ResolveProfilePaths() noexcept {
     wchar_t exePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    if (len > 0U && len < MAX_PATH) {
-        if (wchar_t* slash = std::wcsrchr(exePath, L'\\')) {
-            *(slash + 1) = L'\0';
-        }
-        wcscpy_s(dataDir, exePath);
+    GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    if (wchar_t* slash = wcsrchr(exePath, L'\\')) {
+        *slash = L'\0';
+    }
+    swprintf_s(fallbackDir, L"%ls\\Data", exePath);
+
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &localAppData)) &&
+        localAppData != nullptr) {
+        swprintf_s(dataDir, L"%ls\\Mask", localAppData);
+        CoTaskMemFree(localAppData);
     } else {
-        wcscpy_s(dataDir, L".\\");
+        CopyWcSafe(dataDir, std::size(dataDir), fallbackDir);
     }
 
-    wchar_t localAppData[MAX_PATH]{};
-    const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
-    if (envLen > 0U && envLen < MAX_PATH - 24U) {
-        std::swprintf(fallbackDir, std::size(fallbackDir), L"%ls\\Mask\\", localAppData);
-    }
-    UpdateActiveBankPaths();
+    CreateDirectoryW(dataDir, nullptr);
+    UpdateWorkspacePaths();
 }
 
-void AppModel::BuildBankFilePath(wchar_t* out, size_t cap, const wchar_t* dir, const wchar_t* stem, uint8_t bank) const noexcept {
-    if (bank == 0U) {
-        std::swprintf(out, cap, L"%ls%ls.bin", dir, stem);
-    } else {
-        std::swprintf(out, cap, L"%ls%ls_%u.bin", dir, stem, static_cast<unsigned>(bank + 1U));
-    }
-}
+void AppModel::UpdateWorkspacePaths() noexcept {
+    wchar_t portableFlag[MAX_PATH]{};
+    swprintf_s(portableFlag, L"%ls\\portable.flag", fallbackDir);
+    wchar_t portableWs[MAX_PATH]{};
+    swprintf_s(portableWs, L"%ls\\workspace.v3.json", fallbackDir);
+    const bool usePortable = FileExistsW(portableFlag) || FileExistsW(portableWs);
 
-void AppModel::UpdateActiveBankPaths() noexcept {
-    const uint8_t bank = (settings.activeProfileBank < mask::settings::kProfileBankCount)
-        ? settings.activeProfileBank : 0U;
-    BuildBankFilePath(profilePath, std::size(profilePath), dataDir, L"profiles", bank);
-    if (fallbackDir[0] != L'\0') {
-        BuildBankFilePath(fallbackPath, std::size(fallbackPath), fallbackDir, L"profiles", bank);
-    }
+    const wchar_t* primaryDir   = (usePortable && fallbackDir[0] != L'\0') ? fallbackDir : dataDir;
+    const wchar_t* secondaryDir = (usePortable && dataDir[0] != L'\0')     ? dataDir     : fallbackDir;
+
+    swprintf_s(workspaceJsonPath, L"%ls\\workspace.v3.json", primaryDir);
+    swprintf_s(fallbackWorkspaceJsonPath, L"%ls\\workspace.v3.json", secondaryDir);
 }
 
 bool AppModel::SaveSettingsOnly() noexcept {
-    wcsncpy_s(settings.mouseProfileId, mouseProfileId, _TRUNCATE);
-    wcsncpy_s(settings.keyboardProfileId, keyboardProfileId, _TRUNCATE);
+    UpdateWorkspacePaths();
+    wchar_t portableFlag[MAX_PATH]{};
+    swprintf_s(portableFlag, L"%ls\\portable.flag", fallbackDir);
+    const bool usePortable = FileExistsW(portableFlag);
+    const wchar_t* targetDir = usePortable ? fallbackDir : dataDir;
+    CreateDirectoryW(targetDir, nullptr);
+
     wchar_t path[MAX_PATH]{};
-    std::swprintf(path, std::size(path), L"%lssettings.bin", dataDir);
-    bool ok = mask::settings::SaveSettings(path, settings);
-    if (!ok && fallbackDir[0] != L'\0' && std::wcscmp(dataDir, fallbackDir) != 0) {
-        std::swprintf(path, std::size(path), L"%lssettings.bin", fallbackDir);
-        ok = mask::settings::SaveSettings(path, settings);
-        if (ok) {
-            wcscpy_s(dataDir, fallbackDir);
-            UpdateActiveBankPaths();
-        }
-    }
-    return ok;
+    swprintf_s(path, L"%ls\\settings.bin", targetDir);
+    return mask::settings::SaveSettings(path, settings);
 }
 
 bool AppModel::LoadSettingsFromDisk() noexcept {
-    wchar_t path[MAX_PATH]{};
-    std::swprintf(path, std::size(path), L"%lssettings.bin", dataDir);
-    bool ok = mask::settings::LoadSettings(path, settings);
-    if (!ok && fallbackDir[0] != L'\0') {
-        std::swprintf(path, std::size(path), L"%lssettings.bin", fallbackDir);
-        ok = mask::settings::LoadSettings(path, settings);
-        if (ok) {
-            wcscpy_s(dataDir, fallbackDir);
-        }
+    UpdateWorkspacePaths();
+    wchar_t path1[MAX_PATH]{};
+    wchar_t path2[MAX_PATH]{};
+    swprintf_s(path1, L"%ls\\settings.bin", dataDir);
+    swprintf_s(path2, L"%ls\\settings.bin", fallbackDir);
+
+    mask::settings::AppSettings loaded{};
+    if (mask::settings::LoadSettings(path1, loaded) ||
+        (wcscmp(path1, path2) != 0 && mask::settings::LoadSettings(path2, loaded))) {
+        settings = loaded;
+        mask::settings::SanitizeSettings(settings);
+        sharedState_.simulateOnly.store(settings.simulateOnlyDefault, std::memory_order_release);
+        UpdateWorkspacePaths();
+        ApplySettings();
+        return true;
     }
-    settings.startWithWindows = mask::settings::QueryStartWithWindows();
+
     ApplySettings();
-    UpdateActiveBankPaths();
-    return ok;
+    return false;
 }
 
 bool AppModel::SaveToDisk() noexcept {
-    UpdateActiveBankPaths();
-    const uint8_t bank = (settings.activeProfileBank < mask::settings::kProfileBankCount)
-        ? settings.activeProfileBank : 0U;
+    UpdateWorkspacePaths();
+    wchar_t portableFlag[MAX_PATH]{};
+    swprintf_s(portableFlag, L"%ls\\portable.flag", fallbackDir);
+    const wchar_t* primaryDir = FileExistsW(portableFlag) ? fallbackDir : dataDir;
+    CreateDirectoryW(primaryDir, nullptr);
 
-    auto buffer = std::make_unique<uint8_t[]>(storage::kHeaderBytes + storage::kPayloadBytes);
-    if (!buffer) {
+    const bool wsOk = mask::profile_json_v3::SaveWorkspaceToJsonFile(workspaceJsonPath, workspace);
+    const bool stOk = SaveSettingsOnly();
+    if (!wsOk || !stOk) {
         saveState = SaveState::Failed;
         return false;
     }
-    std::memcpy(buffer.get(), &storage::kMagic, 4U);
-    std::memcpy(buffer.get() + 4U, &storage::kVersion, 4U);
-    std::memcpy(buffer.get() + storage::kHeaderBytes, slots.data(), storage::kPayloadBytes);
-
-    bool ok = storage::WriteFileAtomic(profilePath, buffer.get(), storage::kHeaderBytes + storage::kPayloadBytes);
-    if (!ok && fallbackDir[0] != L'\0' && std::wcscmp(dataDir, fallbackDir) != 0) {
-        wcscpy_s(dataDir, fallbackDir);
-        UpdateActiveBankPaths();
-        ok = storage::WriteFileAtomic(profilePath, buffer.get(), storage::kHeaderBytes + storage::kPayloadBytes);
-    }
-
-    wchar_t seqPath[MAX_PATH]{};
-    wchar_t trigPath[MAX_PATH]{};
-    wchar_t remapPath[MAX_PATH]{};
-    BuildBankFilePath(seqPath,   std::size(seqPath),   dataDir, L"sequences", bank);
-    BuildBankFilePath(trigPath,  std::size(trigPath),  dataDir, L"triggers",  bank);
-    BuildBankFilePath(remapPath, std::size(remapPath), dataDir, L"remaps",    bank);
-
-    ok = mask::workflows::ComplexSequenceEngine::SaveSequences(seqPath, sequences) && ok;
-    ok = mask::triggers::PixelTriggerEngine::SaveTriggers(trigPath, triggers) && ok;
-    ok = mask::remap::RemapEngine::SaveRemaps(remapPath, remaps) && ok;
-    ok = SaveSettingsOnly() && ok;
-
-    saveState = ok ? SaveState::Saved : SaveState::Failed;
-    return ok;
+    saveState = SaveState::Saved;
+    return true;
 }
 
 int AppModel::LoadFromDisk() noexcept {
-    UpdateActiveBankPaths();
-    const uint8_t bank = (settings.activeProfileBank < mask::settings::kProfileBankCount)
-        ? settings.activeProfileBank : 0U;
+    UpdateWorkspacePaths();
 
-    auto loaded = std::make_unique<std::array<MacroConfig, mask::core::kMaxMacroSlots>>();
-    int result = 0;
-    if (loaded) {
-        wchar_t candidate[MAX_PATH + 16]{};
-        const wchar_t* bases[2] = { profilePath, fallbackPath };
-        for (int b = 0; b < 2 && result == 0; ++b) {
-            if (bases[b][0] == L'\0') continue;
-            if (storage::ReadProfileFile(bases[b], *loaded)) {
-                result = 1;
-            } else {
-                std::swprintf(candidate, std::size(candidate), L"%ls.bak", bases[b]);
-                if (storage::ReadProfileFile(candidate, *loaded)) result = 2;
-            }
-            if (result != 0 && b == 1 && fallbackDir[0] != L'\0') {
-                wcscpy_s(dataDir, fallbackDir);
-                UpdateActiveBankPaths();
-            }
-        }
+    mask::rules::RuleWorkspace loadedWs{};
+    if (mask::profile_json_v3::LoadWorkspaceFromJsonFile(workspaceJsonPath, loadedWs)) {
+        workspace = std::move(loadedWs);
+        editingGlobalBase = false;
+        RefreshEffectiveProfile();
+        saveState = SaveState::Saved;
+        return 1;
     }
 
-    if (result != 0 && loaded) {
-        for (int i = 0; i < kSlotCount; ++i) {
-            storage::Sanitize((*loaded)[static_cast<size_t>(i)], i);
-        }
-        slots = *loaded;
-    } else if (bank != 0U) {
-        for (int i = 0; i < kSlotCount; ++i) {
-            ResetSlot(i);
-        }
+    if (wcscmp(workspaceJsonPath, fallbackWorkspaceJsonPath) != 0 &&
+        mask::profile_json_v3::LoadWorkspaceFromJsonFile(fallbackWorkspaceJsonPath, loadedWs)) {
+        workspace = std::move(loadedWs);
+        editingGlobalBase = false;
+        RefreshEffectiveProfile();
+        saveState = SaveState::Saved;
+        return 2;
     }
 
-    for (int i = 0; i < kComplexSeqCount; ++i) ResetSequence(i);
-    wchar_t path[MAX_PATH]{};
-    BuildBankFilePath(path, std::size(path), dataDir, L"sequences", bank);
-    if (!mask::workflows::ComplexSequenceEngine::LoadSequences(path, sequences) && fallbackDir[0] != L'\0') {
-        BuildBankFilePath(path, std::size(path), fallbackDir, L"sequences", bank);
-        (void)mask::workflows::ComplexSequenceEngine::LoadSequences(path, sequences);
+    if (MigrateLegacyBinsNow()) {
+        return 3;
     }
 
-    for (int i = 0; i < kColorTriggerCount; ++i) ResetTrigger(i);
-    BuildBankFilePath(path, std::size(path), dataDir, L"triggers", bank);
-    if (!mask::triggers::PixelTriggerEngine::LoadTriggers(path, triggers) && fallbackDir[0] != L'\0') {
-        BuildBankFilePath(path, std::size(path), fallbackDir, L"triggers", bank);
-        (void)mask::triggers::PixelTriggerEngine::LoadTriggers(path, triggers);
-    }
-
-    for (int i = 0; i < kRemapRuleCount; ++i) ResetRemap(i);
-    BuildBankFilePath(path, std::size(path), dataDir, L"remaps", bank);
-    if (!mask::remap::RemapEngine::LoadRemaps(path, remaps) && fallbackDir[0] != L'\0') {
-        BuildBankFilePath(path, std::size(path), fallbackDir, L"remaps", bank);
-        (void)mask::remap::RemapEngine::LoadRemaps(path, remaps);
-    }
-
-    sharedState_.flushAllRequested.store(true, std::memory_order_release);
-    SyncAllSlotsToEngine();
-    EnsureValidSelection();
+    InitializeDefaults();
     saveState = SaveState::Saved;
-    return result;
+    return 0;
 }
 
-bool AppModel::ExportBankToJson(const wchar_t* path) const noexcept {
-    return mask::profile_json::ExportProfileBankToJsonFile(path, slots, sequences, triggers, remaps);
-}
-
-bool AppModel::ImportBankFromJson(const wchar_t* path, bool& outHasImportedCommands) noexcept {
-    auto impSlots = std::make_unique<std::array<MacroConfig, mask::core::kMaxMacroSlots>>();
-    auto impSeqs  = std::make_unique<std::array<ComplexSequenceConfig, mask::core::kMaxComplexSequences>>();
-    auto impTrigs = std::make_unique<std::array<ColorTriggerConfig, mask::core::kMaxColorTriggers>>();
-    auto impMaps  = std::make_unique<std::array<RemapRuleConfig, mask::core::kMaxRemapRules>>();
-    if (!impSlots || !impSeqs || !impTrigs || !impMaps) {
+bool AppModel::MigrateLegacyBinsNow() noexcept {
+    const wchar_t* srcDir = nullptr;
+    if (HasAnyLegacyBins(dataDir)) {
+        srcDir = dataDir;
+    } else if (HasAnyLegacyBins(fallbackDir)) {
+        srcDir = fallbackDir;
+    }
+    if (srcDir == nullptr) {
         return false;
     }
 
-    bool hasImportedCommands = false;
-    if (!mask::profile_json::ImportProfileBankFromJsonFile(
-            path, *impSlots, *impSeqs, *impTrigs, *impMaps, hasImportedCommands)) {
+    mask::rules::RuleWorkspace migrated{};
+    if (!mask::rules::MigrateLegacyBinsToWorkspace(srcDir, migrated)) {
         return false;
     }
 
-    for (int i = 0; i < kSlotCount; ++i) {
-        storage::Sanitize((*impSlots)[static_cast<size_t>(i)], i);
+    mask::rules::SanitizeRuleWorkspace(migrated);
+    workspace         = std::move(migrated);
+    editingGlobalBase = false;
+    RefreshEffectiveProfile();
+    selectedRuleIdx = effectiveProfile.rules.empty() ? -1 : 0;
+    selectedNodeIdx = -1;
+
+    (void)SaveToDisk();
+    return true;
+}
+
+bool AppModel::ExportActiveProfileToJson(const wchar_t* path) const noexcept {
+    if (path == nullptr || path[0] == L'\0') {
+        return false;
     }
-    for (int i = 0; i < kColorTriggerCount; ++i) {
-        storage::SanitizeTrigger((*impTrigs)[static_cast<size_t>(i)], i);
+    const auto& prof = EditableTargetProfile();
+    return mask::profile_json_v3::ExportProfileToJsonFile(path, prof);
+}
+
+bool AppModel::ImportProfileFromJson(const wchar_t* path, bool& outHasImportedCommands) noexcept {
+    outHasImportedCommands = false;
+    if (path == nullptr || path[0] == L'\0') {
+        return false;
     }
 
-    slots     = *impSlots;
-    sequences = *impSeqs;
-    triggers  = *impTrigs;
-    remaps    = *impMaps;
-    outHasImportedCommands = hasImportedCommands;
+    mask::rules::RuleProfile imported{};
+    if (!mask::profile_json_v3::ImportProfileFromJsonFile(path, imported, outHasImportedCommands)) {
+        return false;
+    }
 
-    sharedState_.flushAllRequested.store(true, std::memory_order_release);
-    SyncAllSlotsToEngine();
-    EnsureValidSelection();
+    imported.profileId = GenerateUniqueProfileId(workspace);
+    for (auto& r : imported.rules) {
+        r.id = GenerateUniqueRuleId(workspace, "imp");
+        EnsureRuleIdAndTrigger(r);
+        MarkRuleCommandsUntrusted(r, outHasImportedCommands);
+    }
+
+    workspace.profiles.push_back(std::move(imported));
+    editingGlobalBase          = false;
+    workspace.activeProfileIdx = workspace.profiles.size() - 1U;
+    RefreshEffectiveProfile();
     MarkDirty();
+    SyncAndCompileToEngine();
+    return true;
+}
+
+bool AppModel::ExportWorkspaceToJson(const wchar_t* path) const noexcept {
+    if (path == nullptr || path[0] == L'\0') {
+        return false;
+    }
+    return mask::profile_json_v3::SaveWorkspaceToJsonFile(path, workspace);
+}
+
+bool AppModel::ImportWorkspaceFromJson(const wchar_t* path, bool& outHasImportedCommands) noexcept {
+    outHasImportedCommands = false;
+    if (path == nullptr || path[0] == L'\0') {
+        return false;
+    }
+
+    mask::rules::RuleWorkspace imported{};
+    if (!mask::profile_json_v3::LoadWorkspaceFromJsonFile(path, imported)) {
+        return false;
+    }
+
+    for (auto& r : imported.globalBase.rules) {
+        EnsureRuleIdAndTrigger(r);
+        MarkRuleCommandsUntrusted(r, outHasImportedCommands);
+    }
+    for (auto& prof : imported.profiles) {
+        for (auto& r : prof.rules) {
+            EnsureRuleIdAndTrigger(r);
+            MarkRuleCommandsUntrusted(r, outHasImportedCommands);
+        }
+    }
+
+    mask::rules::SanitizeRuleWorkspace(imported);
+    workspace         = std::move(imported);
+    editingGlobalBase = false;
+    RefreshEffectiveProfile();
+    MarkDirty();
+    SyncAndCompileToEngine();
     return true;
 }
 

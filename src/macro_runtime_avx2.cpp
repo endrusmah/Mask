@@ -43,4 +43,38 @@ uint64_t EvaluateExpiredMaskAvx2Bmi2Impl(
     return expiredMask & activeMask;
 }
 
+uint32_t ComputeTemplateSad16x16Avx2(const uint8_t* a, const uint8_t* b) noexcept {
+    if (a == nullptr || b == nullptr) {
+        return 0U;
+    }
+    __m256i acc = _mm256_setzero_si256();
+    for (size_t offset = 0U; offset < 256U; offset += 32U) {
+        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + offset));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + offset));
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+    }
+    const __m128i lo   = _mm256_castsi256_si128(acc);
+    const __m128i hi   = _mm256_extracti128_si256(acc, 1);
+    const __m128i sum2 = _mm_add_epi64(lo, hi);
+    const __m128i sum1 = _mm_add_epi64(sum2, _mm_srli_si128(sum2, 8));
+    return static_cast<uint32_t>(_mm_cvtsi128_si64(sum1));
+}
+
+uint32_t ComputeTemplateSad32x32Avx2(const uint8_t* a, const uint8_t* b) noexcept {
+    if (a == nullptr || b == nullptr) {
+        return 0U;
+    }
+    __m256i acc = _mm256_setzero_si256();
+    for (size_t offset = 0U; offset < 1024U; offset += 32U) {
+        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + offset));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + offset));
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+    }
+    const __m128i lo   = _mm256_castsi256_si128(acc);
+    const __m128i hi   = _mm256_extracti128_si256(acc, 1);
+    const __m128i sum2 = _mm_add_epi64(lo, hi);
+    const __m128i sum1 = _mm_add_epi64(sum2, _mm_srli_si128(sum2, 8));
+    return static_cast<uint32_t>(_mm_cvtsi128_si64(sum1));
+}
+
 } // namespace mask::runtime

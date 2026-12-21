@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MaskDeterministicEngine VERSION 2.4.0 LANGUAGES CXX RC)
+project(MaskDeterministicEngine VERSION 3.0.0 LANGUAGES CXX RC)
 
 if(NOT MSVC)
     message(FATAL_ERROR "MaskDeterministicEngine supports only Windows x64 with MSVC.")
@@ -14,7 +14,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MaskDeterministicEngine requires a 64-bit (x86_64) target architecture.")
 endif()
 
-find_program(DOTNET_EXECUTABLE dotnet REQUIRED)
+find_program(DOTNET_EXECUTABLE dotnet)
 
 add_executable(MaskEngine
     src/main.cpp
@@ -26,17 +26,32 @@ add_executable(MaskEngine
     src/app_selftest.cpp
     src/app_model.cpp
     src/app_settings.cpp
-    src/app_view.cpp
-    src/app_view_editors.cpp
+    src/rule_model.cpp
+    src/rule_compiler.cpp
     src/profile_json.cpp
+    src/profile_json_v3.cpp
     src/ui_anim.cpp
     src/ui_gpu_renderer.cpp
+    src/app_view.cpp
+    src/app_view_canvas.cpp
+    src/app_view_popovers.cpp
+    src/app_view_keymap.cpp
+    src/app_view_settings.cpp
+    src/radial_overlay.cpp
+    src/macro_recorder.cpp
+    src/app_switcher.cpp
     src/timing_engine.cpp
+    src/native_hid_transport.cpp
     src/hidmaestro_bridge.cpp
     src/input_pipeline.cpp
+    src/gamepad_engine.cpp
     src/macro_runtime.cpp
     src/macro_runtime_avx2.cpp
+    src/parallel_output_hub.cpp
+    src/parallel_rule_scheduler.cpp
+    src/eyedropper_overlay.cpp
     src/pixel_trigger_engine.cpp
+    src/audio_trigger_engine.cpp
     src/complex_sequence_engine.cpp
     src/remap_engine.cpp
     src/watchdog.cpp
@@ -60,12 +75,12 @@ target_compile_options(MaskEngine PRIVATE
     /utf-8       # source and execution character sets are UTF-8, whatever the PC's code page
     /W4
     /wd4324
-    /WX-
+    /WX
     /permissive-
     /Zc:__cplusplus
     /EHsc
-    $<$<CONFIG:Release>:/O2 /Oi /Ot /GL /fp:fast>
-    $<$<CONFIG:RelWithDebInfo>:/O2 /Oi /Ot /Zi /fp:fast>
+    $<$<CONFIG:Release>:/O2 /Oi /Ot /GL>
+    $<$<CONFIG:RelWithDebInfo>:/O2 /Oi /Ot /Zi>
 )
 
 # Isolate AVX2 codegen strictly to the CPUID-gated runtime kernel TU.
@@ -75,53 +90,55 @@ set_source_files_properties(src/macro_runtime_avx2.cpp PROPERTIES
 
 target_link_options(MaskEngine PRIVATE
     $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
-    # GUI app: no console window next to the main window. main() stays the entry point, and
-    # `MaskEngine.exe --self-test` still prints to the terminal it was started from.
     /SUBSYSTEM:WINDOWS
-    /ENTRY:mainCRTStartup
 )
 
+# 100% Native Win32 links only — ZERO .NET / hostfxr / mscoree / coreclr dependency.
 target_link_libraries(MaskEngine PRIVATE
-    kernel32
-    user32
-    shell32
-    comdlg32
-    advapi32
     ole32
-    psapi
-    wtsapi32
-    winmm
+    setupapi
+    comdlg32
     avrt
     d3d11
     dxgi
     d2d1
     dwrite
     d3dcompiler
-    gdi32
-    dwmapi
     gameinput
+    wtsapi32
+    psapi
+    dwmapi
+    winmm
+    user32
+    shell32
+    gdi32
+    advapi32
+    kernel32
 )
 
-# Dependency-tracked incremental build for Mask.HIDMaestroBridge.dll and HIDMaestro.Core.dll staging.
-set(MASK_BRIDGE_STAMP "${CMAKE_CURRENT_BINARY_DIR}/bridge-$<CONFIG>.stamp")
-add_custom_command(
-    OUTPUT "${MASK_BRIDGE_STAMP}"
-    COMMAND ${CMAKE_COMMAND} -E env --unset=LIB
-            "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/Mask.HIDMaestroBridge.csproj"
-            -c Release
-            -o "$<TARGET_FILE_DIR:MaskEngine>"
-            --nologo
-            -v quiet
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+# Optional dependency-tracked cold-path elevated UMDF2 virtual device provisioner.
+# MaskEngine.exe has ZERO compile/link/runtime dependency on .NET; it launches MaskHidProvisioner.exe
+# only out-of-process during cold-path hardware provisioning.
+if(DOTNET_EXECUTABLE)
+    set(MASK_PROVISIONER_STAMP "${CMAKE_CURRENT_BINARY_DIR}/provisioner-$<CONFIG>.stamp")
+    add_custom_command(
+        OUTPUT "${MASK_PROVISIONER_STAMP}"
+        COMMAND ${CMAKE_COMMAND} -E env --unset=LIB
+                "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/src/provisioner/Mask.HIDMaestroProvisioner.csproj"
+                -c Release
+                -o "$<TARGET_FILE_DIR:MaskEngine>"
+                --nologo
+                -v quiet
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/lib/HIDMaestro.Core.dll"
+                "$<TARGET_FILE_DIR:MaskEngine>/HIDMaestro.Core.dll"
+        COMMAND ${CMAKE_COMMAND} -E touch "${MASK_PROVISIONER_STAMP}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/provisioner/Mask.HIDMaestroProvisioner.csproj"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/provisioner/Program.cs"
             "${CMAKE_CURRENT_SOURCE_DIR}/lib/HIDMaestro.Core.dll"
-            "$<TARGET_FILE_DIR:MaskEngine>/HIDMaestro.Core.dll"
-    COMMAND ${CMAKE_COMMAND} -E touch "${MASK_BRIDGE_STAMP}"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/Mask.HIDMaestroBridge.csproj"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/HIDMaestroBridge.cs"
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/HIDMaestro.Core.dll"
-    COMMENT "Building Mask.HIDMaestroBridge.dll (only when bridge files change)..."
-    VERBATIM
-)
-add_custom_target(MaskBridge ALL DEPENDS "${MASK_BRIDGE_STAMP}")
-add_dependencies(MaskEngine MaskBridge)
+        COMMENT "Building MaskHidProvisioner.exe (cold-path only, triggered when provisioner inputs change)..."
+        VERBATIM
+    )
+    add_custom_target(MaskProvisioner ALL DEPENDS "${MASK_PROVISIONER_STAMP}")
+endif()

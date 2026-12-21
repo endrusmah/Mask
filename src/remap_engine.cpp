@@ -6,6 +6,7 @@
 #endif
 
 #include "remap_engine.hpp"
+#include "hidmaestro_bridge.hpp"
 
 #include <windows.h>
 #include <intrin.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -48,7 +50,7 @@ inline constexpr const wchar_t* kHookWndClass  = L"MaskRemapHookMsgWindow";
            b == VK_XBUTTON1 || b == VK_XBUTTON2;
 }
 
-[[nodiscard]] bool IsProtectedSafetyVk(uint16_t vk, uint16_t pauseVk, uint16_t stopAllVk) noexcept {
+[[nodiscard]] constexpr bool IsProtectedSafetyVk(uint16_t vk, uint16_t pauseVk, uint16_t stopAllVk) noexcept {
     const uint16_t b = static_cast<uint16_t>(vk & 0xFFU);
     if (b == 0U || b == VK_ESCAPE || b == VK_LCONTROL || b == VK_RCONTROL || b == VK_CONTROL) {
         return true;
@@ -60,6 +62,79 @@ inline constexpr const wchar_t* kHookWndClass  = L"MaskRemapHookMsgWindow";
         return true;
     }
     return false;
+}
+
+[[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0U; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca - 'A' + 'a') : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb - 'A' + 'a') : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool TryParseVidPidFromAscii(const char* text, size_t len, uint16_t& outVid, uint16_t& outPid) noexcept {
+    if (text == nullptr || len < 9U) {
+        return false;
+    }
+    auto parseHex4 = [](const char* p, uint16_t& out) noexcept -> bool {
+        uint16_t v = 0U;
+        for (int i = 0; i < 4; ++i) {
+            const char c = p[i];
+            uint16_t nib = 0U;
+            if (c >= '0' && c <= '9')      nib = static_cast<uint16_t>(c - '0');
+            else if (c >= 'A' && c <= 'F') nib = static_cast<uint16_t>(c - 'A' + 10);
+            else if (c >= 'a' && c <= 'f') nib = static_cast<uint16_t>(c - 'a' + 10);
+            else return false;
+            v = static_cast<uint16_t>((v << 4U) | nib);
+        }
+        out = v;
+        return true;
+    };
+    if (len == 9U && text[4] == ':') {
+        return parseHex4(text, outVid) && parseHex4(text + 5, outPid);
+    }
+    for (size_t i = 0U; i + 17U <= len; ++i) {
+        const bool isVidPrefix =
+            (text[i] == 'V' || text[i] == 'v') &&
+            (text[i + 1] == 'I' || text[i + 1] == 'i') &&
+            (text[i + 2] == 'D' || text[i + 2] == 'd') &&
+            (text[i + 3] == '_');
+        const bool isPidPrefix =
+            (text[i + 8] == '&') &&
+            (text[i + 9] == 'P' || text[i + 9] == 'p') &&
+            (text[i + 10] == 'I' || text[i + 10] == 'i') &&
+            (text[i + 11] == 'D' || text[i + 11] == 'd') &&
+            (text[i + 12] == '_');
+        if (isVidPrefix && isPidPrefix) {
+            return parseHex4(text + i + 4, outVid) && parseHex4(text + i + 13, outPid);
+        }
+    }
+    return false;
+}
+
+void CopyUtf8ToWideCapped(std::string_view utf8, wchar_t* dst, size_t dstCap) noexcept {
+    if (dst == nullptr || dstCap == 0U) {
+        return;
+    }
+    dst[0] = L'\0';
+    if (utf8.empty()) {
+        return;
+    }
+    const int n = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), dst, static_cast<int>(dstCap - 1U));
+    if (n > 0) {
+        dst[static_cast<size_t>(n)] = L'\0';
+    } else {
+        dst[0] = L'\0';
+    }
 }
 
 [[nodiscard]] constexpr uint16_t NormalizeHookVk(uint16_t vk, DWORD scanCode, DWORD flags) noexcept {
@@ -686,12 +761,15 @@ RemapEngine::RemapEngine(mask::core::EngineSharedState& sharedState) noexcept
     : sharedState_(sharedState)
     , echoWindowTsc_(Estimate50MsTscCycles()) {
     InitializeSRWLock(&ruleLock_);
+    InitializeSRWLock(&snapLock_);
+    InitializeSRWLock(&mouseCurveLock_);
     InitializeSRWLock(&monitorLock_);
     InitializeSRWLock(&holdLock_);
     InitializeSRWLock(&rawLock_);
     InitializeSRWLock(&corrLock_);
     InitializeSRWLock(&hookLock_);
 
+    tscFreqHz_.store(echoWindowTsc_.load(std::memory_order_relaxed) * 20ULL, std::memory_order_relaxed);
     for (size_t i = 0; i < mask::core::kMaxRemapRules; ++i) {
         rules_[i].slotIndex = static_cast<uint8_t>(i);
     }
@@ -716,7 +794,7 @@ void RemapEngine::Stop() noexcept {
     ShutdownHooks();
 }
 
-void RemapEngine::RefreshMonitors() noexcept {
+int RemapEngine::EnumMonitors(std::array<MonitorRectInfo, kMaxMonitors>& outMonitors) noexcept {
     struct EnumCtx {
         std::array<MonitorRectInfo, kMaxMonitors> list{};
         int count{0};
@@ -777,9 +855,17 @@ void RemapEngine::RefreshMonitors() noexcept {
         }
     }
 
+    outMonitors = ctx.list;
+    return ctx.count;
+}
+
+void RemapEngine::RefreshMonitors() noexcept {
+    std::array<MonitorRectInfo, kMaxMonitors> list{};
+    const int count = EnumMonitors(list);
+
     AcquireSRWLockExclusive(&monitorLock_);
-    monitors_     = ctx.list;
-    monitorCount_ = ctx.count;
+    monitors_     = list;
+    monitorCount_ = count;
     ReleaseSRWLockExclusive(&monitorLock_);
 
     RefreshRawInputDevices();
@@ -791,6 +877,53 @@ int RemapEngine::GetMonitors(std::array<MonitorRectInfo, 8>& outMonitors) const 
     const int count = monitorCount_;
     ReleaseSRWLockShared(&monitorLock_);
     return count;
+}
+
+void RemapEngine::ApplyNicknamesLocked() noexcept {
+    for (int i = 0; i < rawDeviceCount_; ++i) {
+        auto& dev = rawDevices_[static_cast<size_t>(i)];
+        const auto& hwName = rawHardwareNames_[static_cast<size_t>(i)];
+        dev.nickname[0] = L'\0';
+        std::wmemcpy(dev.displayName, hwName.data(), hwName.size());
+        dev.displayName[std::size(dev.displayName) - 1] = L'\0';
+
+        const mask::rules::DeviceNickname* matched = nullptr;
+        for (const auto& dn : deviceNicknames_) {
+            if (!dn.deviceId.empty() && EqualsIgnoreCaseAscii(dn.deviceId, dev.deviceIdHex) && !dn.nickname.empty()) {
+                matched = &dn;
+                break;
+            }
+        }
+        if (matched == nullptr && (dev.vendorId != 0U || dev.productId != 0U)) {
+            for (const auto& dn : deviceNicknames_) {
+                if ((dn.vid != 0U || dn.pid != 0U) &&
+                    dn.vid == dev.vendorId && dn.pid == dev.productId && !dn.nickname.empty()) {
+                    matched = &dn;
+                    break;
+                }
+            }
+        }
+        if (matched != nullptr) {
+            CopyUtf8ToWideCapped(matched->nickname, dev.nickname, std::size(dev.nickname));
+            if (dev.nickname[0] != L'\0') {
+                wcsncpy_s(dev.displayName, dev.nickname, _TRUNCATE);
+            }
+        }
+    }
+}
+
+void RemapEngine::ApplyDeviceNicknames(const std::vector<mask::rules::DeviceNickname>& nicknames) noexcept {
+    ApplyDeviceNicknames(nicknames.data(), nicknames.size());
+}
+
+void RemapEngine::ApplyDeviceNicknames(const mask::rules::DeviceNickname* nicknames, size_t count) noexcept {
+    AcquireSRWLockExclusive(&rawLock_);
+    deviceNicknames_.clear();
+    if (nicknames != nullptr && count > 0U) {
+        deviceNicknames_.assign(nicknames, nicknames + count);
+    }
+    ApplyNicknamesLocked();
+    ReleaseSRWLockExclusive(&rawLock_);
 }
 
 void RemapEngine::RefreshRawInputDevices() noexcept {
@@ -894,6 +1027,7 @@ void RemapEngine::RefreshRawInputDevices() noexcept {
             auto& dst = newDevices[static_cast<size_t>(newDevCount++)];
             dst       = mask::input::PhysicalDeviceInfo{};
             std::memcpy(dst.deviceIdBytes, devIdBytes, sizeof(dst.deviceIdBytes));
+            mask::input::FormatDeviceIdHex(dst.deviceIdBytes, dst.deviceIdHex);
             dst.vendorId   = vid;
             dst.productId  = pid;
             dst.isKeyboard = (devKind == 1U);
@@ -936,6 +1070,12 @@ void RemapEngine::RefreshRawInputDevices() noexcept {
     rawHandleCount_ = newHandleCount;
     rawDevices_     = newDevices;
     rawDeviceCount_ = newDevCount;
+    for (int i = 0; i < rawDeviceCount_; ++i) {
+        std::wmemcpy(rawHardwareNames_[static_cast<size_t>(i)].data(),
+                     rawDevices_[static_cast<size_t>(i)].displayName,
+                     40U);
+    }
+    ApplyNicknamesLocked();
     ReleaseSRWLockExclusive(&rawLock_);
 }
 
@@ -975,6 +1115,141 @@ void RemapEngine::UpdateAllRules(
     ReleaseSRWLockExclusive(&ruleLock_);
 
     RecomputeSuppressedMask();
+}
+
+void RemapEngine::SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holder) noexcept {
+    AcquireSRWLockExclusive(&snapLock_);
+    snapshotHolder_ = holder;
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> acquired;
+    uint64_t newGen = 0ULL;
+    if (holder != nullptr) {
+        acquired = holder->AcquireSnapshot();
+        newGen   = holder->PublishedGeneration();
+    }
+    activeSnapshot_ = acquired;
+    cachedSnapshotGen_.store(newGen, std::memory_order_release);
+    ReleaseSRWLockExclusive(&snapLock_);
+
+    ResetMouseCurveTracking();
+    RecomputeSuppressedMask();
+}
+
+void RemapEngine::SetCompiledSnapshot(std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> snapshot) noexcept {
+    const uint64_t newGen = (snapshot != nullptr) ? snapshot->generation : 0ULL;
+    AcquireSRWLockExclusive(&snapLock_);
+    snapshotHolder_ = nullptr;
+    activeSnapshot_ = std::move(snapshot);
+    cachedSnapshotGen_.store(newGen, std::memory_order_release);
+    ReleaseSRWLockExclusive(&snapLock_);
+
+    ResetMouseCurveTracking();
+    RecomputeSuppressedMask();
+}
+
+void RemapEngine::SyncSnapshotIfChanged() noexcept {
+    mask::runtime::CompiledSnapshotHolder* holder = nullptr;
+    AcquireSRWLockShared(&snapLock_);
+    holder = snapshotHolder_;
+    ReleaseSRWLockShared(&snapLock_);
+    if (holder == nullptr) {
+        return;
+    }
+    const uint64_t pubGen = holder->PublishedGeneration();
+    if (pubGen != cachedSnapshotGen_.load(std::memory_order_acquire)) {
+        auto acquired = holder->AcquireSnapshot();
+        AcquireSRWLockExclusive(&snapLock_);
+        if (snapshotHolder_ == holder) {
+            activeSnapshot_ = std::move(acquired);
+            cachedSnapshotGen_.store(pubGen, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&snapLock_);
+        ResetMouseCurveTracking();
+        RecomputeSuppressedMask();
+    }
+}
+
+std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> RemapEngine::GetSnapshotCopy() const noexcept {
+    AcquireSRWLockShared(&snapLock_);
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> copy = activeSnapshot_;
+    ReleaseSRWLockShared(&snapLock_);
+    return copy;
+}
+
+uint32_t RemapEngine::GetActiveLayerMask() const noexcept {
+    uint32_t mask = sharedState_.activeLayerMask.load(std::memory_order_acquire) | 1U;
+    const uint8_t legacyLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
+    if (legacyLayer < mask::core::kMaxLayers) {
+        mask |= (1U << legacyLayer);
+    }
+    return mask;
+}
+
+uint8_t RemapEngine::GetHighestActiveLayer() const noexcept {
+    const uint32_t mask = GetActiveLayerMask();
+    unsigned long highest = 0;
+    if (mask != 0U && _BitScanReverse(&highest, mask)) {
+        return static_cast<uint8_t>(highest);
+    }
+    return 0U;
+}
+
+bool RemapEngine::IsMouseCurveNonIdentity(const mask::runtime::LayerMouseCurve& curve) noexcept {
+    if (!curve.enabled) {
+        return false;
+    }
+    constexpr float kEps = 1e-4f;
+    return (std::fabs(curve.sensMultiplier - 1.0f) > kEps) ||
+           (std::fabs(curve.accelStrength) > kEps) ||
+           (std::fabs(curve.xScale - 1.0f) > kEps) ||
+           (std::fabs(curve.yScale - 1.0f) > kEps);
+}
+
+void RemapEngine::ResetMouseCurveTracking() noexcept {
+    AcquireSRWLockExclusive(&mouseCurveLock_);
+    hasLastHookPt_    = false;
+    mouseFracAccumX_  = 0.0;
+    mouseFracAccumY_  = 0.0;
+    lastMouseMoveTsc_ = 0ULL;
+    ReleaseSRWLockExclusive(&mouseCurveLock_);
+}
+
+void RemapEngine::StampVirtualMouseMoveEcho(uint64_t nowTsc) noexcept {
+    if (nowTsc == 0ULL) {
+        unsigned int aux = 0;
+        nowTsc = __rdtscp(&aux);
+    }
+    const uint64_t winTsc  = echoWindowTsc_.load(std::memory_order_relaxed);
+    const uint64_t prevTsc = virtualMoveEchoTsc_.exchange(nowTsc, std::memory_order_acq_rel);
+    if (prevTsc != 0ULL && nowTsc > prevTsc && (nowTsc - prevTsc) > winTsc) {
+        virtualMoveEchoCount_.store(1U, std::memory_order_release);
+    } else {
+        virtualMoveEchoCount_.fetch_add(1U, std::memory_order_acq_rel);
+    }
+}
+
+bool RemapEngine::ConsumeVirtualMouseMoveEcho(uint64_t nowTsc) noexcept {
+    const uint64_t winTsc = echoWindowTsc_.load(std::memory_order_relaxed);
+    constexpr uint64_t kMaxCrossCoreSkewTsc = 100'000ULL;
+    uint32_t cnt = virtualMoveEchoCount_.load(std::memory_order_acquire);
+    while (cnt > 0U) {
+        const uint64_t stampTsc = virtualMoveEchoTsc_.load(std::memory_order_acquire);
+        const bool fresh = (nowTsc >= stampTsc)
+            ? ((nowTsc - stampTsc) <= winTsc)
+            : ((stampTsc - nowTsc) <= kMaxCrossCoreSkewTsc);
+        if (!fresh) {
+            if (virtualMoveEchoTsc_.load(std::memory_order_acquire) == stampTsc) {
+                virtualMoveEchoCount_.compare_exchange_strong(cnt, 0U, std::memory_order_acq_rel, std::memory_order_acquire);
+            } else {
+                cnt = virtualMoveEchoCount_.load(std::memory_order_acquire);
+                continue;
+            }
+            return false;
+        }
+        if (virtualMoveEchoCount_.compare_exchange_weak(cnt, cnt - 1U, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void RemapEngine::OnPhysicalDeviceTransition(
@@ -1025,17 +1300,36 @@ void RemapEngine::OnPhysicalDeviceTransition(
         return;
     }
 
-    uint8_t activeLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
-    if (activeLayer >= mask::core::kMaxRemapLayers) {
-        activeLayer = 0U;
-    }
-    const bool unlocked = sharedState_.remapUnlocked.load(std::memory_order_acquire);
+    SyncSnapshotIfChanged();
+    const uint32_t activeLayerMask = GetActiveLayerMask();
+    const uint8_t highestLayer     = GetHighestActiveLayer();
+    const bool unlocked            = sharedState_.remapUnlocked.load(std::memory_order_acquire);
 
     CorrelatedDevice corr{};
     if (deviceId != nullptr) {
         corr.hasGiId = true;
         std::memcpy(corr.giIdBytes, deviceId, 32U);
+        mask::input::FormatDeviceIdHex(corr.giIdBytes, corr.giIdHex);
         ResolveAliasVidPidFromGi(deviceId, corr.vendorId, corr.productId);
+    }
+
+    if (const auto snap = GetSnapshotCopy()) {
+        bool remapExecutesAction = false;
+        const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
+            *snap, boundedVk, deviceKind, activeLayerMask, unlocked, corr, remapExecutesAction);
+        if (compWinner != nullptr) {
+            const bool shouldSuppress =
+                compWinner->suppressTrigger || compWinner->isPureBlockKey;
+            ExecuteCompiledRuleOnDown(
+                *snap, *compWinner, remapExecutesAction, deviceId, boundedVk,
+                highestLayer, activeLayerMask, unlocked, nowTsc, shouldSuppress);
+        }
+        return;
+    }
+
+    uint8_t activeLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
+    if (activeLayer >= mask::core::kMaxRemapLayers) {
+        activeLayer = 0U;
     }
 
     mask::core::RemapRuleConfig winner{};
@@ -1053,6 +1347,7 @@ void RemapEngine::ResetStateAndSuppression() noexcept {
     std::array<uint16_t, kMaxActiveHolds> keysToRelease{};
     size_t releaseCount  = 0U;
     bool hadShiftedLayer = false;
+    uint32_t layersToClearMask = 0U;
 
     AcquireSRWLockExclusive(&holdLock_);
     for (auto& h : activeHolds_) {
@@ -1064,6 +1359,9 @@ void RemapEngine::ResetStateAndSuppression() noexcept {
             keysToRelease[releaseCount++] = h.emittedTargetVk;
         } else if (h.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::ShiftLayerHold)) {
             hadShiftedLayer = true;
+            if (h.targetLayer > 0U && h.targetLayer < mask::core::kMaxLayers) {
+                layersToClearMask |= (1U << h.targetLayer);
+            }
         }
         h = ActiveRemapHold{};
     }
@@ -1088,9 +1386,15 @@ void RemapEngine::ResetStateAndSuppression() noexcept {
     }
 
     if (hadShiftedLayer) {
+        if (layersToClearMask != 0U) {
+            sharedState_.activeLayerMask.fetch_and(~layersToClearMask, std::memory_order_acq_rel);
+            sharedState_.activeLayerMask.fetch_or(1U, std::memory_order_acq_rel);
+        }
         sharedState_.activeRemapLayer.store(0U, std::memory_order_release);
     }
 
+    ResetMouseCurveTracking();
+    virtualMoveEchoCount_.store(0U, std::memory_order_release);
     for (auto& word : sharedState_.suppressedVkBits) {
         word.store(0ULL, std::memory_order_release);
     }
@@ -1099,9 +1403,10 @@ void RemapEngine::ResetStateAndSuppression() noexcept {
 }
 
 void RemapEngine::RecomputeSuppressedMask() noexcept {
-    const mask::core::TelemetrySnapshot snap = sharedState_.ReadTelemetry();
-    if (snap.calibratedTscFreqHz >= 500'000'000ULL) {
-        echoWindowTsc_.store(snap.calibratedTscFreqHz / 20ULL, std::memory_order_release);
+    const mask::core::TelemetrySnapshot tele = sharedState_.ReadTelemetry();
+    if (tele.calibratedTscFreqHz >= 500'000'000ULL) {
+        tscFreqHz_.store(tele.calibratedTscFreqHz, std::memory_order_release);
+        echoWindowTsc_.store(tele.calibratedTscFreqHz / 20ULL, std::memory_order_release);
     }
 
     if (!started_.load(std::memory_order_acquire) ||
@@ -1110,60 +1415,121 @@ void RemapEngine::RecomputeSuppressedMask() noexcept {
             word.store(0ULL, std::memory_order_release);
         }
         sharedState_.anySuppressionActive.store(false, std::memory_order_release);
+        ResetMouseCurveTracking();
         SyncHooks(false, false);
         return;
     }
 
-    uint8_t activeLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
-    if (activeLayer >= mask::core::kMaxRemapLayers) {
-        activeLayer = 0U;
-    }
-    const bool unlocked      = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const uint16_t pauseVk   = sharedState_.globalPauseVk.load(std::memory_order_relaxed);
-    const uint16_t stopAllVk = sharedState_.globalStopAllVk.load(std::memory_order_relaxed);
+    const uint32_t activeLayerMask = GetActiveLayerMask();
+    const uint8_t  highestLayer    = GetHighestActiveLayer();
+    const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
+    const uint16_t pauseVk         = sharedState_.globalPauseVk.load(std::memory_order_relaxed);
+    const uint16_t stopAllVk       = sharedState_.globalStopAllVk.load(std::memory_order_relaxed);
 
     uint64_t suppBits[4]{0ULL, 0ULL, 0ULL, 0ULL};
     bool wantKeyboard = false;
     bool wantMouse    = false;
 
-    AcquireSRWLockShared(&ruleLock_);
-    for (size_t i = 0; i < mask::core::kMaxRemapRules; ++i) {
-        const auto& r = rules_[i];
-        if (!r.enabled || !r.inUse) {
-            continue;
+    auto markVkForHooks = [&](uint16_t vk, bool wantsSuppress) noexcept {
+        const uint16_t b = static_cast<uint16_t>(vk & 0xFFU);
+        if (IsProtectedSafetyVk(b, pauseVk, stopAllVk)) {
+            return;
         }
-        if (r.layerIndex != activeLayer && r.layerIndex != 0U) {
-            continue;
-        }
-        if (!MatchesUnlockPolicy(r.unlockPolicy, unlocked)) {
-            continue;
-        }
-        const uint16_t srcVk = static_cast<uint16_t>(r.sourceVk & 0xFFU);
-        if (IsProtectedSafetyVk(srcVk, pauseVk, stopAllVk)) {
-            continue;
-        }
-
-        if (IsMouseButtonVk(srcVk)) {
+        if (IsMouseButtonVk(b)) {
             wantMouse = true;
         } else {
             wantKeyboard = true;
         }
-
-        const bool wantsSuppress =
-            r.suppressOriginal ||
-            (r.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::BlockKey));
         if (wantsSuppress) {
-            suppBits[srcVk >> 6] |= (1ULL << (srcVk & 63U));
-            if (srcVk == VK_SHIFT) {
+            suppBits[b >> 6] |= (1ULL << (b & 63U));
+            if (b == VK_SHIFT) {
                 suppBits[VK_LSHIFT >> 6] |= (1ULL << (VK_LSHIFT & 63U));
                 suppBits[VK_RSHIFT >> 6] |= (1ULL << (VK_RSHIFT & 63U));
-            } else if (srcVk == VK_MENU) {
+            } else if (b == VK_MENU) {
                 suppBits[VK_LMENU >> 6] |= (1ULL << (VK_LMENU & 63U));
                 suppBits[VK_RMENU >> 6] |= (1ULL << (VK_RMENU & 63U));
             }
         }
+    };
+
+    if (const auto snap = GetSnapshotCopy()) {
+        for (const auto& r : snap->rules) {
+            if (!r.enabled) {
+                continue;
+            }
+            if ((r.layerGateMask & activeLayerMask) == 0U) {
+                continue;
+            }
+            if (!EvaluateCompiledRuleConditions(*snap, r, activeLayerMask, unlocked, false)) {
+                continue;
+            }
+            const bool isRemapRule =
+                r.isPureKeyRemap || r.isPureBlockKey || r.suppressTrigger ||
+                (r.category == mask::rules::CategoryHint::Remap);
+            if (!isRemapRule) {
+                continue;
+            }
+
+            if (r.triggerMode == mask::rules::TriggerMode::Chord && r.suppressTrigger) {
+                for (const auto& ch : snap->chords) {
+                    if (ch.ruleIndex == r.ruleIndex) {
+                        for (uint32_t k = 0U; k < ch.keyCount; ++k) {
+                            markVkForHooks(snap->chordTriggerVks[ch.keyStartIdx + k], true);
+                        }
+                    }
+                }
+            } else if (r.triggerMode == mask::rules::TriggerMode::Socd && r.suppressTrigger) {
+                for (const auto& sp : snap->socdPairs) {
+                    if (sp.ruleIndex == r.ruleIndex) {
+                        markVkForHooks(sp.primaryVk, true);
+                        markVkForHooks(sp.opposingVk, true);
+                    }
+                }
+            } else if (r.triggerVk != 0U) {
+                const bool wantsSuppress = r.suppressTrigger || r.isPureBlockKey;
+                markVkForHooks(r.triggerVk, wantsSuppress);
+            }
+        }
+
+        const auto& curve = snap->GetLayerMouseCurve(highestLayer);
+        const bool curveActive = IsMouseCurveNonIdentity(curve);
+        if (curveActive) {
+            wantMouse = true;
+        }
+        AcquireSRWLockExclusive(&mouseCurveLock_);
+        if (lastCurveLayer_ != highestLayer || lastCurveEnabled_ != curveActive) {
+            lastCurveLayer_   = highestLayer;
+            lastCurveEnabled_ = curveActive;
+            hasLastHookPt_    = false;
+            mouseFracAccumX_  = 0.0;
+            mouseFracAccumY_  = 0.0;
+            lastMouseMoveTsc_ = 0ULL;
+        }
+        ReleaseSRWLockExclusive(&mouseCurveLock_);
+    } else {
+        uint8_t activeLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
+        if (activeLayer >= mask::core::kMaxRemapLayers) {
+            activeLayer = 0U;
+        }
+        AcquireSRWLockShared(&ruleLock_);
+        for (size_t i = 0; i < mask::core::kMaxRemapRules; ++i) {
+            const auto& r = rules_[i];
+            if (!r.enabled || !r.inUse) {
+                continue;
+            }
+            if (r.layerIndex != activeLayer && r.layerIndex != 0U) {
+                continue;
+            }
+            if (!MatchesUnlockPolicy(r.unlockPolicy, unlocked)) {
+                continue;
+            }
+            const bool wantsSuppress =
+                r.suppressOriginal ||
+                (r.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::BlockKey));
+            markVkForHooks(r.sourceVk, wantsSuppress);
+        }
+        ReleaseSRWLockShared(&ruleLock_);
     }
-    ReleaseSRWLockShared(&ruleLock_);
 
     for (size_t w = 0; w < 4; ++w) {
         sharedState_.suppressedVkBits[w].store(suppBits[w], std::memory_order_release);
@@ -1509,6 +1875,288 @@ bool RemapEngine::RunRemapSelfTest() noexcept {
         if (drainAux(cmds) != 1U || cmds[0].vk != 'V' || cmds[0].kind != static_cast<uint8_t>(mask::core::AuxActionKind::KeyUp)) return false;
     }
 
+    // ---- Test 9: Schema v3 dynamic 40+ rules across 16 layers (0..15) + momentary/toggle layers ----
+    {
+        cmds = {};
+        mask::runtime::CompiledSnapshotHolder holder;
+        mask::rules::RuleProfile prof{};
+        prof.profileId = "selftest_v3";
+        prof.name      = "SelfTest v3";
+        for (uint8_t l = 0U; l < 16U; ++l) {
+            mask::rules::LayerDef ld{};
+            ld.id   = l;
+            ld.name = "L" + std::to_string(l);
+            if (l == 14U) {
+                ld.mouseCurve.enabled        = true;
+                ld.mouseCurve.sensMultiplier = 1.0f;
+                ld.mouseCurve.accelStrength  = 0.5f;
+                ld.mouseCurve.xScale         = 1.0f;
+                ld.mouseCurve.yScale         = 1.0f;
+            } else if (l == 15U) {
+                ld.mouseCurve.enabled        = true;
+                ld.mouseCurve.sensMultiplier = 0.5f;
+                ld.mouseCurve.accelStrength  = 0.0f;
+                ld.mouseCurve.xScale         = 1.0f;
+                ld.mouseCurve.yScale         = 1.0f;
+            }
+            prof.layers.push_back(ld);
+        }
+
+        auto addKeyRemap = [&](uint8_t layer, uint16_t srcVk, uint16_t dstVk, std::string dev = "any", bool sup = true) {
+            mask::rules::RuleChain rc{};
+            rc.enabled                  = true;
+            rc.category                 = mask::rules::CategoryHint::Remap;
+            rc.settings.suppressTrigger = sup;
+            rc.settings.layerGateMask   = (1U << layer);
+            rc.settings.deviceId        = std::move(dev);
+            rc.trigger.type             = (srcVk == VK_XBUTTON1 || srcVk == VK_XBUTTON2)
+                                            ? mask::rules::TriggerType::MouseButton
+                                            : mask::rules::TriggerType::Key;
+            rc.trigger.vkCode           = srcVk;
+            rc.trigger.mode             = mask::rules::TriggerMode::Hold;
+
+            mask::rules::ActionNode an{};
+            an.kind               = mask::rules::ActionNodeKind::KeyAction;
+            an.keyAction.mode     = mask::rules::KeyActionMode::HoldWhileHeld;
+            an.keyAction.vkCode   = dstVk;
+            rc.actions.push_back(std::move(an));
+            prof.rules.push_back(std::move(rc));
+        };
+
+        // 42 dynamic rules spread across all 16 layers (0..15)
+        for (uint32_t i = 0U; i < 42U; ++i) {
+            const uint8_t layer  = static_cast<uint8_t>(i % 16U);
+            const uint16_t srcVk = static_cast<uint16_t>('A' + (i % 20U));
+            const uint16_t dstVk = static_cast<uint16_t>('F' + ((i + layer) % 18U));
+            addKeyRemap(layer, srcVk, dstVk);
+        }
+
+        // Override specific test mappings on layers 0, 7, 15 (higher priority so deterministic over loop above)
+        auto addPrioRemap = [&](uint8_t layer, uint16_t srcVk, uint16_t dstVk, std::string dev = "any") {
+            addKeyRemap(layer, srcVk, dstVk, std::move(dev), true);
+            prof.rules.back().settings.priority = mask::rules::ChainPriority::Realtime;
+        };
+        addPrioRemap(0U, 'Q', 'W');
+        addPrioRemap(7U, 'E', 'R');
+        addPrioRemap(15U, 'Q', 'P');
+        addPrioRemap(0U, VK_XBUTTON1, 'V');
+
+        // Momentary shift to Layer 15 on VK_TAB
+        {
+            mask::rules::RuleChain rc{};
+            rc.enabled                   = true;
+            rc.category                  = mask::rules::CategoryHint::Remap;
+            rc.settings.suppressTrigger  = true;
+            rc.settings.layerGateMask    = 1U;
+            rc.settings.priority         = mask::rules::ChainPriority::Realtime;
+            rc.trigger.type              = mask::rules::TriggerType::Key;
+            rc.trigger.vkCode            = VK_TAB;
+            rc.trigger.mode              = mask::rules::TriggerMode::Hold;
+            mask::rules::ActionNode an{};
+            an.kind                    = mask::rules::ActionNodeKind::LayerAction;
+            an.layerAction.mode        = mask::rules::LayerActionMode::Momentary;
+            an.layerAction.targetLayer = 15U;
+            rc.actions.push_back(std::move(an));
+            prof.rules.push_back(std::move(rc));
+        }
+
+        // Safety-key reject test rules (must NEVER suppress or emit)
+        {
+            auto addSafetyAttempt = [&](uint16_t vk) {
+                mask::rules::RuleChain rc{};
+                rc.enabled                   = true;
+                rc.category                  = mask::rules::CategoryHint::Remap;
+                rc.settings.suppressTrigger  = true;
+                rc.settings.layerGateMask    = 0xFFFFFFFFU;
+                rc.settings.priority         = mask::rules::ChainPriority::Realtime;
+                rc.trigger.type              = mask::rules::TriggerType::Key;
+                rc.trigger.vkCode            = vk;
+                rc.trigger.mode              = mask::rules::TriggerMode::Hold;
+                prof.rules.push_back(std::move(rc));
+            };
+            addSafetyAttempt(VK_ESCAPE);
+            addSafetyAttempt(VK_LCONTROL);
+            addSafetyAttempt(VK_PAUSE);
+        }
+
+        // Device-scoped rule for devA on Layer 0 ('Z' -> 'M')
+        uint8_t devA[32]{};
+        uint8_t devB[32]{};
+        for (size_t i = 0; i < 32U; ++i) {
+            devA[i] = static_cast<uint8_t>(0x10U + i);
+            devB[i] = static_cast<uint8_t>(0x80U + i);
+        }
+        char devAHex[65]{};
+        mask::input::FormatDeviceIdHex(devA, devAHex);
+        addPrioRemap(0U, 'Z', 'M', std::string(devAHex));
+
+        auto snap = mask::runtime::RuleCompiler::Compile(prof, 1ULL);
+        if (!snap || snap->rules.size() < 42U) return false;
+
+        engine->ResetStateAndSuppression();
+        engine->SetSnapshotHolder(&holder);
+        state->globalPauseVk.store(VK_PAUSE, std::memory_order_release);
+        state->activeLayerMask.store(1U, std::memory_order_release);
+        state->activeRemapLayer.store(0U, std::memory_order_release);
+        holder.PublishSnapshot(snap, state.get());
+        engine->SyncSnapshotIfChanged();
+
+        // Layer 0 hook should want keyboard & mouse (VK_XBUTTON1 is a mouse rule)
+        if (!engine->ShouldInstallKeyboardHook() || !engine->ShouldInstallMouseHook()) return false;
+
+        // Safety keys must never have suppression bits or be intercepted
+        auto isSuppressed = [&](uint16_t vk) noexcept -> bool {
+            const uint16_t b = static_cast<uint16_t>(vk & 0xFFU);
+            return ((state->suppressedVkBits[b >> 6U].load(std::memory_order_acquire) >> (b & 63U)) & 1ULL) != 0ULL;
+        };
+        if (isSuppressed(VK_ESCAPE) || isSuppressed(VK_LCONTROL) || isSuppressed(VK_PAUSE)) {
+            return false;
+        }
+        if (engine->ProcessHookKeyEvent(VK_ESCAPE, 0, 0, true, 10'000'000ULL)) return false;
+        if (engine->ProcessHookKeyEvent(VK_LCONTROL, 0, 0, true, 11'000'000ULL)) return false;
+        if (engine->ProcessHookKeyEvent(VK_PAUSE, 0, 0, true, 12'000'000ULL)) return false;
+        if (drainAux(cmds) != 0U) return false;
+
+        // Layer 0: 'Q' -> 'W'
+        if (!engine->ProcessHookKeyEvent('Q', 0, 0, true, 20'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].vk != 'W' || cmds[0].kind != static_cast<uint8_t>(mask::core::AuxActionKind::KeyDown)) return false;
+        if (!engine->ProcessHookKeyEvent('Q', 0, 0, false, 21'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].vk != 'W' || cmds[0].kind != static_cast<uint8_t>(mask::core::AuxActionKind::KeyUp)) return false;
+
+        // Hold VK_TAB -> momentary layer 15: highest layer becomes 15, 'Q' now -> 'P'
+        if (!engine->ProcessHookKeyEvent(VK_TAB, 0, 0, true, 30'000'000ULL)) return false;
+        if (engine->GetHighestActiveLayer() != 15U) return false;
+        if (!engine->ProcessHookKeyEvent('Q', 0, 0, true, 31'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].vk != 'P' || cmds[0].kind != static_cast<uint8_t>(mask::core::AuxActionKind::KeyDown)) return false;
+        if (!engine->ProcessHookKeyEvent('Q', 0, 0, false, 32'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].vk != 'P' || cmds[0].kind != static_cast<uint8_t>(mask::core::AuxActionKind::KeyUp)) return false;
+
+        // ---- Test 10: Layer 15 MouseCurve sub-pixel accumulation + rapid toggle reset + accel + echo ----
+        if (!engine->ProcessHookMouseMoveDelta(1, 0, 0, 33'000'000ULL)) return false;
+        if (drainAux(cmds) != 0U) return false;
+        if (!engine->ProcessHookMouseMoveDelta(1, 0, 0, 34'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].kind != static_cast<uint8_t>(mask::core::AuxActionKind::MouseMoveRel) ||
+            cmds[0].argX != 1 || cmds[0].argY != 0) return false;
+        if (!engine->ProcessHookMouseMoveDelta(0, -3, 0, 35'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].argX != 0 || cmds[0].argY != -1) return false;
+        if (!engine->ProcessHookMouseMoveDelta(0, -1, 0, 36'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].argX != 0 || cmds[0].argY != -1) return false;
+
+        // Accumulate 0.5px on X then rapidly release VK_TAB (toggle off Layer 15 -> Layer 0 identity curve)
+        if (!engine->ProcessHookMouseMoveDelta(1, 0, 0, 37'000'000ULL)) return false;
+        if (drainAux(cmds) != 0U) return false;
+        if (!engine->ProcessHookKeyEvent(VK_TAB, 0, 0, false, 38'000'000ULL)) return false;
+        if (engine->GetHighestActiveLayer() != 0U) return false;
+        // Identity layer 0 returns false and emits no delta
+        if (engine->ProcessHookMouseMoveDelta(5, 5, 0, 39'000'000ULL)) return false;
+        // Re-entering Layer 15 must NOT carry stale 0.5px residual (zero jump on rapid toggle!)
+        if (!engine->ProcessHookKeyEvent(VK_TAB, 0, 0, true, 40'000'000ULL)) return false;
+        if (!engine->ProcessHookMouseMoveDelta(1, 0, 0, 41'000'000ULL)) return false;
+        if (drainAux(cmds) != 0U) return false;
+        if (!engine->ProcessHookKeyEvent(VK_TAB, 0, 0, false, 42'000'000ULL)) return false;
+
+        // Layer 14 accelStrength test (sens=1.0, accel=0.5 -> rapid burst produces argX > 20)
+        state->SetLayerActive(14U, true);
+        engine->RecomputeSuppressedMask();
+        if (!engine->ShouldInstallMouseHook() || engine->GetHighestActiveLayer() != 14U) return false;
+        if (!engine->ProcessHookMouseMoveDelta(1, 0, 0, 42'100'000ULL)) return false;
+        (void)drainAux(cmds);
+        if (!engine->ProcessHookMouseMoveDelta(20, 0, 0, 45'100'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].argX <= 20) return false;
+        state->SetLayerActive(14U, false);
+        engine->RecomputeSuppressedMask();
+
+        // Layer 7 check ('E' -> 'R')
+        state->SetLayerActive(7U, true);
+        engine->RecomputeSuppressedMask();
+        if (engine->GetHighestActiveLayer() != 7U) return false;
+        if (!engine->ProcessHookKeyEvent('E', 0, 0, true, 46'000'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].vk != 'R') return false;
+        if (!engine->ProcessHookKeyEvent('E', 0, 0, false, 47'000'000ULL)) return false;
+        (void)drainAux(cmds);
+        state->SetLayerActive(7U, false);
+        engine->RecomputeSuppressedMask();
+
+        // ---- Test 11: Per-device ID scoping match vs mismatch + DeviceNickname lookup ----
+        engine->RecordGameInputCorrelation(devA, 1U, 'Z', true, 50'000'000ULL);
+        if (!engine->ProcessHookKeyEvent('Z', 0, 0, true, 50'001'000ULL)) return false;
+        if (drainAux(cmds) != 1U || cmds[0].vk != 'M') return false;
+        if (!engine->ProcessHookKeyEvent('Z', 0, 0, false, 50'002'000ULL)) return false;
+        (void)drainAux(cmds);
+
+        engine->RecordGameInputCorrelation(devB, 1U, 'Z', true, 55'000'000ULL);
+        if (engine->ProcessHookKeyEvent('Z', 0, 0, true, 55'001'000ULL)) return false;
+        if (drainAux(cmds) != 0U) return false;
+
+        {
+            mask::rules::DeviceNickname nn{};
+            nn.deviceId = devAHex;
+            nn.nickname = "Custom KB";
+            engine->ApplyDeviceNicknames(&nn, 1U);
+        }
+
+        // ---- Test 12: Compiled rule virtual echo passthrough + mouse echo passthrough ----
+        unsigned int auxCpu2  = 0;
+        const uint64_t realNow2 = __rdtscp(&auxCpu2);
+        mask::input::InputDispatcher::StampVirtualEchoToken(*state, 'Q', true);
+        if (engine->ProcessHookKeyEvent('Q', 0, 0, true, realNow2)) return false;
+        if (drainAux(cmds) != 0U) return false;
+
+        mask::input::InputDispatcher::StampVirtualEchoToken(*state, VK_XBUTTON1, true);
+        if (engine->ProcessHookMouseButtonEvent(VK_XBUTTON1, true, 0, realNow2)) return false;
+        if (drainAux(cmds) != 0U) return false;
+
+        engine->StampVirtualMouseMoveEcho(realNow2);
+        if (!engine->ConsumeVirtualMouseMoveEcho(realNow2 + 1000ULL)) return false;
+        if (engine->ConsumeVirtualMouseMoveEcho(realNow2 + 2000ULL)) return false;
+
+        // ---- Test 13: Hook necessity check (mouse curve off + no mouse rules -> no mouse hook) ----
+        mask::rules::RuleProfile kbOnly{};
+        kbOnly.profileId = "kb_only";
+        kbOnly.name      = "KB Only";
+        {
+            mask::rules::RuleChain rc{};
+            rc.enabled                  = true;
+            rc.category                 = mask::rules::CategoryHint::Remap;
+            rc.settings.suppressTrigger = true;
+            rc.trigger.vkCode           = 'A';
+            mask::rules::ActionNode an{};
+            an.kind             = mask::rules::ActionNodeKind::KeyAction;
+            an.keyAction.mode   = mask::rules::KeyActionMode::HoldWhileHeld;
+            an.keyAction.vkCode = 'B';
+            rc.actions.push_back(std::move(an));
+            kbOnly.rules.push_back(std::move(rc));
+        }
+        auto kbSnap = mask::runtime::RuleCompiler::Compile(kbOnly, 2ULL);
+        holder.PublishSnapshot(kbSnap, state.get());
+        engine->SyncSnapshotIfChanged();
+        if (!engine->ShouldInstallKeyboardHook() || engine->ShouldInstallMouseHook()) return false;
+
+        // Identity mouse curve + non-suppressing macro only -> neither hook needed
+        mask::rules::RuleProfile macroOnly{};
+        macroOnly.profileId = "macro_only";
+        macroOnly.name      = "Macro Only";
+        {
+            mask::rules::RuleChain rc{};
+            rc.enabled                  = true;
+            rc.category                 = mask::rules::CategoryHint::Macro;
+            rc.settings.suppressTrigger = false;
+            rc.trigger.vkCode           = 'G';
+            mask::rules::ActionNode an{};
+            an.kind             = mask::rules::ActionNodeKind::KeyAction;
+            an.keyAction.mode   = mask::rules::KeyActionMode::Tap;
+            an.keyAction.vkCode = 'H';
+            rc.actions.push_back(std::move(an));
+            macroOnly.rules.push_back(std::move(rc));
+        }
+        auto macroSnap = mask::runtime::RuleCompiler::Compile(macroOnly, 3ULL);
+        holder.PublishSnapshot(macroSnap, state.get());
+        engine->SyncSnapshotIfChanged();
+        if (engine->ShouldInstallKeyboardHook() || engine->ShouldInstallMouseHook()) return false;
+
+        engine->SetSnapshotHolder(nullptr);
+    }
+
     return true;
 }
 
@@ -1751,12 +2399,619 @@ LRESULT CALLBACK RemapEngine::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
+bool RemapEngine::ProcessHookMouseMoveDelta(
+    int32_t dx,
+    int32_t dy,
+    DWORD flags,
+    uint64_t nowTsc
+) noexcept {
+    if ((flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0U) {
+        return false;
+    }
+    if (!started_.load(std::memory_order_acquire) ||
+        sharedState_.automationPaused.load(std::memory_order_acquire) ||
+        sharedState_.captureBindTarget.load(std::memory_order_relaxed) != 0U ||
+        sharedState_.suppressTriggers.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    SyncSnapshotIfChanged();
+    const auto snap = GetSnapshotCopy();
+    if (!snap) {
+        ResetMouseCurveTracking();
+        return false;
+    }
+
+    const uint8_t highestLayer = GetHighestActiveLayer();
+    const auto& curve = snap->GetLayerMouseCurve(highestLayer);
+    if (!IsMouseCurveNonIdentity(curve)) {
+        AcquireSRWLockExclusive(&mouseCurveLock_);
+        lastCurveLayer_   = highestLayer;
+        lastCurveEnabled_ = false;
+        mouseFracAccumX_  = 0.0;
+        mouseFracAccumY_  = 0.0;
+        lastMouseMoveTsc_ = 0ULL;
+        ReleaseSRWLockExclusive(&mouseCurveLock_);
+        return false;
+    }
+
+    if (nowTsc == 0ULL) {
+        unsigned int aux = 0;
+        nowTsc = __rdtscp(&aux);
+    }
+
+    int32_t outX = 0;
+    int32_t outY = 0;
+
+    AcquireSRWLockExclusive(&mouseCurveLock_);
+    if (lastCurveLayer_ != highestLayer || !lastCurveEnabled_) {
+        lastCurveLayer_   = highestLayer;
+        lastCurveEnabled_ = true;
+        mouseFracAccumX_  = 0.0;
+        mouseFracAccumY_  = 0.0;
+        lastMouseMoveTsc_ = 0ULL;
+    }
+
+    if (dx != 0 || dy != 0) {
+        const double sx = static_cast<double>(curve.sensMultiplier) * static_cast<double>(curve.xScale);
+        const double sy = static_cast<double>(curve.sensMultiplier) * static_cast<double>(curve.yScale);
+        double accelGain = 1.0;
+        if (curve.accelStrength > 0.0f) {
+            const double mag = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+            double dtMs = 8.0;
+            if (lastMouseMoveTsc_ != 0ULL && nowTsc > lastMouseMoveTsc_) {
+                const uint64_t freq = tscFreqHz_.load(std::memory_order_relaxed);
+                const double safeFreq = (freq >= 500'000'000ULL)
+                    ? static_cast<double>(freq)
+                    : 3'000'000'000.0;
+                dtMs = std::clamp(
+                    static_cast<double>(nowTsc - lastMouseMoveTsc_) * 1000.0 / safeFreq,
+                    0.25,
+                    250.0);
+            } else if (lastMouseMoveTsc_ == nowTsc && nowTsc != 0ULL) {
+                dtMs = 1.0;
+            }
+            const double speedPxPerMs = mag / dtMs;
+            accelGain = std::clamp(
+                1.0 + static_cast<double>(curve.accelStrength) * speedPxPerMs * 0.25,
+                0.1,
+                16.0);
+        }
+        lastMouseMoveTsc_ = nowTsc;
+
+        const double targetX = static_cast<double>(dx) * sx * accelGain + mouseFracAccumX_;
+        const double targetY = static_cast<double>(dy) * sy * accelGain + mouseFracAccumY_;
+        outX = static_cast<int32_t>(std::trunc(targetX));
+        outY = static_cast<int32_t>(std::trunc(targetY));
+        mouseFracAccumX_ = targetX - static_cast<double>(outX);
+        mouseFracAccumY_ = targetY - static_cast<double>(outY);
+    }
+    ReleaseSRWLockExclusive(&mouseCurveLock_);
+
+    if (outX != 0 || outY != 0) {
+        StampVirtualMouseMoveEcho(nowTsc);
+        mask::core::AuxOutputCommand cmd{};
+        cmd.timestampTsc = nowTsc;
+        cmd.vk           = 0U;
+        cmd.kind         = static_cast<uint8_t>(mask::core::AuxActionKind::MouseMoveRel);
+        cmd.argX         = outX;
+        cmd.argY         = outY;
+        if (sharedState_.auxOutputQueue.try_push(cmd)) {
+            mask::input::WakeEngine();
+        }
+        if (sharedState_.inspectorEnabled.load(std::memory_order_acquire)) {
+            mask::core::InspectorEvent ev{};
+            ev.timestampTsc   = nowTsc;
+            ev.matchedRuleIdx = -1;
+            ev.rawVk          = 0U;
+            ev.isDown         = true;
+            ev.activeLayer    = highestLayer;
+            ev.deviceSlot     = 0U;
+            ev.outputKind     = static_cast<uint8_t>(mask::core::OutputBatchKind::Mouse);
+            ev.simulated      = sharedState_.simulateOnly.load(std::memory_order_acquire);
+            ev.batchCount     = 1U;
+            ev.SetSummary(L"MouseCurve");
+            sharedState_.TryPushInspectorEvent(ev);
+        }
+    }
+
+    return true;
+}
+
+bool RemapEngine::EvaluateCompiledRuleConditions(
+    const mask::runtime::CompiledRuleSnapshot& snap,
+    const mask::runtime::CompiledRule& rule,
+    uint32_t activeLayerMask,
+    bool unlocked,
+    bool evaluateDynamic
+) const noexcept {
+    if (rule.conditionCount == 0U) {
+        return true;
+    }
+
+    auto compareInt = [](int64_t lhs, int64_t rhs, mask::rules::CompareOp op) noexcept -> bool {
+        switch (op) {
+        case mask::rules::CompareOp::Eq: return lhs == rhs;
+        case mask::rules::CompareOp::Ne: return lhs != rhs;
+        case mask::rules::CompareOp::Gt: return lhs > rhs;
+        case mask::rules::CompareOp::Ge: return lhs >= rhs;
+        case mask::rules::CompareOp::Lt: return lhs < rhs;
+        case mask::rules::CompareOp::Le: return lhs <= rhs;
+        default:                         return false;
+        }
+    };
+
+    const bool isOr = (rule.conditionOp == mask::rules::ConditionGroupOp::Or);
+    bool anyMatched = false;
+
+    for (uint32_t k = 0U; k < rule.conditionCount; ++k) {
+        const uint32_t cIdx = rule.firstConditionIdx + k;
+        if (cIdx >= snap.conditions.size()) {
+            break;
+        }
+        const auto& cond = snap.conditions[cIdx];
+        bool evaluated   = false;
+        bool matched     = true;
+
+        switch (cond.kind) {
+        case mask::rules::ConditionKind::StateCheck:
+            switch (cond.stateKind) {
+            case mask::rules::StateCheckKind::LayerIs:
+                evaluated = true;
+                matched   = (cond.layerId < mask::core::kMaxLayers) &&
+                            ((activeLayerMask & (1U << cond.layerId)) != 0U);
+                break;
+            case mask::rules::StateCheckKind::VarCompare:
+                if (cond.isBuiltinUnlocked) {
+                    evaluated = true;
+                    matched   = compareInt(unlocked ? 1LL : 0LL, cond.compareValInt, cond.compareOp);
+                }
+                break;
+            case mask::rules::StateCheckKind::KeyHeld:
+                if (evaluateDynamic) {
+                    const uint16_t b = static_cast<uint16_t>(cond.vkCode & 0xFFU);
+                    evaluated = true;
+                    matched   = (b != 0U) &&
+                                (sharedState_.physicalKeyState[b].load(std::memory_order_acquire) != 0U);
+                }
+                break;
+            default:
+                break;
+            }
+            break;
+
+        case mask::rules::ConditionKind::ScreenRoi:
+            if (evaluateDynamic && snapshotHolder_ != nullptr &&
+                cond.screenRoiIndex != mask::runtime::kInvalidIndex) {
+                evaluated = true;
+                matched   = snapshotHolder_->IsScreenRoiMatched(snap.generation, cond.screenRoiIndex);
+            }
+            break;
+
+        case mask::rules::ConditionKind::AudioPeak:
+            if (evaluateDynamic) {
+                const size_t bandIdx = static_cast<size_t>(cond.audioBand) & 3U;
+                const int32_t peakDbX100 = sharedState_.audioPeakDbX100[bandIdx].load(std::memory_order_acquire);
+                const int32_t threshX100 = static_cast<int32_t>(cond.audioThresholdDb * 100.0f);
+                evaluated = true;
+                matched   = (peakDbX100 >= threshX100);
+            }
+            break;
+
+        default:
+            break;
+        }
+
+        const bool res = evaluated ? (cond.invert ? !matched : matched) : true;
+        if (isOr) {
+            if (res) {
+                anyMatched = true;
+                break;
+            }
+        } else {
+            if (!res) {
+                return false;
+            }
+        }
+    }
+
+    return isOr ? anyMatched : true;
+}
+
+bool RemapEngine::MatchesCompiledDevice(
+    const mask::runtime::CompiledRuleSnapshot& snap,
+    const mask::runtime::CompiledRule& rule,
+    const CorrelatedDevice& corr
+) const noexcept {
+    if (rule.anyDevice) {
+        return true;
+    }
+    const std::string_view devStr = snap.GetString(rule.deviceIdRef);
+    if (devStr.empty() || EqualsIgnoreCaseAscii(devStr, "any")) {
+        return true;
+    }
+    if (corr.hasRawId && EqualsIgnoreCaseAscii(devStr, corr.rawIdHex)) {
+        return true;
+    }
+    if (corr.hasGiId && EqualsIgnoreCaseAscii(devStr, corr.giIdHex)) {
+        return true;
+    }
+
+    if (devStr.size() == 64U) {
+        char tmpHex[65]{};
+        std::memcpy(tmpHex, devStr.data(), 64U);
+        tmpHex[64] = '\0';
+        uint8_t ruleBytes[32]{};
+        if (mask::input::ParseDeviceIdHex(tmpHex, ruleBytes)) {
+            if (corr.hasRawId && std::memcmp(ruleBytes, corr.rawIdBytes, 32U) == 0) {
+                return true;
+            }
+            if (corr.hasGiId && std::memcmp(ruleBytes, corr.giIdBytes, 32U) == 0) {
+                return true;
+            }
+            if ((corr.vendorId != 0U || corr.productId != 0U) &&
+                ruleBytes[21] == 'M' && ruleBytes[22] == 'R' && ruleBytes[23] == 'W') {
+                const uint16_t ruleVid = static_cast<uint16_t>(ruleBytes[16]) |
+                                         (static_cast<uint16_t>(ruleBytes[17]) << 8);
+                const uint16_t rulePid = static_cast<uint16_t>(ruleBytes[18]) |
+                                         (static_cast<uint16_t>(ruleBytes[19]) << 8);
+                if (ruleVid == corr.vendorId && rulePid == corr.productId) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (corr.vendorId != 0U || corr.productId != 0U) {
+        uint16_t vid = 0U;
+        uint16_t pid = 0U;
+        if (TryParseVidPidFromAscii(devStr.data(), devStr.size(), vid, pid) &&
+            vid == corr.vendorId && pid == corr.productId) {
+            return true;
+        }
+    }
+
+    if (!corr.hasRawId && !corr.hasGiId) {
+        int matchingKindCount = 0;
+        bool ruleDevPresent   = false;
+        const uint8_t wantKind = (rule.triggerType == mask::rules::TriggerType::MouseButton) ? 2U : 1U;
+        AcquireSRWLockShared(&rawLock_);
+        for (int i = 0; i < rawDeviceCount_; ++i) {
+            const auto& d = rawDevices_[static_cast<size_t>(i)];
+            const bool kindMatch = (wantKind == 1U && d.isKeyboard) || (wantKind == 2U && d.isMouse);
+            if (kindMatch) {
+                ++matchingKindCount;
+            }
+            if (EqualsIgnoreCaseAscii(devStr, d.deviceIdHex)) {
+                ruleDevPresent = true;
+            }
+        }
+        ReleaseSRWLockShared(&rawLock_);
+        if (ruleDevPresent && matchingKindCount == 1) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
+    const mask::runtime::CompiledRuleSnapshot& snap,
+    uint16_t vk,
+    uint8_t deviceKind,
+    uint32_t activeLayerMask,
+    bool unlocked,
+    const CorrelatedDevice& corr,
+    bool& outRemapExecutesAction
+) const noexcept {
+    outRemapExecutesAction = false;
+    const uint16_t boundedVk = static_cast<uint16_t>(vk & 0xFFU);
+    if (boundedVk == 0U) {
+        return nullptr;
+    }
+
+    uint16_t fallbackVk = 0U;
+    if (boundedVk == VK_LSHIFT || boundedVk == VK_RSHIFT) {
+        fallbackVk = VK_SHIFT;
+    } else if (boundedVk == VK_LMENU || boundedVk == VK_RMENU) {
+        fallbackVk = VK_MENU;
+    } else if (boundedVk == VK_LCONTROL || boundedVk == VK_RCONTROL) {
+        fallbackVk = VK_CONTROL;
+    }
+
+    const mask::runtime::CompiledRule* best = nullptr;
+    uint8_t bestLayerRank = 0U;
+    bool    bestExactVk   = false;
+    bool    bestDevSpec   = false;
+    uint8_t bestPriority  = 0U;
+    bool    bestExecutes  = false;
+
+    for (const auto& r : snap.rules) {
+        if (!r.enabled) {
+            continue;
+        }
+        if ((r.layerGateMask & activeLayerMask) == 0U) {
+            continue;
+        }
+        if (r.triggerType != mask::rules::TriggerType::Key &&
+            r.triggerType != mask::rules::TriggerType::MouseButton) {
+            continue;
+        }
+        const bool isMouseTrig = IsMouseButtonVk(r.triggerVk) ||
+                                 (r.triggerType == mask::rules::TriggerType::MouseButton);
+        if (deviceKind == 1U && isMouseTrig) {
+            continue;
+        }
+        if (deviceKind == 2U && !isMouseTrig) {
+            continue;
+        }
+
+        const bool exactVk = (r.triggerVk == boundedVk);
+        if (!exactVk && (fallbackVk == 0U || r.triggerVk != fallbackVk)) {
+            continue;
+        }
+
+        bool executesAction = r.isPureKeyRemap || r.isPureBlockKey;
+        if (!executesAction && r.actionCount == 1U && r.firstActionIdx < snap.actions.size()) {
+            const auto& a0 = snap.actions[r.firstActionIdx];
+            if (a0.kind == mask::rules::ActionNodeKind::LayerAction ||
+                (a0.kind == mask::rules::ActionNodeKind::SetVar && a0.isBuiltinUnlockedVar) ||
+                a0.kind == mask::rules::ActionNodeKind::WarpToMonitor) {
+                if (r.category == mask::rules::CategoryHint::Remap || r.suppressTrigger) {
+                    executesAction = true;
+                }
+            }
+        }
+        if (!executesAction && !r.suppressTrigger) {
+            continue;
+        }
+
+        if (!EvaluateCompiledRuleConditions(snap, r, activeLayerMask, unlocked, true)) {
+            continue;
+        }
+        if (!MatchesCompiledDevice(snap, r, corr)) {
+            continue;
+        }
+
+        const uint8_t rank    = r.EffectiveLayerRank(activeLayerMask);
+        const bool    devSpec = !r.anyDevice;
+        const uint8_t prio    = static_cast<uint8_t>(r.priority);
+
+        const bool better = (best == nullptr) ||
+            (rank > bestLayerRank) ||
+            (rank == bestLayerRank && exactVk && !bestExactVk) ||
+            (rank == bestLayerRank && exactVk == bestExactVk && devSpec && !bestDevSpec) ||
+            (rank == bestLayerRank && exactVk == bestExactVk && devSpec == bestDevSpec && prio > bestPriority);
+
+        if (better) {
+            best          = &r;
+            bestLayerRank = rank;
+            bestExactVk   = exactVk;
+            bestDevSpec   = devSpec;
+            bestPriority  = prio;
+            bestExecutes  = executesAction;
+        }
+    }
+
+    outRemapExecutesAction = bestExecutes;
+    return best;
+}
+
+void RemapEngine::ExecuteCompiledRuleOnDown(
+    const mask::runtime::CompiledRuleSnapshot& snap,
+    const mask::runtime::CompiledRule& rule,
+    bool remapExecutesAction,
+    const uint8_t deviceId[32],
+    uint16_t sourceVk,
+    uint8_t currentLayer,
+    uint32_t currentLayerMask,
+    bool currentlyUnlocked,
+    uint64_t nowTsc,
+    bool wasSuppressed
+) noexcept {
+    auto recordCompiledHold = [&](
+        uint16_t emittedTargetVk,
+        uint8_t actionKind,
+        uint8_t targetLayer,
+        bool suppressOnly
+    ) noexcept {
+        AcquireSRWLockExclusive(&holdLock_);
+        for (auto& h : activeHolds_) {
+            if (!h.active) {
+                h.active          = true;
+                h.hasDeviceId     = (deviceId != nullptr);
+                h.wasSuppressed   = wasSuppressed;
+                h.isCompiledRule  = true;
+                h.suppressOnly    = suppressOnly;
+                if (deviceId != nullptr) {
+                    std::memcpy(h.deviceId, deviceId, 32U);
+                } else {
+                    std::memset(h.deviceId, 0, 32U);
+                }
+                h.sourceVk        = sourceVk;
+                h.emittedTargetVk = emittedTargetVk;
+                h.actionKind      = actionKind;
+                h.prevLayer       = currentLayer;
+                h.targetLayer     = targetLayer;
+                h.prevLayerMask   = currentLayerMask;
+                h.compiledRuleIdx = rule.ruleIndex;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&holdLock_);
+    };
+
+    if (!remapExecutesAction) {
+        recordCompiledHold(0U, static_cast<uint8_t>(mask::core::RemapLayerAction::RemapKey), 0U, true);
+        return;
+    }
+
+    if (rule.isPureKeyRemap) {
+        const uint16_t targetVk = static_cast<uint16_t>(rule.remapPrimaryTargetVk & 0xFFU);
+        if (targetVk != 0U) {
+            recordCompiledHold(targetVk, static_cast<uint8_t>(mask::core::RemapLayerAction::RemapKey), 0U, false);
+            mask::core::AuxOutputCommand cmd{};
+            cmd.timestampTsc = nowTsc;
+            cmd.vk           = targetVk;
+            cmd.kind         = static_cast<uint8_t>(mask::core::AuxActionKind::KeyDown);
+            if (sharedState_.auxOutputQueue.try_push(cmd)) {
+                mask::input::WakeEngine();
+            }
+        }
+        return;
+    }
+
+    if (rule.isPureBlockKey || rule.actionCount == 0U || rule.firstActionIdx >= snap.actions.size()) {
+        recordCompiledHold(0U, static_cast<uint8_t>(mask::core::RemapLayerAction::BlockKey), 0U, true);
+        return;
+    }
+
+    const auto& a0 = snap.actions[rule.firstActionIdx];
+    switch (a0.kind) {
+    case mask::rules::ActionNodeKind::LayerAction: {
+        const uint8_t targetLayer = static_cast<uint8_t>(a0.targetLayer % mask::core::kMaxLayers);
+        const auto mode = static_cast<mask::rules::LayerActionMode>(a0.subMode);
+        auto syncHighestFromMask = [this](uint32_t mask) noexcept {
+            const uint32_t m = mask | 1U;
+            unsigned long highest = 0;
+            const uint8_t hl = _BitScanReverse(&highest, m) ? static_cast<uint8_t>(highest) : 0U;
+            sharedState_.activeRemapLayer.store(hl, std::memory_order_release);
+        };
+        if (mode == mask::rules::LayerActionMode::Momentary) {
+            recordCompiledHold(
+                0U, static_cast<uint8_t>(mask::core::RemapLayerAction::ShiftLayerHold), targetLayer, false);
+            const uint32_t next = sharedState_.activeLayerMask.fetch_or(1U | (1U << targetLayer), std::memory_order_acq_rel) |
+                                  1U | (1U << targetLayer);
+            syncHighestFromMask(next);
+            RecomputeSuppressedMask();
+        } else if (mode == mask::rules::LayerActionMode::Toggle) {
+            recordCompiledHold(
+                0U, static_cast<uint8_t>(mask::core::RemapLayerAction::ToggleLayer), targetLayer, false);
+            uint32_t next = 1U;
+            if (targetLayer > 0U) {
+                const uint32_t bit = (1U << targetLayer);
+                const uint32_t cur = sharedState_.activeLayerMask.load(std::memory_order_acquire) | 1U;
+                next = ((cur & bit) != 0U) ? ((cur & ~bit) | 1U) : (cur | bit);
+            }
+            sharedState_.activeLayerMask.store(next, std::memory_order_release);
+            syncHighestFromMask(next);
+            RecomputeSuppressedMask();
+        } else {
+            recordCompiledHold(
+                0U, static_cast<uint8_t>(mask::core::RemapLayerAction::ToggleLayer), targetLayer, false);
+            const uint32_t next = (1U << targetLayer) | 1U;
+            sharedState_.activeLayerMask.store(next, std::memory_order_release);
+            sharedState_.activeRemapLayer.store(targetLayer, std::memory_order_release);
+            RecomputeSuppressedMask();
+        }
+        break;
+    }
+
+    case mask::rules::ActionNodeKind::SetVar: {
+        if (a0.isBuiltinUnlockedVar) {
+            recordCompiledHold(
+                0U, static_cast<uint8_t>(mask::core::RemapLayerAction::ToggleUnlockState), 0U, false);
+            const auto op = static_cast<mask::rules::SetVarOp>(a0.subMode);
+            const bool nextUnlock = (op == mask::rules::SetVarOp::Toggle)
+                ? !currentlyUnlocked
+                : (a0.varValueInt != 0);
+            sharedState_.remapUnlocked.store(nextUnlock, std::memory_order_release);
+            RecomputeSuppressedMask();
+        }
+        break;
+    }
+
+    case mask::rules::ActionNodeKind::WarpToMonitor: {
+        recordCompiledHold(
+            0U, static_cast<uint8_t>(mask::core::RemapLayerAction::WarpToMonitor), 0U, false);
+        int32_t cx = 0;
+        int32_t cy = 0;
+        bool valid = false;
+        AcquireSRWLockShared(&monitorLock_);
+        if (monitorCount_ > 0) {
+            int idx = (a0.auxParamA >= 0) ? static_cast<int>(a0.auxParamA) : 0;
+            if (idx >= monitorCount_) {
+                idx = monitorCount_ - 1;
+            }
+            const auto& m = monitors_[static_cast<size_t>(idx)];
+            cx            = m.left + ((m.right - m.left) / 2);
+            cy            = m.top + ((m.bottom - m.top) / 2);
+            valid         = true;
+        }
+        ReleaseSRWLockShared(&monitorLock_);
+        if (valid) {
+            mask::core::AuxOutputCommand cmd{};
+            cmd.timestampTsc = nowTsc;
+            cmd.argX         = cx;
+            cmd.argY         = cy;
+            cmd.kind         = static_cast<uint8_t>(mask::core::AuxActionKind::MouseMoveAbs);
+            if (sharedState_.auxOutputQueue.try_push(cmd)) {
+                mask::input::WakeEngine();
+            }
+        }
+        break;
+    }
+
+    default:
+        recordCompiledHold(0U, static_cast<uint8_t>(mask::core::RemapLayerAction::BlockKey), 0U, true);
+        break;
+    }
+}
+
 LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) noexcept {
     if (nCode != HC_ACTION || lParam == 0) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
     const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+    if (wParam == WM_MOUSEMOVE) {
+        RemapEngine* self = activeInstance_.load(std::memory_order_acquire);
+        if (self == nullptr) {
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+        if ((ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0U) {
+            AcquireSRWLockExclusive(&self->mouseCurveLock_);
+            self->lastHookPt_    = ms->pt;
+            self->hasLastHookPt_ = true;
+            ReleaseSRWLockExclusive(&self->mouseCurveLock_);
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+        unsigned int aux      = 0;
+        const uint64_t nowTsc = __rdtscp(&aux);
+        if (self->ConsumeVirtualMouseMoveEcho(nowTsc)) {
+            AcquireSRWLockExclusive(&self->mouseCurveLock_);
+            self->lastHookPt_    = ms->pt;
+            self->hasLastHookPt_ = true;
+            ReleaseSRWLockExclusive(&self->mouseCurveLock_);
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+
+        int32_t dx = 0;
+        int32_t dy = 0;
+        bool hasDelta = false;
+        AcquireSRWLockExclusive(&self->mouseCurveLock_);
+        if (!self->hasLastHookPt_) {
+            self->lastHookPt_    = ms->pt;
+            self->hasLastHookPt_ = true;
+        } else {
+            dx = static_cast<int32_t>(ms->pt.x - self->lastHookPt_.x);
+            dy = static_cast<int32_t>(ms->pt.y - self->lastHookPt_.y);
+            hasDelta = (dx != 0 || dy != 0);
+        }
+        ReleaseSRWLockExclusive(&self->mouseCurveLock_);
+
+        if (hasDelta && self->ProcessHookMouseMoveDelta(dx, dy, ms->flags, nowTsc)) {
+            if (mask::bridge::HIDMaestroHost::Instance().AreControllersLive()) {
+                return 1;
+            }
+        }
+        AcquireSRWLockExclusive(&self->mouseCurveLock_);
+        self->lastHookPt_    = ms->pt;
+        self->hasLastHookPt_ = true;
+        ReleaseSRWLockExclusive(&self->mouseCurveLock_);
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
     uint16_t vk    = 0U;
     bool isDown    = false;
     switch (wParam) {
@@ -1905,6 +3160,7 @@ void RemapEngine::HookThreadLoop() noexcept {
     if (rawHwnd != nullptr) {
         DestroyWindow(rawHwnd);
     }
+    mask::input::NotifyRawInputOwnerReleased();
     hookThreadId_.store(0U, std::memory_order_release);
 }
 
@@ -1917,6 +3173,9 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
     if (GetRawInputData(hRawInput, RID_INPUT, &raw, &sz, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
         return;
     }
+    // While this thread holds the process's Raw Input registration, the trigger listener receives nothing
+    // itself, so hand the event on (see mask::input::StartRawInputListener).
+    mask::input::ProcessRawInputData(raw);
     if (raw.header.hDevice == nullptr) {
         return;
     }
@@ -2040,13 +3299,32 @@ bool RemapEngine::ProcessHookKeyEvent(
         return existing.wasSuppressed;
     }
 
+    SyncSnapshotIfChanged();
+    const uint32_t activeLayerMask = GetActiveLayerMask();
+    const uint8_t  highestLayer    = GetHighestActiveLayer();
+    const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
+    const CorrelatedDevice corr    = GetCorrelatedDevice(1U, vk, nowTsc, winTsc);
+    const uint8_t* devBytes        = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
+
+    if (const auto snap = GetSnapshotCopy()) {
+        bool remapExecutesAction = false;
+        const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
+            *snap, vk, 1U, activeLayerMask, unlocked, corr, remapExecutesAction);
+        if (compWinner == nullptr) {
+            return false;
+        }
+        const bool shouldSuppress =
+            compWinner->suppressTrigger || compWinner->isPureBlockKey;
+        ExecuteCompiledRuleOnDown(
+            *snap, *compWinner, remapExecutesAction, devBytes, vk,
+            highestLayer, activeLayerMask, unlocked, nowTsc, shouldSuppress);
+        return shouldSuppress;
+    }
+
     uint8_t activeLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
     if (activeLayer >= mask::core::kMaxRemapLayers) {
         activeLayer = 0U;
     }
-    const bool unlocked         = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const CorrelatedDevice corr = GetCorrelatedDevice(1U, vk, nowTsc, winTsc);
-
     mask::core::RemapRuleConfig winner{};
     if (!FindMatchingRule(vk, 1U, activeLayer, unlocked, corr, winner)) {
         return false;
@@ -2055,7 +3333,6 @@ bool RemapEngine::ProcessHookKeyEvent(
     const bool shouldSuppress =
         winner.suppressOriginal ||
         (winner.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::BlockKey));
-    const uint8_t* devBytes = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
     ExecuteRuleOnDown(winner, devBytes, vk, activeLayer, unlocked, nowTsc, shouldSuppress);
     return shouldSuppress;
 }
@@ -2104,13 +3381,32 @@ bool RemapEngine::ProcessHookMouseButtonEvent(
         return existing.wasSuppressed;
     }
 
+    SyncSnapshotIfChanged();
+    const uint32_t activeLayerMask = GetActiveLayerMask();
+    const uint8_t  highestLayer    = GetHighestActiveLayer();
+    const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
+    const CorrelatedDevice corr    = GetCorrelatedDevice(2U, vk, nowTsc, winTsc);
+    const uint8_t* devBytes        = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
+
+    if (const auto snap = GetSnapshotCopy()) {
+        bool remapExecutesAction = false;
+        const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
+            *snap, vk, 2U, activeLayerMask, unlocked, corr, remapExecutesAction);
+        if (compWinner == nullptr) {
+            return false;
+        }
+        const bool shouldSuppress =
+            compWinner->suppressTrigger || compWinner->isPureBlockKey;
+        ExecuteCompiledRuleOnDown(
+            *snap, *compWinner, remapExecutesAction, devBytes, vk,
+            highestLayer, activeLayerMask, unlocked, nowTsc, shouldSuppress);
+        return shouldSuppress;
+    }
+
     uint8_t activeLayer = sharedState_.activeRemapLayer.load(std::memory_order_acquire);
     if (activeLayer >= mask::core::kMaxRemapLayers) {
         activeLayer = 0U;
     }
-    const bool unlocked         = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const CorrelatedDevice corr = GetCorrelatedDevice(2U, vk, nowTsc, winTsc);
-
     mask::core::RemapRuleConfig winner{};
     if (!FindMatchingRule(vk, 2U, activeLayer, unlocked, corr, winner)) {
         return false;
@@ -2119,7 +3415,6 @@ bool RemapEngine::ProcessHookMouseButtonEvent(
     const bool shouldSuppress =
         winner.suppressOriginal ||
         (winner.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::BlockKey));
-    const uint8_t* devBytes = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
     ExecuteRuleOnDown(winner, devBytes, vk, activeLayer, unlocked, nowTsc, shouldSuppress);
     return shouldSuppress;
 }
@@ -2212,6 +3507,12 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
 
     if (out.hasGiId && out.vendorId == 0U && out.productId == 0U) {
         ResolveAliasVidPidFromGi(out.giIdBytes, out.vendorId, out.productId);
+    }
+    if (out.hasRawId) {
+        mask::input::FormatDeviceIdHex(out.rawIdBytes, out.rawIdHex);
+    }
+    if (out.hasGiId) {
+        mask::input::FormatDeviceIdHex(out.giIdBytes, out.giIdHex);
     }
     return out;
 }
@@ -2434,7 +3735,9 @@ bool RemapEngine::HandleKeyRelease(
 ) noexcept {
     uint16_t releaseTargetVk = 0U;
     bool restoreLayer        = false;
+    bool restoreCompiled     = false;
     uint8_t prevLayer        = 0U;
+    uint32_t clearLayerBit   = 0U;
     bool foundHold           = false;
     bool wasSuppressed       = false;
 
@@ -2464,12 +3767,18 @@ bool RemapEngine::HandleKeyRelease(
         const uint8_t kind       = h.actionKind;
         const uint16_t targetVk  = h.emittedTargetVk;
         const uint8_t savedLayer = h.prevLayer;
+        const bool isCompiled    = h.isCompiledRule;
+        const bool suppressOnly  = h.suppressOnly;
+        const uint8_t tgtLayer   = h.targetLayer;
         h                        = ActiveRemapHold{};
 
-        if (kind == static_cast<uint8_t>(mask::core::RemapLayerAction::RemapKey) && targetVk != 0U) {
+        if (!suppressOnly &&
+            kind == static_cast<uint8_t>(mask::core::RemapLayerAction::RemapKey) &&
+            targetVk != 0U) {
             bool stillHeldElsewhere = false;
             for (const auto& other : activeHolds_) {
                 if (other.active &&
+                    !other.suppressOnly &&
                     other.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::RemapKey) &&
                     other.emittedTargetVk == targetVk) {
                     stillHeldElsewhere = true;
@@ -2480,8 +3789,24 @@ bool RemapEngine::HandleKeyRelease(
                 releaseTargetVk = targetVk;
             }
         } else if (kind == static_cast<uint8_t>(mask::core::RemapLayerAction::ShiftLayerHold)) {
-            restoreLayer = true;
-            prevLayer    = savedLayer;
+            restoreLayer    = true;
+            restoreCompiled = isCompiled;
+            prevLayer       = savedLayer;
+            if (isCompiled && tgtLayer > 0U && tgtLayer < mask::core::kMaxLayers) {
+                bool otherHoldingLayer = false;
+                for (const auto& other : activeHolds_) {
+                    if (other.active &&
+                        other.isCompiledRule &&
+                        other.actionKind == static_cast<uint8_t>(mask::core::RemapLayerAction::ShiftLayerHold) &&
+                        other.targetLayer == tgtLayer) {
+                        otherHoldingLayer = true;
+                        break;
+                    }
+                }
+                if (!otherHoldingLayer) {
+                    clearLayerBit = (1U << tgtLayer);
+                }
+            }
         }
     }
     ReleaseSRWLockExclusive(&holdLock_);
@@ -2501,7 +3826,18 @@ bool RemapEngine::HandleKeyRelease(
     }
 
     if (restoreLayer) {
-        sharedState_.activeRemapLayer.store(prevLayer, std::memory_order_release);
+        if (restoreCompiled) {
+            uint32_t nextMask = sharedState_.activeLayerMask.load(std::memory_order_acquire) | 1U;
+            if (clearLayerBit != 0U) {
+                nextMask = (sharedState_.activeLayerMask.fetch_and(~clearLayerBit, std::memory_order_acq_rel) & ~clearLayerBit) | 1U;
+                sharedState_.activeLayerMask.fetch_or(1U, std::memory_order_acq_rel);
+            }
+            unsigned long highest = 0;
+            const uint8_t hl = _BitScanReverse(&highest, nextMask) ? static_cast<uint8_t>(highest) : 0U;
+            sharedState_.activeRemapLayer.store(hl, std::memory_order_release);
+        } else {
+            sharedState_.activeRemapLayer.store(prevLayer, std::memory_order_release);
+        }
         RecomputeSuppressedMask();
     }
 

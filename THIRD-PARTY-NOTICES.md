@@ -12,6 +12,7 @@ Mask itself (`src/`, `include/`, `resources/`, `assets/`) is proprietary softwar
 - **Version:** `2.1.0.0` (`2.1.0+68040e2ab0654091018b19a6e753b4bf435492d1`)
 - **Target Framework:** `.NETCoreApp,Version=v10.0` (`Windows10.0.26100.0`)
 - **Description:** HIDMaestro UMDF2 virtual HID controller engine: embed in your app to create exact-fidelity virtual game controllers.
+- **Mask v3 Integration Note:** Bundled alongside the optional out-of-process cold-path elevated provisioner (`MaskHidProvisioner.exe`, built from `src/provisioner/`). `MaskEngine.exe` itself has zero `.NET` / CoreCLR dependency and communicates directly with the UMDF2 shared-memory transport in native C++23.
 - **Author / Upstream:** `hifihedgehog/HIDMaestro` (<https://github.com/hifihedgehog/HIDMaestro>)
 - **License:** MIT License
 

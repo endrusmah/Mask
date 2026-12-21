@@ -14,7 +14,68 @@ namespace {
     return _BitScanForward64(&idx, mask) ? static_cast<uint32_t>(idx) : 64U;
 }
 
+[[nodiscard]] inline char AsciiToLowerC(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] bool ContainsAsciiIgnoreCase(const char* haystack, size_t maxBytes, const char* needle) noexcept {
+    if (haystack == nullptr || needle == nullptr || needle[0] == '\0') {
+        return false;
+    }
+    const size_t nLen = std::strlen(needle);
+    for (size_t i = 0U; i < maxBytes && haystack[i] != '\0'; ++i) {
+        size_t j = 0U;
+        while (j < nLen && (i + j) < maxBytes && haystack[i + j] != '\0' &&
+               AsciiToLowerC(haystack[i + j]) == AsciiToLowerC(needle[j])) {
+            ++j;
+        }
+        if (j == nLen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] int HexNibbleValue(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
 } // namespace
+
+void FormatDeviceIdHex(const uint8_t bytes[32], char outHex[65]) noexcept {
+    if (outHex == nullptr) {
+        return;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    if (bytes == nullptr) {
+        std::memset(outHex, 0, 65U);
+        return;
+    }
+    for (size_t i = 0U; i < 32U; ++i) {
+        const uint8_t b = bytes[i];
+        outHex[i * 2U]      = kHex[(b >> 4U) & 0x0FU];
+        outHex[i * 2U + 1U] = kHex[b & 0x0FU];
+    }
+    outHex[64] = '\0';
+}
+
+bool ParseDeviceIdHex(std::string_view hex, uint8_t outBytes[32]) noexcept {
+    if (outBytes == nullptr || hex.size() != 64U) {
+        return false;
+    }
+    for (size_t i = 0U; i < 32U; ++i) {
+        const int hi = HexNibbleValue(hex[i * 2U]);
+        const int lo = HexNibbleValue(hex[i * 2U + 1U]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        outBytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
 
 void RegisterVirtualDeviceVidPid(uint16_t vendorId, uint16_t productId) noexcept {
     if (vendorId == 0U && productId == 0U) {
@@ -37,6 +98,9 @@ void RegisterVirtualDeviceVidPid(uint16_t vendorId, uint16_t productId) noexcept
 }
 
 void WakeEngine() noexcept {
+    if (auto* state = GameInputGlobalContext::sharedState) {
+        state->engineWakeSeq.fetch_add(1U, std::memory_order_release);
+    }
     if (const HANDLE ev = GameInputGlobalContext::engineWakeEvent) {
         SetEvent(ev);
     }
@@ -61,6 +125,12 @@ bool IsSyntheticVirtualDeviceInfo(const GameInputDeviceInfo* info) noexcept {
     if (info->deviceFamily == GameInputFamilyVirtual) {
         return true;
     }
+    if (info->displayName != nullptr && info->displayName->data != nullptr &&
+        ContainsAsciiIgnoreCase(info->displayName->data,
+                                info->displayName->sizeInBytes > 0U ? info->displayName->sizeInBytes : 128U,
+                                "HIDMaestro")) {
+        return true;
+    }
     const uint16_t vid = info->vendorId;
     const uint16_t pid = info->productId;
     if ((vid == kHidMaestroMouseVid && pid == kHidMaestroMousePid) ||
@@ -69,10 +139,15 @@ bool IsSyntheticVirtualDeviceInfo(const GameInputDeviceInfo* info) noexcept {
     }
 
     uint16_t activeMouseVid = 0, activeMousePid = 0, activeKbVid = 0, activeKbPid = 0;
-    mask::bridge::HIDMaestroHost::Instance().GetActiveVirtualHardwareIds(
-        activeMouseVid, activeMousePid, activeKbVid, activeKbPid);
+    uint16_t activeGpVid = 0, activeGpPid = 0;
+    mask::bridge::HIDMaestroHost::Instance().Transport().GetActiveHardwareIds(
+        activeMouseVid, activeMousePid, activeKbVid, activeKbPid, &activeGpVid, &activeGpPid);
     if ((activeMouseVid != 0U && vid == activeMouseVid && pid == activeMousePid) ||
         (activeKbVid != 0U && vid == activeKbVid && pid == activeKbPid)) {
+        return true;
+    }
+    // Filter custom-VID virtual gamepad if provisioned (standard 045E:028E Xbox 360 is guarded by deviceFamily/displayName above)
+    if (activeGpVid != 0U && activeGpVid != 0x045EU && vid == activeGpVid && pid == activeGpPid) {
         return true;
     }
 
@@ -101,22 +176,36 @@ void UpdatePhysicalAndEnqueueTransition(
     uint16_t vk,
     bool isDown,
     uint64_t nowTsc,
-    bool isMouse
+    bool isMouse,
+    bool trustedPhysicalSource
 ) noexcept {
+    if (state == nullptr) {
+        return;
+    }
     const uint8_t boundedVk = static_cast<uint8_t>(vk & 0xFFU);
     if (boundedVk == 0U) {
         return;
     }
 
-    // Secondary timestamp + syntheticHeldState guard in case an aggregate reading includes virtual state
-    const uint64_t lastSynthTsc = state->lastSyntheticHardwareWriteTsc.load(std::memory_order_relaxed);
-    const uint64_t echoWin = GameInputGlobalContext::echoSuppressionWindowTsc.load(std::memory_order_relaxed);
-    const bool withinEchoWindow = (nowTsc >= lastSynthTsc) && ((nowTsc - lastSynthTsc) <= echoWin);
-    const uint8_t synthState = state->syntheticHeldState[boundedVk].load(std::memory_order_relaxed);
     const uint8_t newState = isDown ? 1U : 0U;
 
-    if (withinEchoWindow && synthState == newState && boundedVk != VK_ESCAPE) {
-        return;
+    // Secondary echo guard only for untrusted/aggregate readings where device identity could not be verified.
+    // Verified physical sources (Raw Input with non-null hDevice, GameInput with verified physical deviceId)
+    // have already been filtered at the hardware device level, so never drop real physical transitions
+    // even when a macro is outputting the same VK concurrently.
+    if (!trustedPhysicalSource) {
+        const uint16_t echoVk = InputDispatcher::NormalizeEchoVk(boundedVk);
+        const uint64_t echoStampTsc = isDown
+            ? state->virtualEchoDownTsc[echoVk & 0xFFU].load(std::memory_order_acquire)
+            : state->virtualEchoUpTsc[echoVk & 0xFFU].load(std::memory_order_acquire);
+        const uint64_t echoWin = GameInputGlobalContext::echoSuppressionWindowTsc.load(std::memory_order_relaxed);
+        const bool withinEchoWindow = (echoStampTsc != 0ULL) && (nowTsc >= echoStampTsc) &&
+                                      ((nowTsc - echoStampTsc) <= echoWin);
+        const uint8_t synthState = state->syntheticHeldState[boundedVk].load(std::memory_order_relaxed);
+
+        if (withinEchoWindow && synthState == newState && boundedVk != VK_ESCAPE) {
+            return;
+        }
     }
 
     const uint8_t prevState = state->physicalKeyState[boundedVk].exchange(newState, std::memory_order_acq_rel);
@@ -172,6 +261,49 @@ void UpdatePhysicalAndEnqueueTransition(
             WakeEngine();
         }
     }
+}
+
+void OnPhysicalInputForInspector(
+    mask::core::EngineSharedState& state,
+    uint16_t vk,
+    bool isDown,
+    uint8_t deviceSlot,
+    uint64_t nowTsc,
+    bool isMouse
+) noexcept {
+    if (!state.inspectorEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint8_t boundedSlot = static_cast<uint8_t>(deviceSlot & 0x0FU);
+    uint64_t ts = nowTsc;
+    if (ts == 0ULL) {
+        unsigned int aux = 0;
+        ts = __rdtscp(&aux);
+    }
+
+    mask::core::InspectorEvent ev{};
+    ev.timestampTsc   = ts;
+    ev.latencyUs      = 0.0f;
+    ev.matchedRuleIdx = -1;
+    ev.rawVk          = vk;
+    ev.isDown         = isDown;
+    ev.activeLayer    = state.activeRemapLayer.load(std::memory_order_relaxed);
+    ev.deviceSlot     = boundedSlot;
+    ev.outputKind     = 0xFFU;
+    ev.simulated      = state.simulateOnly.load(std::memory_order_relaxed);
+    ev.batchCount     = 0U;
+
+    char summary[48]{};
+    std::snprintf(
+        summary,
+        sizeof(summary),
+        "Phys #%u %s 0x%02X %s",
+        static_cast<unsigned>(boundedSlot),
+        isMouse ? "Mouse" : "Key",
+        static_cast<unsigned>(vk & 0xFFU),
+        isDown ? "DOWN" : "UP");
+    ev.SetSummaryAscii(summary);
+    state.TryPushInspectorEvent(ev);
 }
 
 PerDeviceInputState* FindOrAllocatePhysicalDeviceSlot(
@@ -254,6 +386,7 @@ int CopyPhysicalDeviceInventory(
         auto& dst = outList[static_cast<size_t>(count)];
         dst = PhysicalDeviceInfo{};
         std::memcpy(dst.deviceIdBytes, entry.deviceId.value, sizeof(dst.deviceIdBytes));
+        FormatDeviceIdHex(dst.deviceIdBytes, dst.deviceIdHex);
         dst.vendorId   = entry.vendorId;
         dst.productId  = entry.productId;
         dst.isKeyboard = entry.isKeyboard;
@@ -369,15 +502,25 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         return;
     }
 
+    const GameInputKind kind = reading->GetInputKind();
+    const bool readingIsKb    = (kind & GameInputKindKeyboard) != 0;
+    const bool readingIsMouse = (kind & GameInputKindMouse) != 0;
+    if (!readingIsKb && !readingIsMouse) {
+        return;
+    }
+
     struct PendingPerDeviceEvent {
         uint8_t  deviceKind{0};
         uint16_t vk{0};
         bool     isDown{false};
     };
     const auto perDevCb = GameInputGlobalContext::perDeviceCallback.load(std::memory_order_acquire);
+    const bool inspOn   = state->inspectorEnabled.load(std::memory_order_acquire);
+    const bool collectPerDevice = (perDevCb != nullptr) || inspOn;
     PendingPerDeviceEvent pendingDevEvents[40]{};
     size_t pendingDevCount = 0;
     uint8_t devIdBytesCopy[32]{};
+    uint8_t devSlotIdx = 0U;
     uint64_t nowTsc = 0;
 
     {
@@ -390,14 +533,11 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         } readingUnlock;
 
         PerDeviceInputState* slot = FindOrAllocatePhysicalDeviceSlot(hasDeviceId, deviceId);
+        devSlotIdx = static_cast<uint8_t>(slot - GameInputGlobalContext::deviceStates.data());
         const uint64_t readingTs = reading->GetTimestamp();
 
         unsigned int aux = 0;
         nowTsc = __rdtscp(&aux);
-        const GameInputKind kind = reading->GetInputKind();
-
-        const bool readingIsKb    = (kind & GameInputKindKeyboard) != 0;
-        const bool readingIsMouse = (kind & GameInputKindMouse) != 0;
         if (!slot->hasMetadata) {
             PopulatePhysicalDeviceMetadata(
                 *slot,
@@ -450,7 +590,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
                     }
                 }
 
-                if (perDevCb != nullptr) {
+                if (collectPerDevice) {
                     for (size_t w = 0; w < 4; ++w) {
                         uint64_t devDiff = deviceBits[w] ^ slot->kbBits[w];
                         while (devDiff != 0ULL) {
@@ -494,7 +634,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
                         const uint16_t vk = static_cast<uint16_t>((w << 6) | bitIdx);
                         if (vk != 0U) {
                             const bool isDown = ((combinedBits[w] >> bitIdx) & 1ULL) != 0ULL;
-                            UpdatePhysicalAndEnqueueTransition(state, vk, isDown, nowTsc, false);
+                            UpdatePhysicalAndEnqueueTransition(state, vk, isDown, nowTsc, false, hasDeviceId);
                         }
                     }
                 }
@@ -524,7 +664,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
                         { static_cast<uint32_t>(GameInputMouseButton5),      VK_XBUTTON2 }
                     };
 
-                    if (perDevCb != nullptr && devDiffMask != 0U) {
+                    if (collectPerDevice && devDiffMask != 0U) {
                         for (const auto& m : kMap) {
                             if ((devDiffMask & m.flag) != 0U && pendingDevCount < std::size(pendingDevEvents)) {
                                 const bool isDown = (newDevButtons & m.flag) != 0U;
@@ -549,7 +689,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
                         for (const auto& m : kMap) {
                             if ((diffMask & m.flag) != 0U) {
                                 const bool isDown = (combinedMask & m.flag) != 0U;
-                                UpdatePhysicalAndEnqueueTransition(state, m.vk, isDown, nowTsc, true);
+                                UpdatePhysicalAndEnqueueTransition(state, m.vk, isDown, nowTsc, true, hasDeviceId);
                             }
                         }
                     }
@@ -558,15 +698,19 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         }
     }
 
-    // Invoke per-device transition callback outside readingLock to avoid any re-entrancy/deadlock.
-    if (perDevCb != nullptr && pendingDevCount > 0U) {
+    // Invoke Live Inspector and per-device transition callback outside readingLock to avoid any re-entrancy/deadlock.
+    if (pendingDevCount > 0U) {
         for (size_t i = 0; i < pendingDevCount; ++i) {
-            perDevCb(
-                devIdBytesCopy,
-                pendingDevEvents[i].deviceKind,
-                pendingDevEvents[i].vk,
-                pendingDevEvents[i].isDown,
-                nowTsc);
+            const auto& pde = pendingDevEvents[i];
+            OnPhysicalInputForInspector(*state, pde.vk, pde.isDown, devSlotIdx, nowTsc, pde.deviceKind == 2U);
+            if (perDevCb != nullptr) {
+                perDevCb(
+                    devIdBytesCopy,
+                    pde.deviceKind,
+                    pde.vk,
+                    pde.isDown,
+                    nowTsc);
+            }
         }
     }
 }
@@ -578,6 +722,392 @@ void CALLBACK OnGameInputReadingCallback(
     _In_ bool /*hasOverrunOccurred*/
 ) noexcept {
     ProcessGameInputReading(reading);
+}
+
+// =====================================================================================
+//  Raw Input listener (background-safe second source for physical keyboard / mouse buttons)
+// =====================================================================================
+
+namespace {
+
+constexpr const wchar_t* kRawSinkWndClass = L"MaskRawInputSinkWindow";
+
+struct RawDeviceEntry {
+    HANDLE   hDevice{nullptr};
+    uint16_t vendorId{0};
+    uint16_t productId{0};
+    bool     pathNamesHidMaestro{false};
+};
+
+std::array<RawDeviceEntry, 32> g_rawDevices{};
+size_t                         g_rawDeviceNext{0};
+SRWLOCK                        g_rawDeviceLock = SRWLOCK_INIT;
+
+HANDLE             g_rawThread{nullptr};
+std::atomic<DWORD> g_rawThreadId{0};
+std::atomic<HWND>  g_rawSinkHwnd{nullptr};
+std::atomic<bool>  g_rawStop{false};
+
+[[nodiscard]] bool ParseHex4W(const wchar_t* p, uint16_t& out) noexcept {
+    uint16_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        const wchar_t c = p[i];
+        int d = -1;
+        if (c >= L'0' && c <= L'9') d = c - L'0';
+        else if (c >= L'a' && c <= L'f') d = 10 + (c - L'a');
+        else if (c >= L'A' && c <= L'F') d = 10 + (c - L'A');
+        if (d < 0) return false;
+        v = static_cast<uint16_t>((v << 4) | static_cast<uint16_t>(d));
+    }
+    out = v;
+    return true;
+}
+
+[[nodiscard]] bool StartsWithUpperW(const wchar_t* s, const wchar_t* upperPrefix) noexcept {
+    for (; *upperPrefix != L'\0'; ++s, ++upperPrefix) {
+        const wchar_t c = (*s >= L'a' && *s <= L'z') ? static_cast<wchar_t>(*s - L'a' + L'A') : *s;
+        if (c != *upperPrefix) return false;
+    }
+    return true;
+}
+
+void ClearRawDeviceCache() noexcept {
+    AcquireSRWLockExclusive(&g_rawDeviceLock);
+    g_rawDevices.fill(RawDeviceEntry{});
+    g_rawDeviceNext = 0;
+    ReleaseSRWLockExclusive(&g_rawDeviceLock);
+}
+
+void ForgetRawDevice(HANDLE hDevice) noexcept {
+    AcquireSRWLockExclusive(&g_rawDeviceLock);
+    for (auto& e : g_rawDevices) {
+        if (e.hDevice == hDevice) {
+            e = RawDeviceEntry{};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_rawDeviceLock);
+}
+
+/// Looks up (or reads once and caches) the VID/PID and HIDMaestro marker of a Raw Input device.
+[[nodiscard]] bool LookupRawDevice(HANDLE hDevice, RawDeviceEntry& out) noexcept {
+    AcquireSRWLockShared(&g_rawDeviceLock);
+    for (const auto& e : g_rawDevices) {
+        if (e.hDevice == hDevice) {
+            out = e;
+            ReleaseSRWLockShared(&g_rawDeviceLock);
+            return true;
+        }
+    }
+    ReleaseSRWLockShared(&g_rawDeviceLock);
+
+    wchar_t path[512]{};
+    UINT chars = static_cast<UINT>(std::size(path));
+    const UINT res = GetRawInputDeviceInfoW(hDevice, RIDI_DEVICENAME, path, &chars);
+    if (res == static_cast<UINT>(-1) || path[0] == L'\0') {
+        return false;
+    }
+    path[std::size(path) - 1] = L'\0';
+
+    RawDeviceEntry entry{};
+    entry.hDevice = hDevice;
+    for (const wchar_t* p = path; *p != L'\0'; ++p) {
+        if (entry.vendorId == 0U && StartsWithUpperW(p, L"VID_")) {
+            (void)ParseHex4W(p + 4, entry.vendorId);
+        } else if (entry.productId == 0U && StartsWithUpperW(p, L"PID_")) {
+            (void)ParseHex4W(p + 4, entry.productId);
+        } else if (!entry.pathNamesHidMaestro && StartsWithUpperW(p, L"HIDMAESTRO")) {
+            entry.pathNamesHidMaestro = true;
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_rawDeviceLock);
+    g_rawDevices[g_rawDeviceNext] = entry;
+    g_rawDeviceNext = (g_rawDeviceNext + 1U) % g_rawDevices.size();
+    ReleaseSRWLockExclusive(&g_rawDeviceLock);
+    out = entry;
+    return true;
+}
+
+/// Same rules as RemapEngine's IsVirtualHidMaestroDevice. Evaluated on every event (not cached), because the
+/// active virtual IDs only become known once the devices have been provisioned.
+[[nodiscard]] bool IsVirtualRawDevice(const RawDeviceEntry& d) noexcept {
+    if (d.pathNamesHidMaestro) {
+        return true;
+    }
+    const uint16_t vid = d.vendorId;
+    const uint16_t pid = d.productId;
+    if ((vid == kHidMaestroMouseVid && pid == kHidMaestroMousePid) ||
+        (vid == kHidMaestroKeyboardVid && (pid == kHidMaestroKeyboardPid || pid == kHidMaestroKeyboardPidAlt))) {
+        return true;
+    }
+    uint16_t activeMouseVid = 0, activeMousePid = 0, activeKbVid = 0, activeKbPid = 0;
+    mask::bridge::HIDMaestroHost::Instance().GetActiveVirtualHardwareIds(
+        activeMouseVid, activeMousePid, activeKbVid, activeKbPid);
+    if ((activeMouseVid != 0U && vid == activeMouseVid && pid == activeMousePid) ||
+        (activeKbVid != 0U && vid == activeKbVid && pid == activeKbPid)) {
+        return true;
+    }
+    if (vid != 0U || pid != 0U) {
+        const uint32_t packed = (static_cast<uint32_t>(vid) << 16) | static_cast<uint32_t>(pid);
+        for (const auto& entry : GameInputGlobalContext::registeredVirtualVidPids) {
+            const uint32_t reg = entry.load(std::memory_order_relaxed);
+            if (reg == 0U) {
+                break;
+            }
+            if (reg == packed) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Registers the sink window for keyboard and mouse Raw Input unless a live window in this process (normally
+/// RemapEngine's, which forwards to ProcessRawInputData) already holds that registration.
+void EnsureRawInputRegistration(HWND sinkHwnd) noexcept {
+    RAWINPUTDEVICE regs[32]{};
+    UINT n = static_cast<UINT>(std::size(regs));
+    const UINT got = GetRegisteredRawInputDevices(regs, &n, sizeof(RAWINPUTDEVICE));
+    bool haveKb = false;
+    bool haveMouse = false;
+    if (got != static_cast<UINT>(-1)) {
+        for (UINT i = 0; i < got; ++i) {
+            if (regs[i].usUsagePage != 0x01U || regs[i].hwndTarget == nullptr || !IsWindow(regs[i].hwndTarget)) {
+                continue;
+            }
+            if (regs[i].usUsage == 0x06U) haveKb = true;
+            if (regs[i].usUsage == 0x02U) haveMouse = true;
+        }
+    }
+    if (haveKb && haveMouse) {
+        return;
+    }
+    RAWINPUTDEVICE rids[2]{};
+    UINT count = 0;
+    if (!haveKb) {
+        rids[count].usUsagePage = 0x01U;
+        rids[count].usUsage     = 0x06U;
+        rids[count].dwFlags     = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
+        rids[count].hwndTarget  = sinkHwnd;
+        ++count;
+    }
+    if (!haveMouse) {
+        rids[count].usUsagePage = 0x01U;
+        rids[count].usUsage     = 0x02U;
+        rids[count].dwFlags     = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
+        rids[count].hwndTarget  = sinkHwnd;
+        ++count;
+    }
+    if (RegisterRawInputDevices(rids, count, sizeof(RAWINPUTDEVICE)) != FALSE) {
+        ClearRawDeviceCache(); // device handles may have been reused while someone else held the registration
+    }
+}
+
+void RemoveRawInputRegistrationIfOurs(HWND sinkHwnd) noexcept {
+    RAWINPUTDEVICE regs[32]{};
+    UINT n = static_cast<UINT>(std::size(regs));
+    const UINT got = GetRegisteredRawInputDevices(regs, &n, sizeof(RAWINPUTDEVICE));
+    if (got == static_cast<UINT>(-1)) {
+        return;
+    }
+    RAWINPUTDEVICE rem[2]{};
+    UINT count = 0;
+    for (UINT i = 0; i < got && count < 2U; ++i) {
+        if (regs[i].usUsagePage == 0x01U && (regs[i].usUsage == 0x06U || regs[i].usUsage == 0x02U) &&
+            regs[i].hwndTarget == sinkHwnd) {
+            rem[count].usUsagePage = 0x01U;
+            rem[count].usUsage     = regs[i].usUsage;
+            rem[count].dwFlags     = RIDEV_REMOVE;
+            rem[count].hwndTarget  = nullptr;
+            ++count;
+        }
+    }
+    if (count > 0U) {
+        (void)RegisterRawInputDevices(rem, count, sizeof(RAWINPUTDEVICE));
+    }
+}
+
+LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
+    if (msg == WM_INPUT) {
+        RAWINPUT raw{};
+        UINT sz = sizeof(raw);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw, &sz, sizeof(RAWINPUTHEADER)) !=
+            static_cast<UINT>(-1)) {
+            ProcessRawInputData(raw);
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam); // lets the system free the raw input buffer
+    }
+    if (msg == WM_APP_REFRESH_RAW) {
+        EnsureRawInputRegistration(hwnd);
+        return 0;
+    }
+    if (msg == WM_INPUT_DEVICE_CHANGE) {
+        if (wParam == GIDC_REMOVAL) {
+            ForgetRawDevice(reinterpret_cast<HANDLE>(lParam));
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // create this thread's message queue
+
+    const HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = &RawInputSinkWndProc;
+    wc.hInstance     = hInst;
+    wc.lpszClassName = kRawSinkWndClass;
+    SetLastError(0);
+    const ATOM atom = RegisterClassExW(&wc);
+    HWND hwnd = nullptr;
+    if (atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        hwnd = CreateWindowExW(0U, kRawSinkWndClass, L"", 0U, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    }
+    if (hwnd == nullptr) {
+        return 0;
+    }
+    g_rawSinkHwnd.store(hwnd, std::memory_order_release);
+
+    ULONGLONG nextRegistrationCheck = 0;
+    while (!g_rawStop.load(std::memory_order_acquire)) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= nextRegistrationCheck) {
+            EnsureRawInputRegistration(hwnd);
+            nextRegistrationCheck = now + 100ULL;
+        }
+        (void)MsgWaitForMultipleObjectsEx(0, nullptr, 100U, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                g_rawStop.store(true, std::memory_order_release);
+                break;
+            }
+            if (msg.hwnd == nullptr && msg.message == WM_APP_REFRESH_RAW) {
+                EnsureRawInputRegistration(hwnd);
+                nextRegistrationCheck = GetTickCount64() + 100ULL;
+                continue;
+            }
+            DispatchMessageW(&msg);
+        }
+    }
+
+    g_rawSinkHwnd.store(nullptr, std::memory_order_release);
+    RemoveRawInputRegistrationIfOurs(hwnd);
+    DestroyWindow(hwnd);
+    return 0;
+}
+
+} // namespace
+
+void ProcessRawInputData(const RAWINPUT& raw) noexcept {
+    auto* state = GameInputGlobalContext::sharedState;
+    if (state == nullptr || raw.header.hDevice == nullptr) {
+        return; // no device handle = injected by software, not a physical device
+    }
+    if (raw.header.dwType != RIM_TYPEKEYBOARD && raw.header.dwType != RIM_TYPEMOUSE) {
+        return;
+    }
+    if (raw.header.dwType == RIM_TYPEMOUSE && raw.data.mouse.usButtonFlags == 0U) {
+        return; // movement only (the bulk of mouse traffic): nothing to do
+    }
+    RawDeviceEntry dev{};
+    if (!LookupRawDevice(raw.header.hDevice, dev) || IsVirtualRawDevice(dev)) {
+        return;
+    }
+
+    unsigned int aux = 0;
+    const uint64_t nowTsc = __rdtscp(&aux);
+
+    if (raw.header.dwType == RIM_TYPEKEYBOARD) {
+        const RAWKEYBOARD& kb = raw.data.keyboard;
+        uint16_t vk = static_cast<uint16_t>(kb.VKey & 0xFFU);
+        if (vk == 0U || vk == 0xFFU) {
+            return;
+        }
+        if (vk == VK_SHIFT) {
+            if ((kb.Flags & RI_KEY_E0) != 0U) {
+                return; // "fake" shift the keyboard sends around navigation keys, not a real Shift press
+            }
+            vk = (kb.MakeCode == 0x36U) ? VK_RSHIFT : VK_LSHIFT;
+        } else if (vk == VK_CONTROL) {
+            vk = ((kb.Flags & RI_KEY_E0) != 0U) ? VK_RCONTROL : VK_LCONTROL;
+        } else if (vk == VK_MENU) {
+            vk = ((kb.Flags & RI_KEY_E0) != 0U) ? VK_RMENU : VK_LMENU;
+        }
+        if (InputDispatcher::IsMouseVirtualKey(vk)) {
+            return;
+        }
+        const bool isDown = (kb.Flags & RI_KEY_BREAK) == 0U;
+        if (state->physicalKeyState[vk].load(std::memory_order_relaxed) == (isDown ? 1U : 0U)) {
+            return; // auto-repeat, or GameInput already reported it
+        }
+        UpdatePhysicalAndEnqueueTransition(state, vk, isDown, nowTsc, false, true);
+        return;
+    }
+
+    const USHORT flags = raw.data.mouse.usButtonFlags;
+    struct ButtonFlags {
+        USHORT   down;
+        USHORT   up;
+        uint16_t vk;
+    };
+    constexpr ButtonFlags kButtons[5] = {
+        { RI_MOUSE_LEFT_BUTTON_DOWN,   RI_MOUSE_LEFT_BUTTON_UP,   VK_LBUTTON  },
+        { RI_MOUSE_RIGHT_BUTTON_DOWN,  RI_MOUSE_RIGHT_BUTTON_UP,  VK_RBUTTON  },
+        { RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, VK_MBUTTON  },
+        { RI_MOUSE_BUTTON_4_DOWN,      RI_MOUSE_BUTTON_4_UP,      VK_XBUTTON1 },
+        { RI_MOUSE_BUTTON_5_DOWN,      RI_MOUSE_BUTTON_5_UP,      VK_XBUTTON2 },
+    };
+    for (const auto& b : kButtons) {
+        // A report can carry both a down and an up for the same button; apply them in that order.
+        if ((flags & b.down) != 0U && state->physicalKeyState[b.vk].load(std::memory_order_relaxed) == 0U) {
+            UpdatePhysicalAndEnqueueTransition(state, b.vk, true, nowTsc, true, true);
+        }
+        if ((flags & b.up) != 0U && state->physicalKeyState[b.vk].load(std::memory_order_relaxed) != 0U) {
+            UpdatePhysicalAndEnqueueTransition(state, b.vk, false, nowTsc, true, true);
+        }
+    }
+}
+
+void StartRawInputListener() noexcept {
+    if (g_rawThread != nullptr) {
+        return;
+    }
+    g_rawStop.store(false, std::memory_order_release);
+    DWORD tid = 0;
+    g_rawThread = CreateThread(nullptr, 0, &RawInputListenerThread, nullptr, 0, &tid);
+    g_rawThreadId.store(g_rawThread != nullptr ? tid : 0U, std::memory_order_release);
+}
+
+void StopRawInputListener() noexcept {
+    if (g_rawThread == nullptr) {
+        return;
+    }
+    g_rawStop.store(true, std::memory_order_release);
+    const DWORD tid = g_rawThreadId.load(std::memory_order_acquire);
+    if (tid != 0U) {
+        (void)PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    (void)WaitForSingleObject(g_rawThread, 2000U);
+    CloseHandle(g_rawThread);
+    g_rawThread = nullptr;
+    g_rawThreadId.store(0U, std::memory_order_release);
+    g_rawSinkHwnd.store(nullptr, std::memory_order_release);
+}
+
+void NotifyRawInputOwnerReleased() noexcept {
+    if (const HWND hwnd = g_rawSinkHwnd.load(std::memory_order_acquire)) {
+        (void)PostMessageW(hwnd, WM_APP_REFRESH_RAW, 0, 0);
+        return;
+    }
+    const DWORD tid = g_rawThreadId.load(std::memory_order_acquire);
+    if (tid != 0U) {
+        (void)PostThreadMessageW(tid, WM_APP_REFRESH_RAW, 0, 0);
+    }
 }
 
 // =====================================================================================
@@ -631,57 +1161,108 @@ bool InputDispatcher::EnqueueMouseItem(
     int32_t dy,
     int32_t wheel,
     int32_t pan,
-    uint64_t benchToken
+    uint64_t benchToken,
+    int32_t ruleIndex,
+    uint8_t deviceSlot
 ) noexcept {
     unsigned int aux = 0;
-    mask::core::OutputBatchItem item{};
-    item.kind        = static_cast<uint8_t>(mask::core::OutputBatchKind::Mouse);
-    item.buttonsMask = buttons;
-    item.dx          = dx;
-    item.dy          = dy;
-    item.wheel       = wheel;
-    item.pan         = pan;
-    item.enqueueTsc  = __rdtscp(&aux);
-    item.benchToken  = benchToken;
-
-    const bool ok = sharedState_.outputBatchQueue.try_push(item);
-    if (ok) {
-        ++enqueuedSinceWake_;
-        if (autoWake_) {
-            FlushBatchWake();
-        }
-    } else {
-        WakeOutput();
-    }
-    return Record(ok);
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
+    const mask::core::OutputBatchItem item = mask::core::OutputBatchItem::MakeMouse(
+        buttons,
+        dx,
+        dy,
+        wheel,
+        pan,
+        __rdtscp(&aux),
+        benchToken,
+        ruleIndex,
+        deviceSlot,
+        isSim);
+    return DispatchOutputBatchItem(item);
 }
 
 bool InputDispatcher::EnqueueKeyboardItem(
     uint8_t mods,
     const uint8_t* keys,
     int32_t keyCount,
-    uint64_t benchToken
+    uint64_t benchToken,
+    int32_t ruleIndex,
+    uint8_t deviceSlot
 ) noexcept {
     unsigned int aux = 0;
-    mask::core::OutputBatchItem item{};
-    item.kind          = static_cast<uint8_t>(mask::core::OutputBatchKind::Keyboard);
-    item.modifiersMask = mods;
-    const int32_t clamped = (keys != nullptr) ? std::clamp<int32_t>(keyCount, 0, 6) : 0;
-    item.keyCount      = static_cast<uint8_t>(clamped);
-    for (int32_t i = 0; i < clamped; ++i) {
-        item.hidKeyCodes[i] = keys[i];
-    }
-    item.enqueueTsc    = __rdtscp(&aux);
-    item.benchToken    = benchToken;
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
+    const uint8_t clamped = (keys != nullptr && keyCount > 0)
+        ? static_cast<uint8_t>((std::min<int32_t>)(keyCount, 6))
+        : 0U;
+    const mask::core::OutputBatchItem item = mask::core::OutputBatchItem::MakeKeyboard(
+        mods,
+        keys,
+        clamped,
+        __rdtscp(&aux),
+        benchToken,
+        ruleIndex,
+        deviceSlot,
+        isSim);
+    return DispatchOutputBatchItem(item);
+}
 
-    const bool ok = sharedState_.outputBatchQueue.try_push(item);
-    if (ok) {
-        ++enqueuedSinceWake_;
-        if (autoWake_) {
-            FlushBatchWake();
+bool InputDispatcher::EnqueueGamepadItem(
+    uint16_t buttons,
+    uint8_t lt,
+    uint8_t rt,
+    int16_t lx,
+    int16_t ly,
+    int16_t rx,
+    int16_t ry,
+    uint64_t benchToken,
+    int32_t ruleIndex,
+    uint8_t deviceSlot
+) noexcept {
+    unsigned int aux = 0;
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
+    const mask::core::OutputBatchItem item = mask::core::OutputBatchItem::MakeGamepad(
+        buttons,
+        lt,
+        rt,
+        lx,
+        ly,
+        rx,
+        ry,
+        __rdtscp(&aux),
+        benchToken,
+        ruleIndex,
+        deviceSlot,
+        isSim);
+    return DispatchOutputBatchItem(item);
+}
+
+bool InputDispatcher::DispatchOutputBatchItem(const mask::core::OutputBatchItem& rawItem) noexcept {
+    mask::core::OutputBatchItem item = rawItem;
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire) || item.IsSimulated();
+    item.SetSimulated(isSim);
+    if (item.enqueueTsc == 0ULL) {
+        unsigned int aux = 0;
+        item.enqueueTsc = __rdtscp(&aux);
+    }
+
+    bool ok = false;
+    if (batchQueueMode_) {
+        ok = sharedState_.outputBatchQueue.try_push(item);
+        if (ok) {
+            ++enqueuedSinceWake_;
+            if (autoWake_) {
+                FlushBatchWake();
+            }
+        } else {
+            WakeOutput();
         }
     } else {
-        WakeOutput();
+        const bool dryRun = sharedState_.benchDryRunOutput.load(std::memory_order_relaxed);
+        ok = hmHost_.SubmitBatchHardware(&item, 1, dryRun, isSim);
+    }
+
+    if (ok && sharedState_.inspectorEnabled.load(std::memory_order_acquire)) {
+        PushOutputInspectorEvent(item);
     }
     return Record(ok);
 }
@@ -711,9 +1292,12 @@ bool InputDispatcher::DispatchKeyTransition(uint16_t vk, bool isDown) noexcept {
         return true;
     }
 
-    // Update echo token, syntheticHeldState, and echo timestamp BEFORE queuing/submitting to HIDMaestro
-    StampVirtualEchoToken(sharedState_, boundedVk, isDown);
-    StampSyntheticWrite();
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
+    if (!isSim) {
+        // Update echo token and echo timestamp BEFORE queuing/submitting to HIDMaestro
+        StampVirtualEchoToken(sharedState_, boundedVk, isDown);
+        StampSyntheticWrite();
+    }
     sharedState_.syntheticHeldState[boundedVk].store(newVal, std::memory_order_release);
     if (newVal != 0U) {
         sharedState_.syntheticKeyBits[boundedVk >> 6].fetch_or(1ULL << (boundedVk & 63U), std::memory_order_acq_rel);
@@ -724,17 +1308,22 @@ bool InputDispatcher::DispatchKeyTransition(uint16_t vk, bool isDown) noexcept {
 }
 
 bool InputDispatcher::DispatchMouseButtonTransition(uint16_t buttonVk, bool isDown, int32_t dx, int32_t dy) noexcept {
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
     if (IsWheelVirtualKey(buttonVk)) {
         const uint32_t currentButtons = sharedState_.activeMouseButtonMask.load(std::memory_order_relaxed);
         if (isDown) {
-            StampSyntheticWrite();
+            if (!isSim) {
+                StampSyntheticWrite();
+            }
             const int32_t wheelDelta = (buttonVk == mask::core::kVkWheelUp) ? 1 : -1;
             const bool ok = SubmitMouseReport(currentButtons, dx, dy, wheelDelta, 0);
             lastMouseSubmitOk_ = ok;
             return ok;
         }
         if (dx != 0 || dy != 0) {
-            StampSyntheticWrite();
+            if (!isSim) {
+                StampSyntheticWrite();
+            }
             const bool ok = SubmitMouseReport(currentButtons, dx, dy, 0, 0);
             lastMouseSubmitOk_ = ok;
             return ok;
@@ -754,10 +1343,12 @@ bool InputDispatcher::DispatchMouseButtonTransition(uint16_t buttonVk, bool isDo
         return true;
     }
 
-    if (!alreadySame) {
-        StampVirtualEchoToken(sharedState_, trackedVk, isDown);
+    if (!isSim) {
+        if (!alreadySame) {
+            StampVirtualEchoToken(sharedState_, trackedVk, isDown);
+        }
+        StampSyntheticWrite();
     }
-    StampSyntheticWrite();
     sharedState_.syntheticHeldState[trackedVk].store(isDown ? 1U : 0U, std::memory_order_release);
     const uint32_t newMask = isDown
         ? (sharedState_.activeMouseButtonMask.fetch_or(btnBit, std::memory_order_acq_rel) | btnBit)
@@ -783,17 +1374,20 @@ bool InputDispatcher::DispatchSeamlessSwap(uint16_t releaseVk, uint16_t pressVk)
 
     const bool relMouse = IsMouseVirtualKey(relVk);
     const bool prsMouse = IsMouseVirtualKey(prsVk);
+    const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
 
     if (relMouse && prsMouse) {
         const bool relWheel = IsWheelVirtualKey(relVk);
         const bool prsWheel = IsWheelVirtualKey(prsVk);
-        if (!relWheel) {
-            StampVirtualEchoToken(sharedState_, relVk, false);
+        if (!isSim) {
+            if (!relWheel) {
+                StampVirtualEchoToken(sharedState_, relVk, false);
+            }
+            if (!prsWheel) {
+                StampVirtualEchoToken(sharedState_, prsVk, true);
+            }
+            StampSyntheticWrite();
         }
-        if (!prsWheel) {
-            StampVirtualEchoToken(sharedState_, prsVk, true);
-        }
-        StampSyntheticWrite();
         uint32_t clearBits = 0U;
         uint32_t setBits = 0U;
         if (!relWheel) {
@@ -819,9 +1413,11 @@ bool InputDispatcher::DispatchSeamlessSwap(uint16_t releaseVk, uint16_t pressVk)
         return ok;
     }
     if (!relMouse && !prsMouse) {
-        StampVirtualEchoToken(sharedState_, relVk, false);
-        StampVirtualEchoToken(sharedState_, prsVk, true);
-        StampSyntheticWrite();
+        if (!isSim) {
+            StampVirtualEchoToken(sharedState_, relVk, false);
+            StampVirtualEchoToken(sharedState_, prsVk, true);
+            StampSyntheticWrite();
+        }
         sharedState_.syntheticHeldState[relVk].store(0U, std::memory_order_release);
         sharedState_.syntheticHeldState[prsVk].store(1U, std::memory_order_release);
         sharedState_.syntheticKeyBits[relVk >> 6].fetch_and(~(1ULL << (relVk & 63U)), std::memory_order_acq_rel);
@@ -848,7 +1444,9 @@ bool InputDispatcher::DispatchScrollWheel(int32_t wheelDelta, int32_t panDelta) 
     if (wheelDelta == 0 && panDelta == 0) {
         return true;
     }
-    StampSyntheticWrite();
+    if (!sharedState_.simulateOnly.load(std::memory_order_acquire)) {
+        StampSyntheticWrite();
+    }
     const uint32_t currentButtons = sharedState_.activeMouseButtonMask.load(std::memory_order_relaxed);
     const bool ok = SubmitMouseReport(currentButtons, 0, 0, wheelDelta, panDelta);
     lastMouseSubmitOk_ = ok;
@@ -868,8 +1466,14 @@ bool InputDispatcher::DispatchAbsoluteCursorMove(int32_t screenX, int32_t screen
         targetY = std::clamp<int32_t>(targetY, vy, vy + vh - 1);
     }
 
-    const BOOL moved = SetCursorPos(targetX, targetY);
     const uint32_t currentButtons = sharedState_.activeMouseButtonMask.load(std::memory_order_relaxed);
+    if (sharedState_.simulateOnly.load(std::memory_order_acquire)) {
+        const bool simOk = SubmitMouseReport(currentButtons, 0, 0, 0, 0);
+        lastMouseSubmitOk_ = simOk;
+        return simOk;
+    }
+
+    const BOOL moved = SetCursorPos(targetX, targetY);
     if (hmHost_.AreControllersLive() || sharedState_.benchDryRunOutput.load(std::memory_order_relaxed)) {
         StampSyntheticWrite();
         const bool hidOk = SubmitMouseReport(currentButtons, 0, 0, 0, 0);
@@ -883,9 +1487,58 @@ bool InputDispatcher::DispatchAbsoluteCursorMove(int32_t screenX, int32_t screen
     return false;
 }
 
+bool InputDispatcher::DispatchGamepadState(
+    uint16_t buttons,
+    uint8_t lt,
+    uint8_t rt,
+    int16_t lx,
+    int16_t ly,
+    int16_t rx,
+    int16_t ry,
+    int32_t ruleIndex,
+    uint8_t deviceSlot
+) noexcept {
+    if (!sharedState_.simulateOnly.load(std::memory_order_acquire)) {
+        StampSyntheticWrite();
+    }
+    return EnqueueGamepadItem(buttons, lt, rt, lx, ly, rx, ry, 0ULL, ruleIndex, deviceSlot);
+}
+
 void InputDispatcher::StampSyntheticWrite() noexcept {
     unsigned int aux = 0;
     sharedState_.lastSyntheticHardwareWriteTsc.store(__rdtscp(&aux), std::memory_order_release);
+}
+
+void InputDispatcher::PushOutputInspectorEvent(const mask::core::OutputBatchItem& item) const noexcept {
+    mask::core::InspectorEvent ev{};
+    ev.timestampTsc   = item.enqueueTsc;
+    ev.latencyUs      = 0.0f;
+    ev.matchedRuleIdx = item.ruleIndex;
+    ev.rawVk          = 0U;
+    ev.isDown         = true;
+    ev.activeLayer    = sharedState_.activeRemapLayer.load(std::memory_order_relaxed);
+    ev.deviceSlot     = item.deviceSlot;
+    ev.outputKind     = item.kind;
+    ev.simulated      = item.IsSimulated();
+    ev.batchCount     = 1U;
+
+    char buf[48]{};
+    const char* prefix = ev.simulated ? "Sim" : "Out";
+    if (item.IsMouse()) {
+        std::snprintf(buf, sizeof(buf), "%s Mouse btn=0x%X (%d,%d)",
+                      prefix, static_cast<unsigned>(item.buttonsMask), item.dx, item.dy);
+    } else if (item.IsKeyboard()) {
+        std::snprintf(buf, sizeof(buf), "%s Kbd mod=0x%02X keys=%u",
+                      prefix, static_cast<unsigned>(item.modifiersMask), static_cast<unsigned>(item.keyCount));
+    } else if (item.IsGamepad()) {
+        std::snprintf(buf, sizeof(buf), "%s Pad btn=0x%04X lt=%u rt=%u",
+                      prefix, static_cast<unsigned>(item.gpButtons),
+                      static_cast<unsigned>(item.gpLt), static_cast<unsigned>(item.gpRt));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s Batch kind=%u", prefix, static_cast<unsigned>(item.kind));
+    }
+    ev.SetSummaryAscii(buf);
+    sharedState_.TryPushInspectorEvent(ev);
 }
 
 bool InputDispatcher::SubmitMouseReport(
@@ -895,10 +1548,7 @@ bool InputDispatcher::SubmitMouseReport(
     int32_t wheel,
     int32_t pan
 ) noexcept {
-    if (batchQueueMode_) {
-        return EnqueueMouseItem(buttons, dx, dy, wheel, pan, 0ULL);
-    }
-    return Record(hmHost_.SubmitMouseHardware(buttons, dx, dy, wheel, pan));
+    return EnqueueMouseItem(buttons, dx, dy, wheel, pan, 0ULL, -1, 0U);
 }
 
 bool InputDispatcher::SubmitKeyboardReport() noexcept {
@@ -931,9 +1581,7 @@ bool InputDispatcher::SubmitKeyboardReport() noexcept {
     }
 
     sharedState_.activeKeyModifierMask.store(modifiersMask, std::memory_order_release);
-    const bool ok = batchQueueMode_
-        ? EnqueueKeyboardItem(modifiersMask, activeHidKeys.data(), keyCount, 0ULL)
-        : Record(hmHost_.SubmitKeyboardHardware(modifiersMask, activeHidKeys.data(), keyCount));
+    const bool ok = EnqueueKeyboardItem(modifiersMask, activeHidKeys.data(), keyCount, 0ULL, -1, 0U);
     lastKbSubmitOk_ = ok;
     return ok;
 }

@@ -19,7 +19,8 @@ namespace mask::settings {
 
 namespace {
 
-struct AppSettingsV1 {
+// Exact binary layout shared by settings.bin v1 and v2 prior to v3 extension.
+struct AppSettingsLegacyV1V2 {
     uint32_t magic{kSettingsMagic};
     uint32_t version{kSettingsVersionV1};
 
@@ -59,8 +60,10 @@ struct AppSettingsV1 {
     wchar_t  keyboardProfileId[64]{L"keychron-q6"};
 };
 
-static_assert(std::is_trivially_copyable_v<AppSettingsV1>, "AppSettingsV1 must remain trivially copyable.");
-static_assert(sizeof(AppSettingsV1) == sizeof(AppSettings), "AppSettingsV1 layout must match AppSettings.");
+static_assert(std::is_trivially_copyable_v<AppSettingsLegacyV1V2>,
+              "AppSettingsLegacyV1V2 must remain trivially copyable.");
+static_assert(sizeof(AppSettings) > sizeof(AppSettingsLegacyV1V2),
+              "AppSettings v3 must be distinguishable from v1/v2 binary image.");
 
 [[nodiscard]] bool SanitizeBool(const bool& value) noexcept {
     uint8_t raw = 0;
@@ -78,14 +81,44 @@ static_assert(sizeof(AppSettingsV1) == sizeof(AppSettings), "AppSettingsV1 layou
     return 1000U;
 }
 
-[[nodiscard]] AppSettings MigrateV1ToV2(const AppSettingsV1& v1) noexcept {
-    AppSettings out{};
-    std::memcpy(&out, &v1, sizeof(AppSettings));
-    out.magic   = kSettingsMagic;
-    out.version = kSettingsVersion;
-    if (out.accentPreset > static_cast<uint8_t>(AccentPreset::AuroraTeal)) {
+[[nodiscard]] AppSettings MigrateLegacyV1V2ToV3(const AppSettingsLegacyV1V2& leg) noexcept {
+    AppSettings out{}; // Default-initializes all v3 fields cleanly
+    out.magic                    = kSettingsMagic;
+    out.version                  = kSettingsVersion;
+    out.startWithWindows         = leg.startWithWindows;
+    out.startMinimized           = leg.startMinimized;
+    out.minimizeToTray           = leg.minimizeToTray;
+    out.alwaysOnTop              = leg.alwaysOnTop;
+    out.rememberWindowBounds     = leg.rememberWindowBounds;
+    out.confirmDelete            = leg.confirmDelete;
+    out.autosaveDelayMs          = leg.autosaveDelayMs;
+    out.windowX                  = leg.windowX;
+    out.windowY                  = leg.windowY;
+    out.windowW                  = leg.windowW;
+    out.windowH                  = leg.windowH;
+    out.animationQuality         = leg.animationQuality;
+    out.accentPreset             = leg.accentPreset;
+    if (leg.version == kSettingsVersionV1 &&
+        out.accentPreset > static_cast<uint8_t>(AccentPreset::AuroraTeal)) {
         out.accentPreset = static_cast<uint8_t>(AccentPreset::CosmicCyan);
     }
+    out.compactSidebar           = leg.compactSidebar;
+    out.showSignalView           = leg.showSignalView;
+    out.showLiveKeyIndicators    = leg.showLiveKeyIndicators;
+    out.lowResourceWhenUnfocused = leg.lowResourceWhenUnfocused;
+    out.trimMemoryWhenMinimized  = leg.trimMemoryWhenMinimized;
+    out.powerMode                = leg.powerMode;
+    out.armedPollHz              = leg.armedPollHz;
+    out.spinPolicy               = leg.spinPolicy;
+    out.pauseHotkeyVk            = leg.pauseHotkeyVk;
+    out.stopAllHotkeyVk          = leg.stopAllHotkeyVk;
+    out.panicChordEnabled        = leg.panicChordEnabled;
+    out.stopOnSessionLock        = leg.stopOnSessionLock;
+    out.suppressWhileTypingInApp = leg.suppressWhileTypingInApp;
+    out.soundFeedback            = leg.soundFeedback;
+    out.activeProfileBank        = leg.activeProfileBank;
+    std::memcpy(out.mouseProfileId, leg.mouseProfileId, sizeof(out.mouseProfileId));
+    std::memcpy(out.keyboardProfileId, leg.keyboardProfileId, sizeof(out.keyboardProfileId));
     return out;
 }
 
@@ -115,25 +148,19 @@ static_assert(sizeof(AppSettingsV1) == sizeof(AppSettings), "AppSettingsV1 layou
         DWORD bytesRead = 0;
         if (ReadFile(h, &loaded, static_cast<DWORD>(sizeof(AppSettings)), &bytesRead, nullptr) != FALSE &&
             bytesRead == static_cast<DWORD>(sizeof(AppSettings)) &&
-            loaded.magic == kSettingsMagic) {
-            if (loaded.version == kSettingsVersion) {
-                out = loaded;
-                ok  = true;
-            } else if (loaded.version == kSettingsVersionV1) {
-                AppSettingsV1 v1{};
-                std::memcpy(&v1, &loaded, sizeof(AppSettingsV1));
-                out = MigrateV1ToV2(v1);
-                ok  = true;
-            }
+            loaded.magic == kSettingsMagic &&
+            loaded.version == kSettingsVersion) {
+            out = loaded;
+            ok  = true;
         }
-    } else if (sizeOk && fileSize.QuadPart == static_cast<LONGLONG>(sizeof(AppSettingsV1))) {
-        AppSettingsV1 v1{};
+    } else if (sizeOk && fileSize.QuadPart == static_cast<LONGLONG>(sizeof(AppSettingsLegacyV1V2))) {
+        AppSettingsLegacyV1V2 leg{};
         DWORD bytesRead = 0;
-        if (ReadFile(h, &v1, static_cast<DWORD>(sizeof(AppSettingsV1)), &bytesRead, nullptr) != FALSE &&
-            bytesRead == static_cast<DWORD>(sizeof(AppSettingsV1)) &&
-            v1.magic == kSettingsMagic &&
-            v1.version == kSettingsVersionV1) {
-            out = MigrateV1ToV2(v1);
+        if (ReadFile(h, &leg, static_cast<DWORD>(sizeof(AppSettingsLegacyV1V2)), &bytesRead, nullptr) != FALSE &&
+            bytesRead == static_cast<DWORD>(sizeof(AppSettingsLegacyV1V2)) &&
+            leg.magic == kSettingsMagic &&
+            (leg.version == kSettingsVersionV1 || leg.version == kSettingsVersionV2)) {
+            out = MigrateLegacyV1V2ToV3(leg);
             ok  = true;
         }
     }
@@ -233,6 +260,56 @@ void CleanupTempFileTriplet(const wchar_t* path) noexcept {
         static_cast<unsigned>(seq)) > 0;
 }
 
+[[nodiscard]] bool RunSchtasksHidden(const wchar_t* arguments, DWORD& outExitCode) noexcept {
+    outExitCode = 1U;
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, static_cast<UINT>(std::size(sysDir)));
+    if (sysLen == 0U || sysLen >= static_cast<UINT>(std::size(sysDir))) {
+        return false;
+    }
+
+    wchar_t exePath[MAX_PATH + 32]{};
+    if (std::swprintf(exePath, std::size(exePath), L"%ls\\schtasks.exe", sysDir) <= 0) {
+        return false;
+    }
+
+    wchar_t cmdLine[1536]{};
+    if (std::swprintf(cmdLine, std::size(cmdLine), L"\"%ls\" %ls", exePath, arguments ? arguments : L"") <= 0) {
+        return false;
+    }
+
+    STARTUPINFOW si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(
+            exePath,
+            cmdLine,
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi) == FALSE) {
+        return false;
+    }
+
+    const DWORD waitRes = WaitForSingleObject(pi.hProcess, 5000U);
+    bool gotExit = false;
+    if (waitRes == WAIT_OBJECT_0) {
+        gotExit = (GetExitCodeProcess(pi.hProcess, &outExitCode) != FALSE);
+    } else {
+        TerminateProcess(pi.hProcess, 1U);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return gotExit;
+}
+
 } // namespace
 
 void SanitizeSettings(AppSettings& s) noexcept {
@@ -297,6 +374,21 @@ void SanitizeSettings(AppSettings& s) noexcept {
     s.keyboardProfileId[std::size(s.keyboardProfileId) - 1] = L'\0';
     if (s.keyboardProfileId[0] == L'\0') {
         wcscpy_s(s.keyboardProfileId, L"keychron-q6");
+    }
+
+    // Schema v3 Extensions
+    s.uiScalePct = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(s.uiScalePct), 90, 125));
+    if (s.shaderQuality > static_cast<uint8_t>(ShaderQuality::Static)) {
+        s.shaderQuality = static_cast<uint8_t>(ShaderQuality::Full);
+    }
+    s.reducedMotion           = SanitizeBool(s.reducedMotion);
+    s.autoElevateTask         = SanitizeBool(s.autoElevateTask);
+    s.promptUntrustedCommands = SanitizeBool(s.promptUntrustedCommands);
+    s.simulateOnlyDefault     = SanitizeBool(s.simulateOnlyDefault);
+    s.watchdogTimeoutMs       = std::clamp(s.watchdogTimeoutMs, 100U, 5000U);
+    s.gamepadProfileId[std::size(s.gamepadProfileId) - 1] = L'\0';
+    if (s.gamepadProfileId[0] == L'\0') {
+        wcscpy_s(s.gamepadProfileId, L"xbox-360");
     }
 }
 
@@ -402,6 +494,46 @@ bool QueryStartWithWindows() noexcept {
            bytes > sizeof(wchar_t);
 }
 
+bool ConfigureAutoElevateScheduledTask(bool enable) noexcept {
+    DWORD exitCode = 1U;
+    if (!enable) {
+        if (!QueryAutoElevateScheduledTask()) {
+            return true;
+        }
+        wchar_t args[256]{};
+        if (std::swprintf(args, std::size(args), L"/Delete /TN \"%ls\" /F", kAutoElevateTaskName) <= 0) {
+            return false;
+        }
+        return RunSchtasksHidden(args, exitCode) && exitCode == 0U;
+    }
+
+    wchar_t exePath[1024]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    if (len == 0U || len >= static_cast<DWORD>(std::size(exePath))) {
+        return false;
+    }
+
+    wchar_t args[1400]{};
+    if (std::swprintf(
+            args,
+            std::size(args),
+            L"/Create /TN \"%ls\" /TR \"\\\"%ls\\\"\" /SC ONLOGON /RL HIGHEST /F",
+            kAutoElevateTaskName,
+            exePath) <= 0) {
+        return false;
+    }
+    return RunSchtasksHidden(args, exitCode) && exitCode == 0U;
+}
+
+bool QueryAutoElevateScheduledTask() noexcept {
+    wchar_t args[256]{};
+    if (std::swprintf(args, std::size(args), L"/Query /TN \"%ls\"", kAutoElevateTaskName) <= 0) {
+        return false;
+    }
+    DWORD exitCode = 1U;
+    return RunSchtasksHidden(args, exitCode) && exitCode == 0U;
+}
+
 void ApplySettingsToSharedState(const AppSettings& s, mask::core::EngineSharedState& shared) noexcept {
     const uint32_t hz = SnapArmedPollHz(s.armedPollHz);
     uint32_t pollIntervalUs = 1'000'000U / hz; // 1000Hz->1000us, 500Hz->2000us, 250Hz->4000us
@@ -435,23 +567,27 @@ void ApplySettingsToSharedState(const AppSettings& s, mask::core::EngineSharedSt
 bool RunSettingsMigrationSelfTest() noexcept {
     wchar_t path1[1040]{};
     wchar_t path2[1040]{};
+    wchar_t path3[1040]{};
     if (!BuildUniqueTempFilePath(L"mask_set_v1_clamp", path1, std::size(path1)) ||
-        !BuildUniqueTempFilePath(L"mask_set_v1_valid", path2, std::size(path2))) {
+        !BuildUniqueTempFilePath(L"mask_set_v2_valid", path2, std::size(path2)) ||
+        !BuildUniqueTempFilePath(L"mask_set_v3_clamp", path3, std::size(path3))) {
         return false;
     }
 
     struct CleanupGuard {
         const wchar_t* p1;
         const wchar_t* p2;
+        const wchar_t* p3;
         ~CleanupGuard() noexcept {
             CleanupTempFileTriplet(p1);
             CleanupTempFileTriplet(p2);
+            CleanupTempFileTriplet(p3);
         }
-    } cleanup{path1, path2};
+    } cleanup{path1, path2, path3};
 
-    // Case 1: v1 file with out-of-range accentPreset -> clamps to CosmicCyan (0), upgrades version -> 2
+    // Case 1: v1 file with out-of-range accentPreset -> clamps to CosmicCyan (0), upgrades version -> 3 with v3 defaults
     {
-        AppSettingsV1 v1{};
+        AppSettingsLegacyV1V2 v1{};
         v1.magic                    = kSettingsMagic;
         v1.version                  = kSettingsVersionV1;
         v1.accentPreset             = 42U;
@@ -466,7 +602,7 @@ bool RunSettingsMigrationSelfTest() noexcept {
         wcscpy_s(v1.mouseProfileId, L"razer-viper-v2");
         wcscpy_s(v1.keyboardProfileId, L"wooting-60he");
 
-        if (!WriteFileAtomic(path1, &v1, sizeof(AppSettingsV1))) {
+        if (!WriteFileAtomic(path1, &v1, sizeof(AppSettingsLegacyV1V2))) {
             return false;
         }
 
@@ -486,32 +622,55 @@ bool RunSettingsMigrationSelfTest() noexcept {
             loaded.windowW != 1440 ||
             loaded.windowH != 900 ||
             std::wcscmp(loaded.mouseProfileId, L"razer-viper-v2") != 0 ||
-            std::wcscmp(loaded.keyboardProfileId, L"wooting-60he") != 0) {
+            std::wcscmp(loaded.keyboardProfileId, L"wooting-60he") != 0 ||
+            loaded.uiScalePct != 100U ||
+            loaded.shaderQuality != static_cast<uint8_t>(ShaderQuality::Full) ||
+            loaded.reducedMotion != false ||
+            loaded.watchdogTimeoutMs != 400U ||
+            loaded.autoElevateTask != false ||
+            loaded.promptUntrustedCommands != true ||
+            loaded.simulateOnlyDefault != false ||
+            std::wcscmp(loaded.gamepadProfileId, L"xbox-360") != 0) {
             return false;
         }
 
-        // Save as v2 and verify round-trip reload
+        // Save as v3 and verify round-trip reload
+        loaded.uiScalePct = 115U;
+        loaded.shaderQuality = static_cast<uint8_t>(ShaderQuality::Reduced);
+        loaded.watchdogTimeoutMs = 750U;
+        loaded.reducedMotion = true;
+        loaded.simulateOnlyDefault = true;
+        wcscpy_s(loaded.gamepadProfileId, L"dualsense-edge");
         if (!SaveSettings(path1, loaded)) {
             return false;
         }
-        AppSettings v2Reloaded{};
-        if (!LoadSettings(path1, v2Reloaded) ||
-            v2Reloaded.version != kSettingsVersion ||
-            v2Reloaded.pauseHotkeyVk != VK_F9 ||
-            v2Reloaded.activeProfileBank != 2U) {
+        AppSettings v3Reloaded{};
+        if (!LoadSettings(path1, v3Reloaded) ||
+            v3Reloaded.version != kSettingsVersion ||
+            v3Reloaded.pauseHotkeyVk != VK_F9 ||
+            v3Reloaded.activeProfileBank != 2U ||
+            v3Reloaded.uiScalePct != 115U ||
+            v3Reloaded.shaderQuality != static_cast<uint8_t>(ShaderQuality::Reduced) ||
+            v3Reloaded.watchdogTimeoutMs != 750U ||
+            !v3Reloaded.reducedMotion ||
+            !v3Reloaded.simulateOnlyDefault ||
+            std::wcscmp(v3Reloaded.gamepadProfileId, L"dualsense-edge") != 0) {
             return false;
         }
     }
 
-    // Case 2: v1 file with valid accentPreset preserved (NebulaViolet = 3)
+    // Case 2: v2 file migration preserves valid accentPreset (NebulaViolet = 3) & settings -> upgrades to v3
     {
-        AppSettingsV1 v1{};
-        v1.magic        = kSettingsMagic;
-        v1.version      = kSettingsVersionV1;
-        v1.accentPreset = static_cast<uint8_t>(AccentPreset::NebulaViolet);
-        v1.compactSidebar = true;
+        AppSettingsLegacyV1V2 v2{};
+        v2.magic          = kSettingsMagic;
+        v2.version        = kSettingsVersionV2;
+        v2.accentPreset   = static_cast<uint8_t>(AccentPreset::NebulaViolet);
+        v2.compactSidebar = true;
+        v2.soundFeedback  = true;
+        v2.autosaveDelayMs = 2500U;
+        wcscpy_s(v2.mouseProfileId, L"logitech-gpx2");
 
-        if (!WriteFileAtomic(path2, &v1, sizeof(AppSettingsV1))) {
+        if (!WriteFileAtomic(path2, &v2, sizeof(AppSettingsLegacyV1V2))) {
             return false;
         }
 
@@ -519,7 +678,33 @@ bool RunSettingsMigrationSelfTest() noexcept {
         if (!LoadSettings(path2, loaded) ||
             loaded.version != kSettingsVersion ||
             loaded.accentPreset != static_cast<uint8_t>(AccentPreset::NebulaViolet) ||
-            !loaded.compactSidebar) {
+            !loaded.compactSidebar ||
+            !loaded.soundFeedback ||
+            loaded.autosaveDelayMs != 2500U ||
+            std::wcscmp(loaded.mouseProfileId, L"logitech-gpx2") != 0 ||
+            loaded.uiScalePct != 100U ||
+            loaded.watchdogTimeoutMs != 400U ||
+            !loaded.promptUntrustedCommands) {
+            return false;
+        }
+    }
+
+    // Case 3: v3 field sanitization clamps out-of-range uiScalePct / shaderQuality / watchdogTimeoutMs
+    {
+        AppSettings dirty{};
+        dirty.uiScalePct = 200U;
+        dirty.shaderQuality = 99U;
+        dirty.watchdogTimeoutMs = 12U;
+        dirty.gamepadProfileId[0] = L'\0';
+        if (!SaveSettings(path3, dirty)) {
+            return false;
+        }
+        AppSettings loaded{};
+        if (!LoadSettings(path3, loaded) ||
+            loaded.uiScalePct != 125U ||
+            loaded.shaderQuality != static_cast<uint8_t>(ShaderQuality::Full) ||
+            loaded.watchdogTimeoutMs != 100U ||
+            std::wcscmp(loaded.gamepadProfileId, L"xbox-360") != 0) {
             return false;
         }
     }

@@ -1,17 +1,21 @@
 #pragma once
 
-// Application model for the Mask suite: Autoclickers, Complex Sequences (128 steps),
-// Color Triggers, Multi-Device/Monitor Remap Rules, Persistent AppSettings,
-// Multi-Bank storage, and plain-language descriptions. Owned by the UI thread.
+// Schema v3 Application Model for Mask (`mask::app::AppModel`):
+// - Backed by `mask::rules::RuleWorkspace`, effective `RuleProfile` (Global Base + Active Profile),
+//   and `mask::runtime::CompiledSnapshotHolder` for zero-allocation hot-path swap.
+// - Atomic `workspace.v3.json` persistence + automatic one-way migration from legacy v1/v2 `.bin` banks.
+// - Pure UI/model state (search/filter/sort/layer/keymap/popover/inline-edit/drag/inspector/scroll).
 
 #include "core_contracts.hpp"
-#include "ui_actions.hpp"
+#include "rule_model.hpp"
+#include "rule_compiler.hpp"
 #include "app_settings.hpp"
+#include "ui_actions.hpp"
+#include "app_view.hpp"
 #include "input_pipeline.hpp"
 #include "pixel_trigger_engine.hpp"
-#include "complex_sequence_engine.hpp"
 #include "remap_engine.hpp"
-#include "ui_anim.hpp"
+#include "app_switcher.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -24,235 +28,44 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace mask::app {
 
-using mask::core::MacroConfig;
-using mask::core::MacroMode;
-using mask::core::ComplexSequenceConfig;
-using mask::core::ComplexStep;
-using mask::core::ComplexStepKind;
-using mask::core::ComplexConditionKind;
-using mask::core::ColorTriggerConfig;
-using mask::core::ColorTriggerMode;
-using mask::core::ColorTriggerActionKind;
-using mask::core::ColorTriggerMatchRule;
-using mask::core::GetTriggerMatchRule;
-using mask::core::SetTriggerMatchRule;
-using mask::core::RemapRuleConfig;
-using mask::core::RemapLayerAction;
-using mask::core::RemapUnlockPolicy;
+// =====================================================================================
+//  Hardware Profile Presets & Save State
+// =====================================================================================
 
-inline constexpr int kSlotCount         = static_cast<int>(mask::core::kMaxMacroSlots);
-inline constexpr int kComplexSeqCount   = static_cast<int>(mask::core::kMaxComplexSequences);
-inline constexpr int kComplexStepMax    = static_cast<int>(mask::core::kMaxComplexSteps);
-inline constexpr int kColorTriggerCount = static_cast<int>(mask::core::kMaxColorTriggers);
-inline constexpr int kRemapRuleCount    = static_cast<int>(mask::core::kMaxRemapRules);
-inline constexpr int kRemapLayerCount   = static_cast<int>(mask::core::kMaxRemapLayers);
-inline constexpr int kModeCount         = 3; // Hold (0), Toggle (1), Burst (2)
-
-/// Unified sidebar item classification.
-enum class ItemKind : int {
-    Autoclicker = 0,
-    Sequence    = 1,
-    Trigger     = 2,
-    Remap       = 3
+struct HardwareProfilePreset {
+    const wchar_t* label;
+    const wchar_t* id;
 };
 
-[[nodiscard]] constexpr size_t AnimSlotFor(ItemKind kind, int index) noexcept {
-    const size_t idx = static_cast<size_t>(index >= 0 ? index : 0);
-    switch (kind) {
-        case ItemKind::Autoclicker: return mask::ui::UiAnimator::kAutoclickerOffset + idx;
-        case ItemKind::Sequence:    return mask::ui::UiAnimator::kSequenceOffset    + idx;
-        case ItemKind::Trigger:     return mask::ui::UiAnimator::kTriggerOffset     + idx;
-        case ItemKind::Remap:       return mask::ui::UiAnimator::kRemapOffset       + idx;
-        default:                    return 0U;
-    }
-}
-
-[[nodiscard]] constexpr bool DecodeAnimSlot(int animSlot, ItemKind& outKind, int& outIndex) noexcept {
-    if (animSlot < 0 || static_cast<size_t>(animSlot) >= mask::ui::UiAnimator::kSlotAnimTotal) {
-        return false;
-    }
-    const size_t s = static_cast<size_t>(animSlot);
-    if (s < mask::ui::UiAnimator::kSequenceOffset) {
-        outKind = ItemKind::Autoclicker;
-        outIndex = static_cast<int>(s - mask::ui::UiAnimator::kAutoclickerOffset);
-        return true;
-    }
-    if (s < mask::ui::UiAnimator::kTriggerOffset) {
-        outKind = ItemKind::Sequence;
-        outIndex = static_cast<int>(s - mask::ui::UiAnimator::kSequenceOffset);
-        return true;
-    }
-    if (s < mask::ui::UiAnimator::kRemapOffset) {
-        outKind = ItemKind::Trigger;
-        outIndex = static_cast<int>(s - mask::ui::UiAnimator::kTriggerOffset);
-        return true;
-    }
-    outKind = ItemKind::Remap;
-    outIndex = static_cast<int>(s - mask::ui::UiAnimator::kRemapOffset);
-    return true;
-}
-
-[[nodiscard]] constexpr int EncodeDeleteId(ItemKind kind, int index) noexcept {
-    return (static_cast<int>(kind) << 8) | (index & 0xFF);
-}
-
-[[nodiscard]] constexpr ItemKind DecodeDeleteKind(int deleteId) noexcept {
-    return static_cast<ItemKind>((deleteId >> 8) & 0xFF);
-}
-
-[[nodiscard]] constexpr int DecodeDeleteIndex(int deleteId) noexcept {
-    return deleteId & 0xFF;
-}
-
-// =====================================================================================
-//  Names & Step / Remap / Trigger Descriptions
-// =====================================================================================
-
-struct KeyName {
-    wchar_t text[24]{};
+inline constexpr int kMouseProfileCount = 4;
+inline constexpr HardwareProfilePreset kMouseProfiles[kMouseProfileCount] = {
+    { L"Logitech G502 HERO",      L"logitech-g502-hero" },
+    { L"Razer DeathAdder V3 Pro", L"razer-deathadder-v3-pro" },
+    { L"Zowie EC2-CW",            L"zowie-ec2-cw" },
+    { L"G Pro X Superlight",      L"logitech-g-pro-x-superlight" },
 };
 
-[[nodiscard]] KeyName NameOf(uint16_t vk) noexcept;
-[[nodiscard]] const wchar_t* ModeName(int mode) noexcept;
-[[nodiscard]] const wchar_t* ModeDescription(int mode) noexcept;
-[[nodiscard]] bool IsTimedMode(int mode) noexcept;
-
-[[nodiscard]] const wchar_t* StepKindName(ComplexStepKind kind) noexcept;
-[[nodiscard]] const wchar_t* ConditionKindName(ComplexConditionKind cond) noexcept;
-[[nodiscard]] int CountStepKind(const ComplexSequenceConfig& seq, ComplexStepKind target) noexcept;
-[[nodiscard]] int FindMatchingEndIf(const ComplexSequenceConfig& seq, int ifIndex) noexcept;
-[[nodiscard]] bool HasElseInIfBlock(const ComplexSequenceConfig& seq, int ifIndex) noexcept;
-[[nodiscard]] const wchar_t* SeqTriggerModeName(uint8_t mode) noexcept;
-[[nodiscard]] const wchar_t* LayerName(uint8_t layer) noexcept;
-void DescribeComplexStep(const ComplexStep& st, wchar_t* buf, size_t n) noexcept;
-void DescribeComplexSequence(const ComplexSequenceConfig& q, wchar_t* buf, size_t n) noexcept;
-
-[[nodiscard]] const wchar_t* RemapActionName(RemapLayerAction action) noexcept;
-[[nodiscard]] const wchar_t* UnlockPolicyName(RemapUnlockPolicy pol) noexcept;
-void DescribeRemapRule(const RemapRuleConfig& r, wchar_t* buf, size_t n) noexcept;
-
-[[nodiscard]] const wchar_t* TriggerModeName(ColorTriggerMode mode) noexcept;
-[[nodiscard]] const wchar_t* TriggerMatchRuleName(ColorTriggerMatchRule rule) noexcept;
-[[nodiscard]] const wchar_t* ToleranceWord(uint8_t tol) noexcept;
-void DescribeColorTrigger(const ColorTriggerConfig& t, wchar_t* buf, size_t n) noexcept;
-
-// =====================================================================================
-//  Number formatting & unrestricted timing maths
-// =====================================================================================
-
-void FormatNumber(double value, int maxDecimals, wchar_t* buf, size_t n) noexcept;
-void FormatMs(double ms, wchar_t* buf, size_t n) noexcept;
-void FormatDuration(double ms, wchar_t* buf, size_t n) noexcept;
-
-[[nodiscard]] inline double DownMs(const MacroConfig& c) noexcept {
-    return static_cast<double>(c.dwellDurationNs) / 1e6;
-}
-
-[[nodiscard]] inline double UpMs(const MacroConfig& c) noexcept {
-    return static_cast<double>(c.recoveryDurationNs) / 1e6;
-}
-
-[[nodiscard]] inline double PeriodMs(const MacroConfig& c) noexcept {
-    return DownMs(c) + UpMs(c);
-}
-
-[[nodiscard]] double RatePerSecond(const MacroConfig& c) noexcept;
-
-[[nodiscard]] constexpr bool IsFullDuty(const MacroConfig&) noexcept {
-    return false;
-}
-
-[[nodiscard]] double DutyPercent(const MacroConfig& c) noexcept;
-[[nodiscard]] uint64_t MsToNs(double ms) noexcept;
-void SetPeriodAndDuty(MacroConfig& c, double periodMs, double dutyFraction) noexcept;
-void SetRate(MacroConfig& c, double perSecond) noexcept;
-void SetDuty(MacroConfig& c, double percent) noexcept;
-void FormatDuty(const MacroConfig& c, wchar_t* buf, size_t n) noexcept;
-void FormatRate(double perSecond, wchar_t* buf, size_t n) noexcept;
-
-[[nodiscard]] bool IsAutoclickerTimingRisky(const MacroConfig& c) noexcept;
-
-void DescribeRate(double perSecond, wchar_t* buf, size_t n) noexcept;
-void DescribeAutoclicker(const MacroConfig& c, wchar_t* buf, size_t n) noexcept;
-
-// =====================================================================================
-//  Editable fields
-// =====================================================================================
-
-enum class Field : int {
-    None = 0,
-    Name = 1,
-    Rate = 2,
-    Duty = 3,
-    Down = 4,
-    Up = 5,
-    Repeat = 6,
-    MoveX = 7,
-    MoveY = 8,
-    SeqName = 9,
-    SeqStepDuration = 10,
-    SeqStepX = 11,
-    SeqStepY = 12,
-    SeqStepParam = 13,
-    SeqStepR = 14,
-    SeqStepG = 15,
-    SeqStepB = 24,
-    SeqStepTol = 25,
-    SeqStepText = 26,
-    RemapName = 27,
-    SettingsAutosaveMs = 28,
-    TriggerName     = 40,
-    TriggerDelay    = 41,
-    TriggerHold     = 42,
-    TriggerCooldown = 43,
-    TriggerLinked   = 44
+inline constexpr int kKbProfileCount = 4;
+inline constexpr HardwareProfilePreset kKbProfiles[kKbProfileCount] = {
+    { L"Keychron Q6",             L"keychron-q6" },
+    { L"Wooting 60HE",            L"wooting-60he" },
+    { L"Huntsman V3 Pro",         L"razer-huntsman-v3-pro" },
+    { L"Corsair K70 Pro",         L"corsair-k70-rgb-pro" },
 };
 
-[[nodiscard]] constexpr bool IsDownTime(Field f) noexcept { return f == Field::Down; }
-[[nodiscard]] constexpr bool IsUpTime(Field f) noexcept { return f == Field::Up; }
-[[nodiscard]] constexpr bool IsTimeField(Field f) noexcept { return IsDownTime(f) || IsUpTime(f); }
-
-[[nodiscard]] constexpr bool IsTextField(Field f) noexcept {
-    return f == Field::Name || f == Field::SeqName || f == Field::RemapName ||
-           f == Field::SeqStepText || f == Field::TriggerName;
-}
-
-[[nodiscard]] constexpr bool IsTriggerField(Field f) noexcept {
-    return f == Field::TriggerDelay || f == Field::TriggerHold ||
-           f == Field::TriggerCooldown || f == Field::TriggerLinked;
-}
-
-[[nodiscard]] constexpr bool IsAutoclickerField(Field f) noexcept {
-    const int v = static_cast<int>(f);
-    return v >= 1 && v <= 8;
-}
-
-[[nodiscard]] constexpr bool IsSeqStepField(Field f) noexcept {
-    return f == Field::SeqStepDuration || f == Field::SeqStepX || f == Field::SeqStepY ||
-           f == Field::SeqStepParam || f == Field::SeqStepR || f == Field::SeqStepG ||
-           f == Field::SeqStepB || f == Field::SeqStepTol || f == Field::SeqStepText;
-}
-
-[[nodiscard]] constexpr bool AllowsDecimal(Field f) noexcept {
-    return IsTimeField(f) || f == Field::Rate || f == Field::Duty;
-}
-
-[[nodiscard]] constexpr bool AllowsNegative(Field f) noexcept {
-    return f == Field::MoveX || f == Field::MoveY || f == Field::SeqStepX || f == Field::SeqStepY || f == Field::SeqStepParam;
-}
-
-[[nodiscard]] double FieldGet(const MacroConfig& s, Field f) noexcept;
-void FieldSet(MacroConfig& s, Field f, double v) noexcept;
-void FormatFieldNumber(const MacroConfig& s, Field f, wchar_t* buf, size_t n) noexcept;
-[[nodiscard]] const wchar_t* FieldSuffix(Field f) noexcept;
-void FieldStep(MacroConfig& s, Field f, int direction, bool coarse, bool fine) noexcept;
-
-// =====================================================================================
-//  Output (virtual devices) state as the UI sees it
-// =====================================================================================
+inline constexpr int kGamepadProfileCount = 4;
+inline constexpr HardwareProfilePreset kGamepadProfiles[kGamepadProfileCount] = {
+    { L"Xbox 360 Wired",          L"xbox-360-wired" },
+    { L"Xbox Series X|S",         L"xbox-series-xs" },
+    { L"DualSense",               L"dualsense" },
+    { L"Disabled",                L"none" },
+};
 
 enum class OutputState : int {
     Starting = 0,
@@ -262,8 +75,14 @@ enum class OutputState : int {
     NotResponding
 };
 
+enum class SaveState : int {
+    Saved = 0,
+    Pending,
+    Failed
+};
+
 // =====================================================================================
-//  Profile storage helpers
+//  Legacy `.bin` Storage Self-Test Helpers (Preserved for `--self-test`)
 // =====================================================================================
 
 namespace storage {
@@ -272,193 +91,253 @@ inline constexpr uint32_t kMagic        = 0x4D41534BU; // 'MASK'
 inline constexpr uint32_t kVersionV1    = 1U;
 inline constexpr uint32_t kVersionV2    = 2U;
 inline constexpr uint32_t kVersion      = 3U;
-inline constexpr size_t   kHeaderBytes  = 8;
-inline constexpr size_t   kPayloadBytes = sizeof(MacroConfig) * mask::core::kMaxMacroSlots;
+inline constexpr size_t   kHeaderBytes  = 8U;
+inline constexpr size_t   kPayloadBytes = sizeof(mask::core::MacroConfig) * mask::core::kMaxMacroSlots;
 
 [[nodiscard]] bool WriteFileAtomic(const wchar_t* path, const void* data, size_t size) noexcept;
-[[nodiscard]] bool ReadProfileFile(const wchar_t* path,
-                                   std::array<MacroConfig, mask::core::kMaxMacroSlots>& out,
-                                   uint32_t* outFileVersion = nullptr) noexcept;
-void Sanitize(MacroConfig& s, int index) noexcept;
-void SanitizeTrigger(ColorTriggerConfig& c, int index) noexcept;
+[[nodiscard]] bool ReadProfileFile(
+    const wchar_t* path,
+    std::array<mask::core::MacroConfig, mask::core::kMaxMacroSlots>& out,
+    uint32_t* outFileVersion = nullptr
+) noexcept;
+void Sanitize(mask::core::MacroConfig& s, int index) noexcept;
+void SanitizeTrigger(mask::core::ColorTriggerConfig& c, int index) noexcept;
 [[nodiscard]] bool RunProfileMigrationSelfTest() noexcept;
 
 } // namespace storage
 
 // =====================================================================================
-//  UI model
+//  Key Naming Helper
 // =====================================================================================
 
-enum class SaveState : int { Saved = 0, Pending, Failed };
-
-struct SidebarEntry {
-    ItemKind kind{ItemKind::Autoclicker};
-    int      index{0};
+struct KeyName {
+    wchar_t text[24]{};
 };
+
+[[nodiscard]] KeyName NameOf(uint16_t vk) noexcept;
+
+// =====================================================================================
+//  AppModel
+// =====================================================================================
 
 class AppModel {
 public:
-    explicit AppModel(mask::core::EngineSharedState& sharedState) noexcept;
+    explicit AppModel(
+        mask::core::EngineSharedState& sharedState,
+        mask::runtime::CompiledSnapshotHolder* snapshotHolder = nullptr
+    ) noexcept;
     ~AppModel() noexcept = default;
 
     AppModel(const AppModel&) = delete;
     AppModel& operator=(const AppModel&) = delete;
 
+    void SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holder) noexcept {
+        snapshotHolder_ = holder;
+    }
+
     [[nodiscard]] mask::core::EngineSharedState& SharedState() noexcept { return sharedState_; }
     [[nodiscard]] const mask::core::EngineSharedState& SharedState() const noexcept { return sharedState_; }
+    [[nodiscard]] mask::runtime::CompiledSnapshotHolder* SnapshotHolder() const noexcept { return snapshotHolder_; }
 
-    // Persistent app settings
+    // Persistent Settings & Schema v3 Workspace
     mask::settings::AppSettings settings{};
+    mask::rules::RuleWorkspace  workspace{};
+    mask::rules::RuleProfile    effectiveProfile{};
+    bool                        editingGlobalBase{false};
+    uint64_t                    nextSnapshotGen{1ULL};
 
-    // Core data banks
-    std::array<MacroConfig, mask::core::kMaxMacroSlots>                  slots{};
-    std::array<ComplexSequenceConfig, mask::core::kMaxComplexSequences>  sequences{};
-    std::array<ColorTriggerConfig, mask::core::kMaxColorTriggers>        triggers{};
-    std::array<RemapRuleConfig, mask::core::kMaxRemapRules>              remaps{};
-
-    // Unified selection & navigation state
-    ItemKind  selectedKind{ItemKind::Autoclicker};
-    int       selectedIndex{0};
-    int       selectedSlot{0}; // mirrors selectedIndex when selectedKind == ItemKind::Autoclicker
-    int       sidebarFilter{0}; // 0=All, 1=Auto, 2=Seq, 3=Trig, 4=Map
-    float     listScroll{0.0f};
-    bool      showNewPicker{false};
-    bool      showSettings{false};
-    int       settingsTab{0}; // 0=General, 1=Appearance, 2=Performance, 3=Hotkeys, 4=Hardware & Profiles
-    int       selectedSeqStep{0};
-    float     seqStepScroll{0.0f};
-    bool      pendingDeleteConfirm{false};
-    bool      pendingResetConfirm{false};
-    bool      seqColorPickActive{false};
-    bool      triggerColorPickActive{false};
-    UiAction  draggingTriggerSlider{};
-    bool      showStepKindMenu{false};
-    mask::triggers::ColorTriggerPreviewSnapshot eyedropperPreview{};
-
-    // Cached physical GameInput devices & connected monitors
-    std::array<mask::input::PhysicalDeviceInfo, 16> physicalDevices{};
+    // Cached Physical Devices, Connected Monitors & Running Desktop Apps
+    std::array<mask::input::PhysicalDeviceInfo, mask::input::kMaxPhysicalGameInputDevices> physicalDevices{};
     int                                             physicalDeviceCount{0};
     std::array<mask::remap::MonitorRectInfo, 8>     monitors{};
     int                                             monitorCount{0};
+    std::vector<mask::switcher::RunningAppInfo>     runningApps{};
 
-    // Interaction state
-    UiAction  hoveredAction{};
-    Field     editField{Field::None};
-    wchar_t   editBuffer[128]{};
-    bool      draggingDuty{false};
-    ULONGLONG suppressClickUntil{0};
-    ULONGLONG captureStartTick{0};
+    // Live Event Inspector Local Buffer & UI State
+    std::vector<mask::core::InspectorEvent> inspectorHistory{};
+    uint64_t                                inspectorCursor{0ULL};
+    bool                                    inspectorOpen{false};
+    bool                                    inspectorPaused{false};
+    bool                                    inspectorMatchedOnly{false};
+    std::wstring                            inspectorFilterText{};
+    bool                                    inspectorFilterFocused{false};
+    int32_t                                 inspectorSelectedRow{-1};
+    float                                   inspectorScrollY{0.0f};
+
+    // Filter, Sort, Search, View Mode & Keymap Grid State
+    RuleCategoryFilter filterCategory{RuleCategoryFilter::All};
+    RuleSortOrder      sortOrder{RuleSortOrder::Priority};
+    bool               filterEnabledOnly{false};
+    std::string        filterDeviceId{};
+    std::wstring       searchQuery{};
+    bool               searchFocused{false};
+    int32_t            layerFilterIdx{-1};
+    RuleViewMode       ruleViewMode{RuleViewMode::Chains};
+    uint8_t            keymapSelectedLayer{0U};
+    uint16_t           keymapSelectedVk{0U};
+
+    // Settings Modal, Popover & Node Selection State
+    bool               showSettings{false};
+    int                settingsTab{0};
+    PopoverKind        activePopover{PopoverKind::None};
+    int32_t            popoverRuleIdx{-1};
+    int32_t            popoverNodeIdx{-1};
+    D2D1_RECT_F        popoverAnchorRect{};
+    int32_t            selectedRuleIdx{0};
+    int32_t            selectedNodeIdx{-1};
+
+    // Inline Rule Title / Profile Rename & Inline Number Editing State
+    int32_t            inlineEditRuleIdx{-1};
+    int32_t            inlineEditTargetKind{0}; // 0=RuleName, 1=ProfileName, 2=ProfileMatchExe, 3=ProfileMatchTitle, 4=DeviceNick, 5=LayerName, 6=CommandText, 7=VarName
+    int32_t            inlineEditTargetIdx{0};
+    std::wstring       inlineEditBuffer{};
+    size_t             inlineEditCaret{0U};
+
+    int32_t            inlineNumberFieldId{0};
+    int32_t            inlineNumberRuleIdx{-1};
+    int32_t            inlineNumberNodeIdx{-1};
+    std::wstring       inlineNumberBuffer{};
+    size_t             inlineNumberCaret{0U};
+    bool               inlineNumberSelectAll{false};
+
+    // Key/Button Binding Listen State
+    int32_t            bindingListenRuleIdx{-1};
+    int32_t            bindingListenNodeIdx{-1}; // -1=Trigger, >=0=Action, -2=SettingsHotkey, -3=SecondaryChord/Socd, -4=ConditionKeyHeld
+    int32_t            bindingListenSubId{0};
+    ULONGLONG          captureStartTick{0};
+
+    // Drag Reordering State
+    int32_t            dragRuleIdx{-1};
+    int32_t            dragRuleTargetIdx{-1};
+    int32_t            dragNodeIdx{-1};
+    int32_t            dragNodeTargetIdx{-1};
+
+    // Eyedropper & ROI Preview State
+    bool                                        eyedropperActive{false};
+    int32_t                                     eyedropperRuleIdx{-1};
+    int32_t                                     eyedropperCondIdx{-1};
+    bool                                        eyedropperCaptureTemplate{false};
+    mask::triggers::ColorTriggerPreviewSnapshot eyedropperPreview{};
+    int32_t                                     roiPreviewRuleIdx{-1};
+    int32_t                                     roiPreviewCondIdx{-1};
+
+    // Macro Recorder State
+    bool               recordingActive{false};
+    int32_t            recordingRuleIdx{-1};
+    bool               recorderRecordDelays{true};
+    bool               recorderRecordMouse{true};
+
+    // Confirmations, Hover, Radial & Scroll State
+    bool               pendingDeleteConfirm{false};
+    bool               pendingResetConfirm{false};
+    int32_t            radialHoverSlice{-1};
+    UiAction           hoveredAction{};
+    HitRole            hoveredRole{HitRole::Action};
+    float              canvasScrollY{0.0f};
+    std::vector<float> actionRailScrollX{};
+
+    // Inline Diagnostics Output (Settings Tab 0)
+    std::wstring       lastSelfTestOutput{};
+    std::wstring       lastBenchOutput{};
+
+    // Undo for Rule Delete
+    bool                   hasUndo{false};
+    mask::rules::RuleChain undoRule{};
+    size_t                 undoRuleIndex{0U};
+    bool                   undoWasGlobalBase{false};
 
     // Toast
-    wchar_t   toast[200]{};
-    ULONGLONG toastTick{0};
-    UiAction  toastAction{};
-    wchar_t   toastActionLabel[24]{};
+    wchar_t            toast[200]{};
+    ULONGLONG          toastTick{0};
+    UiAction           toastAction{};
+    wchar_t            toastActionLabel[24]{};
 
-    // Undo for Delete (supports all 4 kinds)
-    bool                  hasUndo{false};
-    ItemKind              undoKind{ItemKind::Autoclicker};
-    int                   undoSlot{0};
-    MacroConfig           undoConfig{};
-    ComplexSequenceConfig undoSeq{};
-    ColorTriggerConfig    undoTrigger{};
-    RemapRuleConfig       undoRemap{};
+    // Persistence & Paths
+    SaveState          saveState{SaveState::Saved};
+    ULONGLONG          lastChangeTick{0};
+    wchar_t            dataDir[MAX_PATH]{};
+    wchar_t            fallbackDir[MAX_PATH]{};
+    wchar_t            workspaceJsonPath[MAX_PATH]{};
+    wchar_t            fallbackWorkspaceJsonPath[MAX_PATH]{};
 
-    // Engine sync + autosave
-    uint64_t  pendingSyncMask{0};
-    SaveState saveState{SaveState::Saved};
-    ULONGLONG lastChangeTick{0};
-    wchar_t   dataDir[MAX_PATH]{};
-    wchar_t   fallbackDir[MAX_PATH]{};
-    wchar_t   profilePath[MAX_PATH]{};
-    wchar_t   fallbackPath[MAX_PATH]{};
+    // Virtual Device Status & Active Hardware Profiles
+    OutputState        outputState{OutputState::Starting};
+    wchar_t            outputMessage[256]{};
+    wchar_t            mouseProfileId[64]{L"logitech-g502-hero"};
+    wchar_t            keyboardProfileId[64]{L"keychron-q6"};
+    wchar_t            gamepadProfileId[64]{L"xbox-360-wired"};
+    int32_t            mouseTransportIdx{-1};
+    int32_t            kbTransportIdx{-1};
+    int32_t            gamepadTransportIdx{-1};
+    bool               driverInstalled{false};
+    bool               processElevated{false};
+    bool               deliversEveryReport{false};
+    bool               releasesOnExit{false};
 
-    // Virtual device status & active hardware identity
-    OutputState outputState{OutputState::Starting};
-    wchar_t     outputMessage[256]{};
-    wchar_t     mouseProfileId[64]{L"logitech-g502-hero"};
-    wchar_t     keyboardProfileId[64]{L"keychron-q6"};
-    int32_t     mouseTransportIdx{-1};
-    int32_t     kbTransportIdx{-1};
-    bool        driverInstalled{false};
-    bool        processElevated{false};
-    bool        deliversEveryReport{false};
-    bool        releasesOnExit{false};
-
-    // ---- Device & Monitor Inventory -----------------------------------------------
+    // ---- Inventory & Inspector ----------------------------------------------------
     void RefreshDevicesAndMonitors(const mask::remap::RemapEngine* remap = nullptr) noexcept;
+    void RefreshRunningApps(HWND ownHwnd = nullptr) noexcept;
+    void DrainInspectorEvents() noexcept;
+    void ClearInspectorHistory() noexcept;
 
-    // ---- Slot presence & selection helpers ----------------------------------------
-    [[nodiscard]] bool IsAutoclickerInUse(int i) const noexcept;
-    [[nodiscard]] bool IsSeqInUse(int i) const noexcept;
-    [[nodiscard]] bool IsTriggerInUse(int i) const noexcept;
-    [[nodiscard]] bool IsRemapInUse(int i) const noexcept;
-    [[nodiscard]] bool IsItemInUse(ItemKind kind, int idx) const noexcept;
-    [[nodiscard]] bool HasSelection() const noexcept;
+    // ---- Effective Profile & Editable Rule Access ---------------------------------
+    [[nodiscard]] mask::rules::RuleProfile& EditableTargetProfile() noexcept;
+    [[nodiscard]] const mask::rules::RuleProfile& EditableTargetProfile() const noexcept;
+    [[nodiscard]] mask::rules::RuleChain* MutableRule(int32_t effectiveRuleIdx) noexcept;
+    [[nodiscard]] const mask::rules::RuleChain* GetRule(int32_t effectiveRuleIdx) const noexcept;
+    void RefreshEffectiveProfile() noexcept;
 
-    [[nodiscard]] MacroConfig& SelectedAutoclicker() noexcept;
-    [[nodiscard]] const MacroConfig& SelectedAutoclicker() const noexcept;
-    [[nodiscard]] ComplexSequenceConfig& SelectedSeq() noexcept;
-    [[nodiscard]] const ComplexSequenceConfig& SelectedSeq() const noexcept;
-    [[nodiscard]] ColorTriggerConfig& SelectedTrigger() noexcept;
-    [[nodiscard]] const ColorTriggerConfig& SelectedTrigger() const noexcept;
-    [[nodiscard]] RemapRuleConfig& SelectedRemap() noexcept;
-    [[nodiscard]] const RemapRuleConfig& SelectedRemap() const noexcept;
-
-    [[nodiscard]] bool AnyRemapEnabled() const noexcept;
-
-    [[nodiscard]] int FindFirstFreeSlot() const noexcept;
-    [[nodiscard]] int FindFirstFreeSeq() const noexcept;
-    [[nodiscard]] int FindFirstFreeTrigger() const noexcept;
-    [[nodiscard]] int FindFirstFreeRemap() const noexcept;
-
-    [[nodiscard]] int BuildSidebarList(std::array<SidebarEntry, 128>& out) const noexcept;
-    [[nodiscard]] int ListedCount() const noexcept;
-    void EnsureValidSelection() noexcept;
-
-    // ---- Reset & creation helpers -------------------------------------------------
-    void ResetSlot(int i) noexcept;
-    void ResetSequence(int i) noexcept;
-    void ResetTrigger(int i) noexcept;
-    void ResetRemap(int i) noexcept;
-
-    [[nodiscard]] int CreateNewAutoclicker(
-        MacroMode mode = MacroMode::HoldToLoop,
-        uint32_t repeatCount = 10U) noexcept;
-    [[nodiscard]] int CreateNewSequence() noexcept;
-    [[nodiscard]] int CreateNewTrigger() noexcept;
-    [[nodiscard]] int CreateNewRemap() noexcept;
-
+    // ---- Workspace & Rule Mutations -----------------------------------------------
     void InitializeDefaults() noexcept;
+    void EnsureValidSelection() noexcept;
+    [[nodiscard]] int32_t ApplyTemplate(mask::rules::TemplateKind kind) noexcept;
+    [[nodiscard]] int32_t AddRuleFromTemplate(mask::rules::TemplateKind kind) noexcept;
+    [[nodiscard]] int32_t AddRule(mask::rules::RuleChain rule) noexcept;
+    bool ReorderRule(int32_t fromEffectiveIdx, int32_t toEffectiveIdx) noexcept;
+    [[nodiscard]] int32_t DuplicateRule(int32_t effectiveRuleIdx) noexcept;
+    bool DeleteRule(int32_t effectiveRuleIdx) noexcept;
+    bool RestoreLastDeletedRule() noexcept;
+    bool ToggleRuleEnabled(int32_t effectiveRuleIdx) noexcept;
+    bool RenameRule(int32_t effectiveRuleIdx, std::string_view utf8Name) noexcept;
+    bool MoveRuleToProfile(int32_t effectiveRuleIdx, size_t targetProfileIdx) noexcept;
 
-    // ---- Engine sync --------------------------------------------------------------
+    bool SetActiveProfile(size_t profileIdx) noexcept;
+    size_t CreateNewProfile(
+        std::string_view name,
+        std::string_view matchExe = {},
+        bool autoSwitch = false
+    ) noexcept;
+    size_t DuplicateProfile(size_t profileIdx) noexcept;
+    bool DeleteProfile(size_t profileIdx) noexcept;
+
+    // ---- Compile & Engine Sync ----------------------------------------------------
     void PublishWatchedKeys() noexcept;
     void MarkDirty() noexcept;
-    void SyncSlotToEngine(int slotIndex, bool markChanged = true) noexcept;
-    void FlushPendingSync() noexcept;
-    void SyncAllSlotsToEngine() noexcept;
+    void SyncAndCompileToEngine() noexcept;
     void ApplySettings() noexcept;
 
     // ---- Toast --------------------------------------------------------------------
     void SetToast(const wchar_t* message, UiAction action = UiAction{}, const wchar_t* actionLabel = L"") noexcept;
     void ClearToast() noexcept;
 
-    // ---- Multi-bank & JSON persistence --------------------------------------------
+    // ---- Persistence, Migration & JSON Import/Export ------------------------------
     void ResolveProfilePaths() noexcept;
-    void BuildBankFilePath(wchar_t* out, size_t cap, const wchar_t* dir, const wchar_t* stem, uint8_t bank) const noexcept;
-    void UpdateActiveBankPaths() noexcept;
+    void UpdateWorkspacePaths() noexcept;
     [[nodiscard]] bool SaveSettingsOnly() noexcept;
     bool LoadSettingsFromDisk() noexcept;
     bool SaveToDisk() noexcept;
+    /// Returns: 0 = fresh defaults, 1 = loaded workspace.v3.json, 2 = loaded backup, 3 = migrated legacy .bin
     int LoadFromDisk() noexcept;
+    [[nodiscard]] bool MigrateLegacyBinsNow() noexcept;
 
-    [[nodiscard]] bool ExportBankToJson(const wchar_t* path) const noexcept;
-    [[nodiscard]] bool ImportBankFromJson(const wchar_t* path, bool& outHasImportedCommands) noexcept;
+    [[nodiscard]] bool ExportActiveProfileToJson(const wchar_t* path) const noexcept;
+    [[nodiscard]] bool ImportProfileFromJson(const wchar_t* path, bool& outHasImportedCommands) noexcept;
+    [[nodiscard]] bool ExportWorkspaceToJson(const wchar_t* path) const noexcept;
+    [[nodiscard]] bool ImportWorkspaceFromJson(const wchar_t* path, bool& outHasImportedCommands) noexcept;
 
 private:
-    mask::core::EngineSharedState& sharedState_;
+    mask::core::EngineSharedState&         sharedState_;
+    mask::runtime::CompiledSnapshotHolder* snapshotHolder_{nullptr};
 };
-
-using UiState = AppModel;
 
 } // namespace mask::app

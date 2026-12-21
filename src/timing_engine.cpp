@@ -4,6 +4,7 @@
 #include <mmsystem.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace mask::timing {
 
@@ -220,14 +221,24 @@ uint64_t TimingEngine::WaitUntilTsc(uint64_t targetTsc) noexcept {
     return nowTsc;
 }
 
-bool TimingEngine::WaitUntilTscOrEvent(uint64_t targetTsc, HANDLE wakeEvent, uint64_t maxSliceNs) noexcept {
+bool TimingEngine::WaitUntilTscOrEvent(
+    uint64_t targetTsc,
+    HANDLE wakeEvent,
+    uint64_t maxSliceNs,
+    const std::atomic<uint32_t>* wakeSeq,
+    uint32_t expectedWakeSeq
+) noexcept {
+    if (wakeSeq != nullptr && wakeSeq->load(std::memory_order_acquire) != expectedWakeSeq) {
+        return false;
+    }
+
     uint64_t nowTsc = ReadTsc();
     if (nowTsc >= targetTsc) {
         return true;
     }
 
     const uint64_t remainingTsc = targetTsc - nowTsc;
-    const uint64_t lead = spinLeadTimeTsc_;
+    const uint64_t lead = std::atomic_ref<const uint64_t>(spinLeadTimeTsc_).load(std::memory_order_relaxed);
 
     if (remainingTsc > lead + minSleepTsc_ && waitableTimer_ != nullptr) {
         const uint64_t wantSleepTsc = remainingTsc - lead;
@@ -250,10 +261,15 @@ bool TimingEngine::WaitUntilTscOrEvent(uint64_t targetTsc, HANDLE wakeEvent, uin
                 CancelWaitableTimer(waitableTimer_);
                 return false; // woken by new work
             }
+            if (res != WAIT_OBJECT_0) {
+                CancelWaitableTimer(waitableTimer_);
+                return false;
+            }
             const uint64_t afterTsc = ReadTsc();
-            if (res == WAIT_OBJECT_0) {
-                const uint64_t expected = nowTsc + sleepTsc;
-                UpdateSpinLead(afterTsc > expected ? afterTsc - expected : 0ULL);
+            const uint64_t expected = nowTsc + sleepTsc;
+            UpdateSpinLead(afterTsc > expected ? afterTsc - expected : 0ULL);
+            if (wakeSeq != nullptr && wakeSeq->load(std::memory_order_acquire) != expectedWakeSeq) {
+                return false;
             }
             if (capped) {
                 return false; // bounded slice elapsed; let caller heartbeat & re-evaluate
@@ -265,8 +281,87 @@ bool TimingEngine::WaitUntilTscOrEvent(uint64_t targetTsc, HANDLE wakeEvent, uin
 
     nowTsc = ReadTsc();
     while (nowTsc < targetTsc) {
+        if (wakeSeq != nullptr && wakeSeq->load(std::memory_order_acquire) != expectedWakeSeq) {
+            return false;
+        }
         _mm_pause();
         nowTsc = ReadTsc();
+    }
+    if (wakeSeq != nullptr && wakeSeq->load(std::memory_order_acquire) != expectedWakeSeq) {
+        return false;
+    }
+    return true;
+}
+
+bool TimingEngine::WaitUntilTscOrCancel(
+    uint64_t targetTsc,
+    HANDLE localWaitTimer,
+    HANDLE wakeEvent,
+    const std::atomic<uint32_t>* cancelSeq,
+    uint32_t expectedSeq,
+    uint64_t maxSliceNs
+) const noexcept {
+    if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
+        return false;
+    }
+
+    uint64_t nowTsc = ReadTsc();
+    if (nowTsc >= targetTsc) {
+        return true;
+    }
+
+    const uint64_t remainingTsc = targetTsc - nowTsc;
+    const uint64_t lead = std::atomic_ref<const uint64_t>(spinLeadTimeTsc_).load(std::memory_order_relaxed);
+
+    if (remainingTsc > lead + minSleepTsc_ && localWaitTimer != nullptr) {
+        const uint64_t wantSleepTsc = remainingTsc - lead;
+        const uint64_t capTsc = NanosecondsToTsc(maxSliceNs);
+        const bool capped = wantSleepTsc > capTsc;
+        const uint64_t sleepTsc = capped ? capTsc : wantSleepTsc;
+
+        const uint64_t sleep100Ns = std::clamp<uint64_t>(
+            TscToNanoseconds(sleepTsc) / 100ULL,
+            1ULL,
+            static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)())
+        );
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(sleep100Ns);
+        if (SetWaitableTimer(localWaitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            const HANDLE handles[2] = { localWaitTimer, wakeEvent };
+            const DWORD count = (wakeEvent != nullptr) ? 2U : 1U;
+            const DWORD res = WaitForMultipleObjects(count, handles, FALSE, 100);
+            if (res != WAIT_OBJECT_0) {
+                CancelWaitableTimer(localWaitTimer);
+                return false;
+            }
+            if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
+                return false;
+            }
+            if (capped) {
+                return false;
+            }
+        }
+    } else if (wakeEvent != nullptr && WaitForSingleObject(wakeEvent, 0) == WAIT_OBJECT_0) {
+        return false;
+    }
+
+    uint32_t spinIter = 0U;
+    nowTsc = ReadTsc();
+    while (nowTsc < targetTsc) {
+        if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
+            return false;
+        }
+        if (wakeEvent != nullptr && (cancelSeq == nullptr || (spinIter & 0xFFU) == 0U)) {
+            if (WaitForSingleObject(wakeEvent, 0) == WAIT_OBJECT_0) {
+                return false;
+            }
+        }
+        ++spinIter;
+        _mm_pause();
+        nowTsc = ReadTsc();
+    }
+    if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
+        return false;
     }
     return true;
 }
@@ -356,7 +451,19 @@ uint64_t TimingEngine::ComputeFixedQ32Ratio(uint64_t numerator, uint64_t denomin
 void TimingEngine::UpdateSpinLead(uint64_t lateTsc) noexcept {
     // Exponential moving average (1/8) of timer oversleep; lead = 2x average + margin.
     lateEmaTsc_ = lateEmaTsc_ - (lateEmaTsc_ >> 3) + (lateTsc >> 3);
-    spinLeadTimeTsc_ = std::clamp<uint64_t>(lateEmaTsc_ * 2ULL + leadMarginTsc_, minSpinLeadTsc_, maxSpinLeadTsc_);
+    const uint64_t nextLead = std::clamp<uint64_t>(lateEmaTsc_ * 2ULL + leadMarginTsc_, minSpinLeadTsc_, maxSpinLeadTsc_);
+    std::atomic_ref<uint64_t>(spinLeadTimeTsc_).store(nextLead, std::memory_order_relaxed);
+}
+
+uint64_t TimingEngine::MillisecondsToTsc(double milliseconds) const noexcept {
+    if (!(milliseconds > 0.0) || !std::isfinite(milliseconds)) {
+        return 0ULL;
+    }
+    const double ns = milliseconds * 1'000'000.0;
+    if (ns >= static_cast<double>((std::numeric_limits<uint64_t>::max)() / 2ULL)) {
+        return NanosecondsToTsc((std::numeric_limits<uint64_t>::max)() / 2ULL);
+    }
+    return NanosecondsToTsc(static_cast<uint64_t>(std::llround(ns)));
 }
 
 } // namespace mask::timing

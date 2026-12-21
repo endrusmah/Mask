@@ -4,16 +4,19 @@
 //
 // Design goals:
 // - 0% idle CPU/GPU: every SpringValue and SmoothValue snaps to its target within rest epsilon
-//   (0.001f) and IsAnimating(windowFocused) returns false once transient animations settle whenever
-//   unfocused, minimized, or in Reduced/Off AnimationQuality.
+//   (0.001f) and NeedsTick(windowFocused, windowActive) returns false once transient animations
+//   settle whenever unfocused, minimized, in Reduced Motion, or in Reduced/Off AnimationQuality.
 // - Frame-rate independent: dt is clamped to <= 0.033s and springs sub-step safely so frame hitches
 //   never explode or overshoot erratically.
-// - Quality-aware:
+// - Dynamic-capacity entity spring store: keyed by 64-bit hashed entity keys (unlimited rule cards,
+//   chain nodes, keymap buttons, layer chips) with dedicated channels for modals, the 200px Live
+//   Event Inspector drawer, floating popovers, radial wheel slices, and Keymap Grid layers.
+// - Quality & Reduced-Motion aware:
 //   - Full (0): Smooth ~60fps ambient cosmic drift/starlight & cursor spotlight while focused +
 //               springs, squeeze, firing pulses, and click ripples. Frozen immediately when unfocused.
-//   - Reduced (1): 2x snappier functional springs/scrolls/tabs; sleeps immediately at rest;
-//                  no ambient loop, squeeze, cursor aura, or decorative click ripples.
-//   - Off (2): Instant snap; IsAnimating() always false.
+//   - Reduced (1) / reducedMotion: 3x snappier functional springs/scrolls/tabs; sleeps immediately
+//               at rest; no ambient loop, squeeze, cursor aura, or decorative click ripples.
+//   - Off (2): Instant snap; NeedsTick() always false.
 
 #include "app_settings.hpp"
 
@@ -29,12 +32,22 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <unordered_map>
+#include <vector>
 
 namespace mask::ui {
 
 inline constexpr float kAnimRestEpsilon = 0.001f;
 inline constexpr float kAnimMaxDtSec    = 0.033f;
+
+// Canonical Cosmic Nebula Palette Tokens
+inline constexpr UINT32 kCosmicVoidRgb    = 0x040712U;
+inline constexpr UINT32 kCosmicGlassRgb   = 0x0E111AU;
+inline constexpr UINT32 kCosmicCyanRgb    = 0x38BDF8U;
+inline constexpr UINT32 kCosmicVioletRgb  = 0xA855F7U;
+inline constexpr UINT32 kCosmicMagentaRgb = 0xC026D3U;
 
 // =====================================================================================
 //  Cosmic Blue / Black Accent Theme Palettes (0..4 aligned with app_settings.hpp)
@@ -56,7 +69,7 @@ struct AccentPalette {
         case mask::settings::AccentPreset::IceStarlight:
             return AccentPalette{ 0x67E8F9U, 0xE0F7FFU, 0x02131BU, 0x38BDF8U };
         case mask::settings::AccentPreset::NebulaViolet:
-            return AccentPalette{ 0x818CF8U, 0xA5B4FCU, 0x090C24U, 0x38BDF8U };
+            return AccentPalette{ 0xA855F7U, 0xC084FCU, 0x090C24U, 0x38BDF8U };
         case mask::settings::AccentPreset::AuroraTeal:
             return AccentPalette{ 0x2DD4BFU, 0x5EEAD4U, 0x031A17U, 0x38BDF8U };
         case mask::settings::AccentPreset::CosmicCyan:
@@ -158,7 +171,7 @@ struct SmoothValue {
 };
 
 // =====================================================================================
-//  Click Ripple Primitive
+//  Click Ripple & Dynamic Entity Springs
 // =====================================================================================
 
 struct ClickRipple {
@@ -169,27 +182,80 @@ struct ClickRipple {
     bool   active{false};
 };
 
+enum class AnimEntityCategory : uint32_t {
+    RuleCard    = 1U,
+    RuleNode    = 2U,
+    KeymapKey   = 3U,
+    Modifier    = 4U,
+    FilterChip  = 5U,
+    LayerChip   = 6U,
+    Button      = 7U,
+    PopoverItem = 8U,
+    LegacySlot  = 9U,
+    Custom      = 99U
+};
+
+[[nodiscard]] constexpr uint64_t MixEntityHash64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+}
+
+[[nodiscard]] constexpr uint64_t HashEntityKey(uint32_t category, uint64_t id, uint32_t sub = 0U) noexcept {
+    const uint64_t a = MixEntityHash64((static_cast<uint64_t>(category) << 32U) | static_cast<uint64_t>(sub));
+    return MixEntityHash64(a ^ MixEntityHash64(id));
+}
+
+[[nodiscard]] constexpr uint64_t HashEntityKey(AnimEntityCategory category, uint64_t id, uint32_t sub = 0U) noexcept {
+    return HashEntityKey(static_cast<uint32_t>(category), id, sub);
+}
+
+[[nodiscard]] constexpr uint64_t HashEntityStr(uint32_t category, const wchar_t* text, uint32_t sub = 0U) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    if (text != nullptr) {
+        for (size_t i = 0; text[i] != L'\0'; ++i) {
+            h ^= static_cast<uint64_t>(text[i]);
+            h *= 0x100000001B3ULL;
+        }
+    }
+    return HashEntityKey(category, h, sub);
+}
+
+[[nodiscard]] constexpr uint64_t HashEntityStr8(uint32_t category, const char* text, uint32_t sub = 0U) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    if (text != nullptr) {
+        for (size_t i = 0; text[i] != '\0'; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint8_t>(text[i]));
+            h *= 0x100000001B3ULL;
+        }
+    }
+    return HashEntityKey(category, h, sub);
+}
+
+/// Per-entity spring bundle supporting arbitrary numbers of Rule Cards, nodes, keys, and widgets.
+struct EntitySprings {
+    uint64_t    key{0ULL};
+    SpringValue hoverPress{0.0f, 0.0f, 0.0f};     // 0=idle, 0.5=hover, 1.0=pressed
+    SpringValue toggle{0.0f, 0.0f, 0.0f};         // 0=off, 1=on
+    SpringValue expand{0.0f, 0.0f, 0.0f};         // 0=collapsed, 1=expanded
+    SpringValue reorderOffsetY{0.0f, 0.0f, 0.0f}; // vertical offset settling to 0 on card reorder
+    SmoothValue glow{0.0f, 0.0f};                 // hover/active glow intensity
+    SmoothValue firingPulse{0.0f, 0.0f};          // live execution pulse
+    SmoothValue scale{1.0f, 1.0f};                // entrance / delete collapse scale
+};
+
 // =====================================================================================
 //  UiAnimator
 // =====================================================================================
 
 class UiAnimator {
 public:
-    static constexpr size_t kMacroOffset       = 0;
-    static constexpr size_t kAutoclickerOffset = kMacroOffset;
-    static constexpr size_t kSequenceOffset    = kMacroOffset + mask::core::kMaxMacroSlots;
-    static constexpr size_t kTriggerOffset     = kSequenceOffset + mask::core::kMaxComplexSequences;
-    static constexpr size_t kRemapOffset       = kTriggerOffset + mask::core::kMaxColorTriggers;
-    static constexpr size_t kSlotAnimTotal     = kRemapOffset + mask::core::kMaxRemapRules;
-    static constexpr size_t kSlotCount         = kSlotAnimTotal;
-    static constexpr size_t kSectionCount      = 8;
-    static constexpr size_t kRippleCount       = 6;
-
-    static_assert(kSlotAnimTotal == mask::core::kMaxMacroSlots +
-                                    mask::core::kMaxComplexSequences +
-                                    mask::core::kMaxColorTriggers +
-                                    mask::core::kMaxRemapRules,
-                  "kSlotAnimTotal must cover Autoclicker/Macro, Sequence, Trigger, and Remap slots.");
+    static constexpr size_t kSectionCount             = 8;
+    static constexpr size_t kRippleCount              = 6;
+    static constexpr size_t kMaxLayers                = 32;
+    static constexpr size_t kMaxRadialSlices          = 12;
+    static constexpr float  kInspectorDefaultHeightPx = 200.0f;
 
     uint8_t quality{static_cast<uint8_t>(mask::settings::AnimationQuality::Full)};
 
@@ -200,41 +266,46 @@ public:
     int         pressedAction{0};
     bool        pointerDown{false};
     SpringValue pressScale{1.0f, 1.0f, 0.0f};
+    int         pendingDeleteId{-1};
 
-    // Per-item toggle slides (0=off, 1=on), glows, row scales, and live firing pulse glows
-    std::array<SpringValue, kSlotAnimTotal> toggleSlide{};
-    std::array<SmoothValue, kSlotAnimTotal> toggleGlow{};
-    std::array<SmoothValue, kSlotAnimTotal> rowScale{};
-    std::array<SmoothValue, kSlotAnimTotal> firingPulse{};
-    int                                     pendingDeleteId{-1};
-
-    // Extension / drawer / popover / tab / toast animations
-    SpringValue                            newPickerOpen{0.0f, 0.0f, 0.0f};
-    SpringValue                            settingsOpen{0.0f, 0.0f, 0.0f};
-    SmoothValue                            viewTransition{1.0f, 1.0f};
-    SpringValue                            settingsTabX{0.0f, 0.0f, 0.0f};
-    SpringValue                            settingsTabW{80.0f, 80.0f, 0.0f};
-    std::array<SmoothValue, kSectionCount> sectionExpand{};
-    SmoothValue                            toastSlide{0.0f, 0.0f};
+    // Modal / drawer / popover / radial-wheel / tab / toast animations
+    SpringValue                                 newPickerOpen{0.0f, 0.0f, 0.0f};
+    SpringValue                                 settingsOpen{0.0f, 0.0f, 0.0f};
+    SmoothValue                                 viewTransition{1.0f, 1.0f};
+    SpringValue                                 settingsTabX{0.0f, 0.0f, 0.0f};
+    SpringValue                                 settingsTabW{80.0f, 80.0f, 0.0f};
+    SpringValue                                 inspectorDrawerH{0.0f, 0.0f, 0.0f};
+    SmoothValue                                 inspectorDrawerAlpha{0.0f, 0.0f};
+    SpringValue                                 popoverScale{0.92f, 0.92f, 0.0f};
+    SmoothValue                                 popoverAlpha{0.0f, 0.0f};
+    SpringValue                                 radialWheelOpen{0.0f, 0.0f, 0.0f};
+    std::array<SmoothValue, kMaxRadialSlices>   radialSliceGlow{};
+    std::array<SpringValue, kMaxLayers>         layerHighlights{};
+    std::array<SmoothValue, kSectionCount>      sectionExpand{};
+    SmoothValue                                 toastSlide{0.0f, 0.0f};
 
     // Cosmic Interactive Animations
-    float                                 ambientPhase{0.0f}; // Incremented ONLY when focused && active && quality == Full
-    SpringValue                           sidebarIndY{0.0f, 0.0f, 0.0f};
-    SpringValue                           sidebarIndH{0.0f, 0.0f, 0.0f};
-    SmoothValue                           listScrollSmooth{0.0f, 0.0f};
-    SmoothValue                           seqScrollSmooth{0.0f, 0.0f};
-    SmoothValue                           cursorX{0.0f, 0.0f};
-    SmoothValue                           cursorY{0.0f, 0.0f};
-    SmoothValue                           cursorInside{0.0f, 0.0f};
-    std::array<ClickRipple, kRippleCount> clickRipples{};
+    float                                       ambientPhase{0.0f};
+    SpringValue                                 sidebarIndY{0.0f, 0.0f, 0.0f};
+    SpringValue                                 sidebarIndH{0.0f, 0.0f, 0.0f};
+    SmoothValue                                 listScrollSmooth{0.0f, 0.0f};
+    SmoothValue                                 seqScrollSmooth{0.0f, 0.0f};
+    SmoothValue                                 cursorX{0.0f, 0.0f};
+    SmoothValue                                 cursorY{0.0f, 0.0f};
+    SmoothValue                                 cursorInside{0.0f, 0.0f};
+    std::array<ClickRipple, kRippleCount>       clickRipples{};
 
     UiAnimator() noexcept;
 
     [[nodiscard]] static double NowSeconds() noexcept;
 
     void SetQuality(uint8_t q) noexcept;
-    void TriggerAppOpen() noexcept;
+    void SetReducedMotion(bool reduced) noexcept;
+    [[nodiscard]] bool ReducedMotion() const noexcept { return reducedMotion_; }
+    void SetAmbientEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool AmbientEnabled() const noexcept { return ambientEnabled_; }
 
+    void TriggerAppOpen() noexcept;
     [[nodiscard]] float AppOpenOffsetY(float maxSlidePx = 14.0f) const noexcept;
     [[nodiscard]] float AppOpenAlpha() const noexcept;
     [[nodiscard]] float PressAmount() const noexcept;
@@ -243,19 +314,61 @@ public:
     void OnPointerUp() noexcept;
     [[nodiscard]] D2D1_RECT_F ApplySqueeze(const D2D1_RECT_F& r, int action) const noexcept;
 
-    void SetToggle(size_t slotIndex, bool on, bool snap = false) noexcept;
-    void SetToggleGlow(size_t slotIndex, float glow, bool snap = false) noexcept;
-    void SetFiring(size_t slotIndex, bool firing, bool snap = false) noexcept;
+    // ---------------------------------------------------------------------------------
+    //  Dynamic Entity Springs (unlimited Rule Cards, Nodes, Keymap Keys, Widgets)
+    // ---------------------------------------------------------------------------------
 
-    void TriggerRowAdd(size_t slotIndex) noexcept;
-    void TriggerRowDelete(int deleteId, size_t slotIndex) noexcept;
+    [[nodiscard]] const EntitySprings* FindEntity(uint64_t key) const noexcept;
+    EntitySprings& EnsureEntity(uint64_t key, bool initialToggle = false, bool initialExpand = false) noexcept;
+    void RemoveEntity(uint64_t key) noexcept;
+    void ClearEntities() noexcept;
+    [[nodiscard]] size_t EntityCount() const noexcept { return entities_.size(); }
+
+    void SetEntityHoverPress(uint64_t key, float target, bool snap = false) noexcept;
+    void SetToggle(uint64_t key, bool on, bool snap = false) noexcept;
+    void SetToggleGlow(uint64_t key, float glow, bool snap = false) noexcept;
+    void SetFiring(uint64_t key, bool firing, bool snap = false) noexcept;
+    void SetEntityExpanded(uint64_t key, bool expanded, bool snap = false) noexcept;
+    void SetEntityReorderOffset(uint64_t key, float offsetY, bool snap = false) noexcept;
+
+    void TriggerRowAdd(uint64_t key) noexcept;
+    void TriggerRowDelete(int deleteId, uint64_t key) noexcept;
     [[nodiscard]] bool ConsumeFinishedDelete(int& outId) noexcept;
+
+    [[nodiscard]] float GetHoverPress(uint64_t key) const noexcept;
+    [[nodiscard]] float GetToggleSlide(uint64_t key, bool fallbackOn = false) const noexcept;
+    [[nodiscard]] float GetToggleGlow(uint64_t key, bool fallbackOn = false) const noexcept;
+    [[nodiscard]] float GetFiringPulse(uint64_t key, bool fallbackFiring = false) const noexcept;
+    [[nodiscard]] float GetExpand(uint64_t key, bool fallbackExpanded = false) const noexcept;
+    [[nodiscard]] float GetRowScale(uint64_t key) const noexcept;
+    [[nodiscard]] float GetReorderOffsetY(uint64_t key) const noexcept;
+
+    // ---------------------------------------------------------------------------------
+    //  Modal / Drawer / Popover / Radial Wheel / Keymap Grid Channels
+    // ---------------------------------------------------------------------------------
 
     void SetNewPickerOpen(bool open, bool snap = false) noexcept;
     void SetSettingsOpen(bool open, bool snap = false) noexcept;
     void TriggerViewTransition() noexcept;
     void SetSettingsTab(float x, float w, bool snap = false) noexcept;
     void SetSidebarIndicator(float y, float h, bool snap = false) noexcept;
+
+    void SetInspectorOpen(bool open, float heightPx = kInspectorDefaultHeightPx, bool snap = false) noexcept;
+    [[nodiscard]] float InspectorHeight() const noexcept { return std::max(0.0f, inspectorDrawerH.value); }
+    [[nodiscard]] float InspectorAlpha() const noexcept { return std::clamp(inspectorDrawerAlpha.value, 0.0f, 1.0f); }
+
+    void SetPopoverOpen(bool open, uint64_t popoverKey = 0ULL, bool snap = false) noexcept;
+    [[nodiscard]] float PopoverScale() const noexcept { return popoverScale.value; }
+    [[nodiscard]] float PopoverAlpha() const noexcept { return std::clamp(popoverAlpha.value, 0.0f, 1.0f); }
+    [[nodiscard]] uint64_t PopoverKey() const noexcept { return activePopoverKey_; }
+
+    void SetRadialWheelOpen(bool open, bool snap = false) noexcept;
+    void SetRadialSelectedSlice(int sliceIndex, int totalSlices = 8, bool snap = false) noexcept;
+    [[nodiscard]] float RadialWheelOpen() const noexcept { return std::clamp(radialWheelOpen.value, 0.0f, 1.0f); }
+
+    void SetActiveLayerMask(uint32_t layerMask, bool snap = false) noexcept;
+    void SetLayerHighlighted(uint32_t layerIndex, bool active, bool snap = false) noexcept;
+    [[nodiscard]] float GetLayerHighlight(uint32_t layerIndex) const noexcept;
 
     void SetListScrollTarget(float scrollY, bool snap = false) noexcept;
     void SetSeqScrollTarget(float scrollY, bool snap = false) noexcept;
@@ -269,19 +382,31 @@ public:
 
     void SnapAll() noexcept;
 
-    /// Advances active springs, smooth values, click ripples, and (when focused && active && Full)
-    /// the cosmic ambient phase. Returns true while rendering should continue animating.
+    /// Advances active springs, smooth values, click ripples, and (when focused && active &&
+    /// ambient enabled && !reducedMotion && Full) the cosmic ambient phase.
+    /// Returns true while rendering should continue animating.
     bool Tick(double nowSec, bool windowFocused = true, bool windowActive = true) noexcept;
 
-    /// Returns true ONLY while transient springs/ripples are moving OR when
-    /// (windowFocused && windowActive && quality == Full) for ambient cosmic starlight/nebula drift.
+    /// Returns true ONLY while transient springs/ripples are moving OR when ambient cosmic drift
+    /// is active while focused. Returns false once settled or unfocused/minimized (0% idle CPU).
+    [[nodiscard]] bool NeedsTick(bool windowFocused = true, bool windowActive = true) const noexcept;
     [[nodiscard]] bool IsAnimating(bool windowFocused = true, bool windowActive = true) const noexcept;
     [[nodiscard]] bool HasTransientMotion() const noexcept;
 
 private:
-    double lastTickSec_{0.0};
-    bool   animating_{false};
-    size_t pendingDeleteSlot_{kSlotAnimTotal};
+    [[nodiscard]] bool IsAmbientRunning(bool windowFocused, bool windowActive) const noexcept;
+    [[nodiscard]] bool IsReducedOrLowPower() const noexcept;
+
+    std::vector<EntitySprings>           entities_{};
+    std::unordered_map<uint64_t, size_t> entityIndex_{};
+
+    double   lastTickSec_{0.0};
+    bool     animating_{false};
+    bool     reducedMotion_{false};
+    bool     ambientEnabled_{true};
+    uint64_t activePopoverKey_{0ULL};
+    uint64_t pendingDeleteKey_{0ULL};
+    bool     hasPendingDeleteKey_{false};
 };
 
 } // namespace mask::ui

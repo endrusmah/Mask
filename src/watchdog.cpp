@@ -1,18 +1,24 @@
 #include "watchdog.hpp"
+#include "parallel_output_hub.hpp"
 
 namespace mask::safety {
 
 std::atomic<Watchdog*> Watchdog::s_activeWatchdogInstance{nullptr};
 
-Watchdog::Watchdog(mask::core::EngineSharedState& sharedState, SafeStopCallback onSafeStop) noexcept
+Watchdog::Watchdog(
+    mask::core::EngineSharedState& sharedState,
+    SafeStopCallback onSafeStop,
+    uint32_t watchdogTimeoutMs
+) noexcept
     : sharedState_(sharedState)
-    , onSafeStop_(onSafeStop) {
+    , onSafeStop_(onSafeStop)
+    , watchdogTimeoutMs_(ClampTimeoutMs(watchdogTimeoutMs)) {
     s_activeWatchdogInstance.store(this, std::memory_order_release);
     InstallCrashAndConsoleFailSafeHandlers();
 }
 
 Watchdog::~Watchdog() noexcept {
-    Stop();
+    Stop(false);
     Watchdog* expected = this;
     (void)s_activeWatchdogInstance.compare_exchange_strong(
         expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
@@ -22,21 +28,30 @@ void Watchdog::SetAuxCleanupCallback(AuxCleanupCallback cb) noexcept {
     auxCleanupCallback_.store(cb, std::memory_order_release);
 }
 
+void Watchdog::SetTimeoutMs(uint32_t timeoutMs) noexcept {
+    watchdogTimeoutMs_.store(ClampTimeoutMs(timeoutMs), std::memory_order_release);
+}
+
 void Watchdog::Start() {
+    if (watchdogRunning_.load(std::memory_order_acquire)) {
+        return;
+    }
     watchdogRunning_.store(true, std::memory_order_release);
     workerThread_ = std::thread([this]() { WatchdogThreadMain(); });
 }
 
-void Watchdog::Stop() noexcept {
+void Watchdog::Stop(bool tearDownVirtualControllers) noexcept {
     const bool wasRunning = watchdogRunning_.exchange(false, std::memory_order_acq_rel);
     mask::input::WakeWatchdog();
     if (workerThread_.joinable()) {
         workerThread_.join();
     }
     if (wasRunning) {
-        // Always perform a final clean hardware neutral release on shutdown
         ReleaseAllSyntheticHeldInputs();
         ClearVirtualEchoTokens();
+        if (tearDownVirtualControllers) {
+            mask::bridge::HIDMaestroHost::Instance().EmergencyTeardownHardware(false);
+        }
     }
 }
 
@@ -73,6 +88,8 @@ void Watchdog::ExecuteEmergencyRecovery(bool tearDownVirtualControllers) noexcep
 }
 
 void Watchdog::ReleaseAllSyntheticHeldInputs() noexcept {
+    mask::hid::ParallelOutputHub::ReleaseActiveHubNeutral();
+
     for (uint16_t vk = 0; vk < 256; ++vk) {
         if (sharedState_.syntheticHeldState[vk].exchange(0U, std::memory_order_acq_rel) != 0U) {
             mask::input::InputDispatcher::StampVirtualEchoToken(sharedState_, vk, false);
@@ -84,7 +101,7 @@ void Watchdog::ReleaseAllSyntheticHeldInputs() noexcept {
     sharedState_.activeMouseButtonMask.store(0U, std::memory_order_release);
     sharedState_.activeKeyModifierMask.store(0U, std::memory_order_release);
 
-    // Safe synchronous driver-level neutralizer fallback even if the output thread is stalled/stopped.
+    // 100% native C++ driver-level neutralizer fallback (zero .NET).
     mask::bridge::HIDMaestroHost::Instance().ReleaseAllNeutralHardware();
 }
 
@@ -132,13 +149,12 @@ void Watchdog::WatchdogThreadMain() noexcept {
     const HANDLE wakeEvent = mask::input::GameInputGlobalContext::watchdogWakeEvent;
 
     uint64_t lastHeartbeat = sharedState_.heartbeatCounter.load(std::memory_order_acquire);
-    DWORD    silentTicks = 0;     // consecutive full ticks without engine progress
+    DWORD    silentTicks   = 0;
     bool     stallReported = false;
 
     while (watchdogRunning_.load(std::memory_order_acquire) &&
            sharedState_.engineRunning.load(std::memory_order_acquire)) {
 
-        // Sleeps until the next tick, or returns at once when the panic chord (or shutdown) signals.
         bool fullTick = true;
         if (wakeEvent != nullptr) {
             fullTick = (WaitForSingleObject(wakeEvent, kTickMs) == WAIT_TIMEOUT);
@@ -152,21 +168,100 @@ void Watchdog::WatchdogThreadMain() noexcept {
             continue;
         }
 
-        // 2. Real-Time Engine Heartbeat Progression. Counted in ticks this thread actually waited
-        //    through (not wall-clock time), so waking from sleep/hibernate is never mistaken for a stall.
+        // 2. Real-Time Engine Heartbeat Progression against configurable timeoutMs (100..5000 ms)
         const uint64_t currentHeartbeat = sharedState_.heartbeatCounter.load(std::memory_order_acquire);
         if (currentHeartbeat != lastHeartbeat) {
             lastHeartbeat = currentHeartbeat;
-            silentTicks = 0;
+            silentTicks   = 0;
             stallReported = false;
         } else if (currentHeartbeat > 0 && fullTick) {
             ++silentTicks;
-            if (!stallReported && silentTicks * kTickMs >= kStallTimeoutMs) {
-                stallReported = true; // one safe stop per stall, not one per tick
+            const DWORD timeoutMs = static_cast<DWORD>(watchdogTimeoutMs_.load(std::memory_order_acquire));
+            if (!stallReported && silentTicks * kTickMs >= timeoutMs) {
+                stallReported = true;
                 SafeStop(mask::core::SafeStopReason::EngineStall);
             }
         }
     }
+}
+
+bool Watchdog::RunWatchdogSelfTest() noexcept {
+    if (ClampTimeoutMs(10U) != kMinTimeoutMs ||
+        ClampTimeoutMs(9999U) != kMaxTimeoutMs ||
+        ClampTimeoutMs(400U) != 400U) {
+        return false;
+    }
+
+    auto& transport = mask::hid::NativeHidTransport::Instance();
+    if (!transport.InitializeLoopbackBench(false)) {
+        return false;
+    }
+
+    mask::core::EngineSharedState state{};
+    state.engineRunning.store(true, std::memory_order_release);
+    state.heartbeatCounter.store(1ULL, std::memory_order_release);
+    state.syntheticHeldState['A'].store(1U, std::memory_order_release);
+    state.activeMouseButtonMask.store(mask::bridge::hm::MouseBtn_Left, std::memory_order_release);
+
+    static std::atomic<uint32_t> s_stopCount{0U};
+    static std::atomic<uint8_t>  s_lastReason{0U};
+    s_stopCount.store(0U, std::memory_order_release);
+    s_lastReason.store(0U, std::memory_order_release);
+
+    auto onStop = [](mask::core::SafeStopReason r) noexcept {
+        s_lastReason.store(static_cast<uint8_t>(r), std::memory_order_release);
+        s_stopCount.fetch_add(1U, std::memory_order_acq_rel);
+    };
+
+    Watchdog wd(state, onStop, 50U); // clamps to 100 ms
+    if (wd.GetTimeoutMs() != 100U) {
+        return false;
+    }
+    wd.SetTimeoutMs(9000U);
+    if (wd.GetTimeoutMs() != 5000U) {
+        return false;
+    }
+    wd.SetTimeoutMs(100U);
+
+    wd.Start();
+
+    // 1. Wait up to 350 ms for stall detection at 100 ms timeout
+    for (int i = 0; i < 35; ++i) {
+        if (s_stopCount.load(std::memory_order_acquire) >= 1U) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (s_stopCount.load(std::memory_order_acquire) < 1U ||
+        s_lastReason.load(std::memory_order_acquire) != static_cast<uint8_t>(mask::core::SafeStopReason::EngineStall) ||
+        !state.automationPaused.load(std::memory_order_acquire) ||
+        state.syntheticHeldState['A'].load(std::memory_order_acquire) != 0U ||
+        state.activeMouseButtonMask.load(std::memory_order_acquire) != 0U) {
+        state.engineRunning.store(false, std::memory_order_release);
+        wd.Stop(false);
+        transport.Shutdown(false);
+        return false;
+    }
+
+    // 2. Panic chord verification
+    state.automationPaused.store(false, std::memory_order_release);
+    state.syntheticHeldState['W'].store(1U, std::memory_order_release);
+    state.emergencyPanicTriggered.store(true, std::memory_order_release);
+    for (int i = 0; i < 20; ++i) {
+        if (s_stopCount.load(std::memory_order_acquire) >= 2U) {
+            break;
+        }
+        Sleep(10);
+    }
+    const bool panicOk = (s_stopCount.load(std::memory_order_acquire) >= 2U) &&
+                         (s_lastReason.load(std::memory_order_acquire) == static_cast<uint8_t>(mask::core::SafeStopReason::PanicChord)) &&
+                         state.automationPaused.load(std::memory_order_acquire) &&
+                         (state.syntheticHeldState['W'].load(std::memory_order_acquire) == 0U);
+
+    state.engineRunning.store(false, std::memory_order_release);
+    wd.Stop(true);
+    transport.Shutdown(false);
+    return panicOk;
 }
 
 } // namespace mask::safety

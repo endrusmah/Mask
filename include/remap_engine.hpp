@@ -13,6 +13,7 @@
 
 #include "core_contracts.hpp"
 #include "input_pipeline.hpp"
+#include "rule_compiler.hpp"
 
 #include <windows.h>
 
@@ -20,6 +21,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string_view>
+#include <vector>
 
 namespace mask::remap {
 
@@ -54,6 +58,7 @@ public:
     void Stop() noexcept;
 
     void RefreshMonitors() noexcept;
+    [[nodiscard]] static int EnumMonitors(std::array<MonitorRectInfo, kMaxMonitors>& outMonitors) noexcept;
     [[nodiscard]] int GetMonitors(std::array<MonitorRectInfo, 8>& outMonitors) const noexcept;
 
     /**
@@ -69,10 +74,37 @@ public:
         std::array<mask::input::PhysicalDeviceInfo, mask::input::kMaxPhysicalGameInputDevices>& outList
     ) const noexcept;
 
+    /**
+     * @brief Applies custom DeviceNickname labels (by deviceId hex or VID:PID) to enumerated devices.
+     */
+    void ApplyDeviceNicknames(const std::vector<mask::rules::DeviceNickname>& nicknames) noexcept;
+    void ApplyDeviceNicknames(const mask::rules::DeviceNickname* nicknames, size_t count) noexcept;
+
+    // ---- Legacy 32-rule array API (preserved fallback when no CompiledRuleSnapshot is active) ----
     void UpdateRule(size_t index, const mask::core::RemapRuleConfig& rule) noexcept;
     void UpdateAllRules(
         const std::array<mask::core::RemapRuleConfig, mask::core::kMaxRemapRules>& rules
     ) noexcept;
+
+    // ---- Schema v3 CompiledRuleSnapshot Integration (16+ Layers, Dynamic Rules, Mouse Curves) ----
+    void SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holder) noexcept;
+    void SetCompiledSnapshot(std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> snapshot) noexcept;
+    void SyncSnapshotIfChanged() noexcept;
+
+    [[nodiscard]] uint32_t GetActiveLayerMask() const noexcept;
+    [[nodiscard]] uint8_t  GetHighestActiveLayer() const noexcept;
+    [[nodiscard]] bool     IsKeyboardHookActive() const noexcept {
+        return kbHookActive_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool     IsMouseHookActive() const noexcept {
+        return mouseHookActive_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool     ShouldInstallKeyboardHook() const noexcept {
+        return wantKeyboard_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool     ShouldInstallMouseHook() const noexcept {
+        return wantMouse_.load(std::memory_order_acquire);
+    }
 
     // Called by GameInput per-device transition callback: records per-device correlation and
     // acts as a clean fallback ONLY when the LL hook for that device kind is not currently active.
@@ -81,6 +113,15 @@ public:
         uint8_t deviceKind,
         uint16_t vk,
         bool isDown,
+        uint64_t nowTsc
+    ) noexcept;
+
+    // Applies active layer's LayerMouseCurve (sensMultiplier, accelStrength, xScale, yScale) with
+    // sub-pixel residual accumulation, emitting scaled virtual mouse delta and returning true when suppressed.
+    [[nodiscard]] bool ProcessHookMouseMoveDelta(
+        int32_t dx,
+        int32_t dy,
+        DWORD flags,
         uint64_t nowTsc
     ) noexcept;
 
@@ -128,6 +169,8 @@ private:
         bool     hasGiId{false};
         uint8_t  rawIdBytes[32]{};
         uint8_t  giIdBytes[32]{};
+        char     rawIdHex[65]{};
+        char     giIdHex[65]{};
         uint16_t vendorId{0};
         uint16_t productId{0};
     };
@@ -150,16 +193,62 @@ private:
         bool     active{false};
         bool     hasDeviceId{false};
         bool     wasSuppressed{false};
+        bool     isCompiledRule{false};
+        bool     suppressOnly{false};
         uint8_t  deviceId[32]{};
         uint16_t sourceVk{0};
         uint16_t emittedTargetVk{0};
         uint8_t  actionKind{0};
         uint8_t  prevLayer{0};
+        uint8_t  targetLayer{0};
+        uint32_t prevLayerMask{1U};
+        uint32_t compiledRuleIdx{0};
     };
 
     struct ActiveHoldInfo {
         bool wasSuppressed{false};
     };
+
+    [[nodiscard]] std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> GetSnapshotCopy() const noexcept;
+    [[nodiscard]] static bool IsMouseCurveNonIdentity(const mask::runtime::LayerMouseCurve& curve) noexcept;
+    void ResetMouseCurveTracking() noexcept;
+    void StampVirtualMouseMoveEcho(uint64_t nowTsc) noexcept;
+    [[nodiscard]] bool ConsumeVirtualMouseMoveEcho(uint64_t nowTsc) noexcept;
+    void ApplyNicknamesLocked() noexcept;
+
+    [[nodiscard]] bool EvaluateCompiledRuleConditions(
+        const mask::runtime::CompiledRuleSnapshot& snap,
+        const mask::runtime::CompiledRule& rule,
+        uint32_t activeLayerMask,
+        bool unlocked,
+        bool evaluateDynamic = true
+    ) const noexcept;
+    [[nodiscard]] bool MatchesCompiledDevice(
+        const mask::runtime::CompiledRuleSnapshot& snap,
+        const mask::runtime::CompiledRule& rule,
+        const CorrelatedDevice& corr
+    ) const noexcept;
+    [[nodiscard]] const mask::runtime::CompiledRule* FindMatchingCompiledRule(
+        const mask::runtime::CompiledRuleSnapshot& snap,
+        uint16_t vk,
+        uint8_t deviceKind,
+        uint32_t activeLayerMask,
+        bool unlocked,
+        const CorrelatedDevice& corr,
+        bool& outRemapExecutesAction
+    ) const noexcept;
+    void ExecuteCompiledRuleOnDown(
+        const mask::runtime::CompiledRuleSnapshot& snap,
+        const mask::runtime::CompiledRule& rule,
+        bool remapExecutesAction,
+        const uint8_t deviceId[32],
+        uint16_t sourceVk,
+        uint8_t currentLayer,
+        uint32_t currentLayerMask,
+        bool currentlyUnlocked,
+        uint64_t nowTsc,
+        bool wasSuppressed
+    ) noexcept;
 
     void SyncHooks(bool wantKeyboardHook, bool wantMouseHook) noexcept;
     void RequestSyncFromHookThread(bool wantKeyboardHook, bool wantMouseHook) noexcept;
@@ -253,6 +342,23 @@ private:
     mutable SRWLOCK ruleLock_{};
     std::array<mask::core::RemapRuleConfig, mask::core::kMaxRemapRules> rules_{};
 
+    mutable SRWLOCK snapLock_{};
+    mask::runtime::CompiledSnapshotHolder* snapshotHolder_{nullptr};
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> activeSnapshot_{};
+    std::atomic<uint64_t> cachedSnapshotGen_{0ULL};
+
+    mutable SRWLOCK mouseCurveLock_{};
+    uint8_t               lastCurveLayer_{0xFFU};
+    bool                  lastCurveEnabled_{false};
+    bool                  hasLastHookPt_{false};
+    POINT                 lastHookPt_{0, 0};
+    double                mouseFracAccumX_{0.0};
+    double                mouseFracAccumY_{0.0};
+    uint64_t              lastMouseMoveTsc_{0ULL};
+    std::atomic<uint64_t> tscFreqHz_{3'000'000'000ULL};
+    std::atomic<uint32_t> virtualMoveEchoCount_{0U};
+    std::atomic<uint64_t> virtualMoveEchoTsc_{0ULL};
+
     mutable SRWLOCK monitorLock_{};
     std::array<MonitorRectInfo, kMaxMonitors> monitors_{};
     int monitorCount_{0};
@@ -264,7 +370,9 @@ private:
     std::array<RawHandleEntry, kMaxRawHandles>                    rawHandleMap_{};
     size_t                                                        rawHandleCount_{0};
     std::array<mask::input::PhysicalDeviceInfo, kMaxRawInventory> rawDevices_{};
+    std::array<std::array<wchar_t, 40>, kMaxRawInventory>         rawHardwareNames_{};
     int                                                           rawDeviceCount_{0};
+    std::vector<mask::rules::DeviceNickname>                      deviceNicknames_;
 
     mutable SRWLOCK corrLock_{};
     RawTransitionRecord                  mostRecentKbRaw_{};

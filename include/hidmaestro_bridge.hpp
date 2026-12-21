@@ -1,109 +1,14 @@
 #pragma once
 
 #include "core_contracts.hpp"
+#include "native_hid_transport.hpp"
 
 #include <windows.h>
-#include <cstdint>
-#include <cstddef>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 
 namespace mask::bridge {
-
-// HostFXR / CoreCLR Hosting ABI Definitions (matching .NET 10 hostfxr.h & coreclr_delegates.h)
-enum class HostfxrDelegateType : int32_t {
-    ComActivation = 0,
-    LoadInMemoryAssembly = 1,
-    WinrtActivation = 2,
-    ComRegister = 3,
-    ComUnregister = 4,
-    LoadAssemblyAndGetFunctionPointer = 5,
-    GetFunctionPointer = 6,
-    LoadAssembly = 7,
-    LoadAssemblyBytes = 8
-};
-
-struct HostfxrInitializeParameters {
-    size_t         size;
-    const wchar_t* hostPath;
-    const wchar_t* dotnetRoot;
-};
-
-using hostfxr_handle = void*;
-
-using hostfxr_initialize_for_runtime_config_fn = int32_t(__cdecl*)(
-    const wchar_t* runtimeConfigPath,
-    const HostfxrInitializeParameters* parameters,
-    hostfxr_handle* hostContextHandle
-);
-
-using hostfxr_get_runtime_delegate_fn = int32_t(__cdecl*)(
-    const hostfxr_handle hostContextHandle,
-    HostfxrDelegateType type,
-    void** delegateOut
-);
-
-using hostfxr_close_fn = int32_t(__cdecl*)(const hostfxr_handle hostContextHandle);
-
-using load_assembly_and_get_function_pointer_fn = int(__stdcall*)(
-    const wchar_t* assemblyPath,
-    const wchar_t* typeName,
-    const wchar_t* methodName,
-    const wchar_t* delegateTypeName,
-    void* reserved,
-    void** delegateOut
-);
-
-inline const wchar_t* const kUnmanagedCallersOnlyMethod = reinterpret_cast<const wchar_t*>(static_cast<intptr_t>(-1));
-
-// UnmanagedCallersOnly Entry Point Signatures in Mask.HIDMaestroBridge.dll
-using HMBridge_Initialize_Fn = int(__stdcall*)(
-    const wchar_t* mouseProfileId,
-    const wchar_t* keyboardProfileId,
-    wchar_t* statusOutBuffer,
-    int statusOutBufferChars
-);
-
-using HMBridge_SubmitMouse_Fn = int(__stdcall*)(
-    uint32_t buttonsMask,
-    int32_t dx,
-    int32_t dy,
-    int32_t wheel,
-    int32_t pan
-);
-
-using HMBridge_SubmitKeyboard_Fn = int(__stdcall*)(
-    uint8_t modifiersMask,
-    const uint8_t* hidKeyCodes,
-    int32_t keyCount
-);
-
-using HMBridge_SubmitBatch_Fn = int(__stdcall*)(
-    const mask::core::OutputBatchItem* items,
-    int32_t count,
-    int32_t dryRun
-);
-
-using HMBridge_ReleaseAllNeutral_Fn = int(__stdcall*)();
-
-using HMBridge_EmergencyTeardown_Fn = int(__stdcall*)(int32_t emergencyScopeEverything);
-
-using HMBridge_QueryTelemetry_Fn = void(__stdcall*)(
-    int32_t* outInitialized,
-    int32_t* outElevated,
-    int32_t* outDriverInstalled,
-    int32_t* outMouseTransportIdx,
-    int32_t* outKbTransportIdx,
-    int32_t* outDeliversEveryReport,
-    int32_t* outReleasesOnExit,
-    int32_t* outKeyboardLeds
-);
-
-using HMBridge_GetActiveHardwareIds_Fn = void(__stdcall*)(
-    uint16_t* outMouseVid,
-    uint16_t* outMousePid,
-    uint16_t* outKbVid,
-    uint16_t* outKbPid
-);
 
 /**
  * @brief HIDMaestro v2.1.0 HMKey (USB HID Usage Page 0x07) & HMKeyModifiers definitions.
@@ -258,9 +163,8 @@ enum HMMouseButtons : uint32_t {
 } // namespace hm
 
 /**
- * @brief Native C++23 HostFXR Loader & Function-Pointer Dispatcher for `HIDMaestro.Core.dll` v2.1.0.
- * Loads CoreCLR in-process once at startup, resolves direct `UnmanagedCallersOnly` function pointers,
- * and provides lock-free / zero-allocation hardware mouse, keyboard & batched submission methods.
+ * @brief 100% Native C++23 UMDF2 HID Facade delegating directly to `mask::hid::NativeHidTransport`.
+ * Zero CoreCLR, zero hostfxr, zero mscoree, zero SendInput on the hot path.
  */
 class HIDMaestroHost {
 public:
@@ -268,7 +172,8 @@ public:
 
     bool LoadAndInitialize(
         const wchar_t* mouseProfileId = L"logitech-g502-hero",
-        const wchar_t* keyboardProfileId = L"keychron-q6"
+        const wchar_t* keyboardProfileId = L"keychron-q6",
+        const wchar_t* gamepadProfileId = nullptr
     ) noexcept;
 
     [[nodiscard]] __forceinline bool SubmitMouseHardware(
@@ -278,11 +183,7 @@ public:
         int32_t wheel = 0,
         int32_t pan = 0
     ) noexcept {
-        const HMBridge_SubmitMouse_Fn fn = fnSubmitMouse_.load(std::memory_order_acquire);
-        if (fn == nullptr) [[unlikely]] {
-            return false;
-        }
-        return fn(buttonsMask, dx, dy, wheel, pan) == 0;
+        return mask::hid::NativeHidTransport::Instance().SubmitMouse(buttonsMask, dx, dy, wheel, pan);
     }
 
     [[nodiscard]] __forceinline bool SubmitKeyboardHardware(
@@ -290,29 +191,30 @@ public:
         const uint8_t* hidKeyCodes,
         int32_t keyCount
     ) noexcept {
-        const HMBridge_SubmitKeyboard_Fn fn = fnSubmitKeyboard_.load(std::memory_order_acquire);
-        if (fn == nullptr) [[unlikely]] {
-            return false;
-        }
-        return fn(modifiersMask, hidKeyCodes, keyCount) == 0;
+        return mask::hid::NativeHidTransport::Instance().SubmitKeyboard(modifiersMask, hidKeyCodes, keyCount);
+    }
+
+    [[nodiscard]] __forceinline bool SubmitGamepadHardware(
+        uint16_t buttons,
+        uint8_t lt,
+        uint8_t rt,
+        int16_t lx,
+        int16_t ly,
+        int16_t rx,
+        int16_t ry,
+        uint8_t hat = 0xFFU
+    ) noexcept {
+        const mask::hid::NativeGamepadReport rpt{ buttons, lt, rt, lx, ly, rx, ry, hat, 0U };
+        return mask::hid::NativeHidTransport::Instance().SubmitGamepad(rpt);
     }
 
     [[nodiscard]] __forceinline bool SubmitBatchHardware(
         const mask::core::OutputBatchItem* items,
         int32_t count,
-        bool dryRun = false
+        bool dryRun = false,
+        bool simulateOnly = false
     ) noexcept {
-        if (count <= 0) {
-            return count == 0;
-        }
-        if (items == nullptr) [[unlikely]] {
-            return false;
-        }
-        const HMBridge_SubmitBatch_Fn fn = fnSubmitBatch_.load(std::memory_order_acquire);
-        if (fn == nullptr) [[unlikely]] {
-            return false;
-        }
-        return fn(items, count, dryRun ? 1 : 0) == 0;
+        return mask::hid::NativeHidTransport::Instance().SubmitBatchAllOk(items, count, dryRun, simulateOnly);
     }
 
     void ReleaseAllNeutralHardware() noexcept;
@@ -330,15 +232,19 @@ public:
     ) const noexcept;
 
     [[nodiscard]] const wchar_t* GetLastStatusMessage() const noexcept {
-        return lastStatusMessage_;
+        return mask::hid::NativeHidTransport::Instance().GetLastStatusMessage();
     }
 
     [[nodiscard]] const wchar_t* GetActiveMouseProfileId() const noexcept {
-        return activeMouseProfileId_;
+        return mask::hid::NativeHidTransport::Instance().GetActiveMouseProfileId();
     }
 
     [[nodiscard]] const wchar_t* GetActiveKeyboardProfileId() const noexcept {
-        return activeKeyboardProfileId_;
+        return mask::hid::NativeHidTransport::Instance().GetActiveKeyboardProfileId();
+    }
+
+    [[nodiscard]] const wchar_t* GetActiveGamepadProfileId() const noexcept {
+        return mask::hid::NativeHidTransport::Instance().GetActiveGamepadProfileId();
     }
 
     void GetActiveVirtualHardwareIds(
@@ -348,44 +254,37 @@ public:
         uint16_t& outKbPid
     ) const noexcept;
 
+    void SetSimulateOnly(bool simulateOnly) noexcept {
+        mask::hid::NativeHidTransport::Instance().SetSimulateOnly(simulateOnly);
+    }
+
+    [[nodiscard]] bool IsSimulateOnly() const noexcept {
+        return mask::hid::NativeHidTransport::Instance().IsSimulateOnly();
+    }
+
+    [[nodiscard]] static uint64_t SubmittedPackets() noexcept {
+        return mask::hid::NativeHidTransport::Instance().SubmittedPackets();
+    }
+
+    [[nodiscard]] static uint64_t SubmittedBatches() noexcept {
+        return mask::hid::NativeHidTransport::Instance().SubmittedBatches();
+    }
+
     [[nodiscard]] bool AreControllersLive() const noexcept {
-        return controllersLive_.load(std::memory_order_acquire);
+        return mask::hid::NativeHidTransport::Instance().AreControllersLive();
     }
 
     [[nodiscard]] bool IsHostLoaded() const noexcept {
-        return hostLoaded_.load(std::memory_order_acquire);
+        return mask::hid::NativeHidTransport::Instance().IsInitialized();
+    }
+
+    [[nodiscard]] mask::hid::NativeHidTransport& Transport() noexcept {
+        return mask::hid::NativeHidTransport::Instance();
     }
 
 private:
     HIDMaestroHost() noexcept = default;
     ~HIDMaestroHost() noexcept = default;
-
-    [[nodiscard]] static uint64_t ParseVersionKey(const wchar_t* text) noexcept;
-    [[nodiscard]] static bool FindNewestHostfxrUnder(const wchar_t* dotnetRoot, wchar_t* outPath, size_t maxChars) noexcept;
-    bool LocateHostfxrDll(wchar_t* outPath, size_t maxChars) noexcept;
-    bool LoadDotNetHostAndDelegates() noexcept;
-
-    SRWLOCK                      lifecycleLock_ = SRWLOCK_INIT;
-    HMODULE                      hHostfxr_{nullptr};
-    std::atomic<bool>            hostLoaded_{false};
-    std::atomic<bool>            controllersLive_{false};
-    std::atomic<uint16_t>        activeMouseVid_{0};
-    std::atomic<uint16_t>        activeMousePid_{0};
-    std::atomic<uint16_t>        activeKeyboardVid_{0};
-    std::atomic<uint16_t>        activeKeyboardPid_{0};
-    wchar_t                      activeMouseProfileId_[64]{L"logitech-g502-hero"};
-    wchar_t                      activeKeyboardProfileId_[64]{L"keychron-q6"};
-    wchar_t                      lastStatusMessage_[256]{L"HIDMaestro Host Uninitialized"};
-
-    // Published by whichever thread loads the host; read by the engine, output, watchdog, and UI threads.
-    std::atomic<HMBridge_Initialize_Fn>           fnInitialize_{nullptr};
-    std::atomic<HMBridge_SubmitMouse_Fn>          fnSubmitMouse_{nullptr};
-    std::atomic<HMBridge_SubmitKeyboard_Fn>       fnSubmitKeyboard_{nullptr};
-    std::atomic<HMBridge_SubmitBatch_Fn>          fnSubmitBatch_{nullptr};
-    std::atomic<HMBridge_ReleaseAllNeutral_Fn>    fnReleaseAllNeutral_{nullptr};
-    std::atomic<HMBridge_EmergencyTeardown_Fn>    fnEmergencyTeardown_{nullptr};
-    std::atomic<HMBridge_QueryTelemetry_Fn>       fnQueryTelemetry_{nullptr};
-    std::atomic<HMBridge_GetActiveHardwareIds_Fn> fnGetActiveHardwareIds_{nullptr};
 };
 
 } // namespace mask::bridge

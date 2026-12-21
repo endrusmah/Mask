@@ -1,6 +1,7 @@
 #pragma once
 
-// Multi-Step Workflow / Complex Sequence Engine (up to 16 concurrent sequences, 128 steps each).
+// Multi-Step Workflow / Complex Sequence Engine (up to 16 concurrent sequences, 128 steps each)
+// + Schema v3 off-hot-path Compiled Bridge Execution (LaunchProgram, RunCommand, Profile/UI notifications).
 // Runs on a dedicated event-driven background thread (0.00% CPU while idle) using TimingEngine's
 // persistent high-resolution waitable timer + auto-reset wake event + Eco adaptive hybrid tail,
 // serializing all hardware outputs through EngineSharedState::auxOutputQueue.
@@ -13,6 +14,8 @@
 #endif
 
 #include "core_contracts.hpp"
+#include "macro_runtime.hpp"
+#include "rule_compiler.hpp"
 
 #include <windows.h>
 
@@ -27,14 +30,18 @@ namespace mask::workflows {
 using PixelSampleFn     = bool(*)(int32_t x, int32_t y, uint8_t& r, uint8_t& g, uint8_t& b) noexcept;
 using ToggleMacroFn     = void(*)(uint8_t macroSlot) noexcept;
 using CommandApprovalFn = void(*)(uint8_t sequenceIndex, uint16_t stepIndex, bool isShellCommand, const wchar_t* commandText) noexcept;
+using BridgeNotifyFn    = void(*)(const mask::runtime::RuntimeBridgeCommand& cmd, const char* resolvedText) noexcept;
 
 inline constexpr uint32_t kComplexSequencesMagic     = 0x4D534551U; // 'MSEQ'
 inline constexpr uint32_t kComplexSequencesVersionV1 = 1U;
 inline constexpr uint32_t kComplexSequencesVersion   = 2U;
 inline constexpr size_t   kMaxLoopNesting            = 8U;
+inline constexpr uint8_t  kBridgeApprovalSlotBase    = static_cast<uint8_t>(mask::core::kMaxComplexSequences);
+inline constexpr size_t   kMaxBridgeApprovals        = 16U;
 
 /**
- * @brief Multi-Step Complex Sequence Engine supporting up to 16 concurrent workflows (128 steps each).
+ * @brief Multi-Step Complex Sequence Engine supporting up to 16 concurrent workflows (128 steps each)
+ *        plus lock-free off-hot-path Schema v3 RuntimeBridgeCommand execution.
  *
  * - Runs on a dedicated event-driven background thread (0.00% CPU when idle).
  * - Uses a persistent high-resolution waitable timer + auto-reset wake event for instant cancellation.
@@ -59,6 +66,12 @@ public:
     void SetCommandApprovalCallback(CommandApprovalFn cb) noexcept;
     void ResolveCommandApproval(uint8_t sequenceIndex, bool allowAndTrust) noexcept;
 
+    // Schema v3 CompiledSnapshot + off-hot-path RuntimeBridgeCommand channel (called by MacroRuntime)
+    void SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holder) noexcept;
+    void SetCompiledSnapshot(std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> snapshot) noexcept;
+    void SetBridgeNotifyCallback(BridgeNotifyFn cb) noexcept;
+    [[nodiscard]] bool EnqueueCompiledBridgeCommand(const mask::runtime::RuntimeBridgeCommand& cmd) noexcept;
+
     void UpdateConfig(size_t index, const mask::core::ComplexSequenceConfig& cfg) noexcept;
     void UpdateAllConfigs(
         const std::array<mask::core::ComplexSequenceConfig, mask::core::kMaxComplexSequences>& cfgs
@@ -74,7 +87,7 @@ public:
 
     /**
      * @brief Deterministic offline verification of ComplexSequenceEngine conditionals,
-     *        loop nesting, and untrusted imported command approval gating.
+     *        loop nesting, untrusted imported command approval gating, and compiled bridge execution.
      */
     [[nodiscard]] static bool RunControlFlowSelfTest() noexcept;
 
@@ -97,6 +110,7 @@ public:
 private:
     static constexpr uint32_t kMaxImmediateStepsPerTick = 64U;
     static constexpr uint32_t kColorPollIntervalMs      = 4U;
+    static constexpr size_t   kMaxTrustedBridgeCommands = 128U;
 
     struct LoopFrame {
         uint16_t startStep{0};
@@ -125,6 +139,14 @@ private:
         std::array<uint64_t, 4> heldVkBits{};
     };
 
+    struct BridgeApprovalSlot {
+        bool     active{false};
+        bool     isShellCommand{false};
+        uint64_t commandHash{0ULL};
+        uint16_t stepIndex{0U};
+        wchar_t  commandText[512]{};
+    };
+
     static DWORD WINAPI ThreadEntry(LPVOID param) noexcept;
     void SignalWake() const noexcept;
 
@@ -141,8 +163,12 @@ private:
     void AbortAllWorker() noexcept;
     void StartSequenceSlot(size_t index, bool manualOneShot) noexcept;
     void SyncDirtyConfigs() noexcept;
-    void DispatchAsyncLaunch(const wchar_t text[128], bool isCommand) noexcept;
+    void DispatchAsyncLaunch(const wchar_t* text, bool isCommand) noexcept;
     void ProcessPendingTriggers() noexcept;
+    void ProcessBridgeCommands() noexcept;
+    [[nodiscard]] std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> AcquireActiveSnapshot() noexcept;
+    [[nodiscard]] bool IsBridgeCommandTrusted(uint64_t cmdHash) const noexcept;
+    void MarkBridgeCommandTrusted(uint64_t cmdHash) noexcept;
     [[nodiscard]] bool EvaluateCondition(
         const mask::core::ComplexStep& step,
         SequenceRuntimeState& rt
@@ -161,11 +187,26 @@ private:
     std::atomic<PixelSampleFn>     pixelSampler_{nullptr};
     std::atomic<ToggleMacroFn>     toggleMacroFn_{nullptr};
     std::atomic<CommandApprovalFn> commandApprovalCb_{nullptr};
+    std::atomic<BridgeNotifyFn>    bridgeNotifyCb_{nullptr};
 
     SRWLOCK                                                            configLock_{};
     std::unique_ptr<ConfigArray>                                       configs_;
     std::unique_ptr<ConfigArray>                                       workerConfigs_;
     std::array<SequenceRuntimeState, mask::core::kMaxComplexSequences> runtime_{};
+
+    // Schema v3 Compiled Snapshot & Off-Hot-Path Bridge Command Queue (lock-free MPSC)
+    mutable SRWLOCK snapLock_{};
+    mask::runtime::CompiledSnapshotHolder*                     snapshotHolder_{nullptr};
+    std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> activeSnapshot_{};
+    std::atomic<uint64_t>                                      cachedSnapshotGen_{0ULL};
+    mask::core::MPSCQueue<mask::runtime::RuntimeBridgeCommand, 128> bridgeCommandQueue_{};
+
+    mutable SRWLOCK                                            bridgeTrustLock_{};
+    std::array<uint64_t, kMaxTrustedBridgeCommands>            trustedBridgeHashes_{};
+    size_t                                                     trustedBridgeWriteIdx_{0U};
+    std::array<BridgeApprovalSlot, kMaxBridgeApprovals>        bridgeApprovals_{};
+    std::array<std::atomic<uint8_t>, kMaxBridgeApprovals>      bridgeApprovalDecision_{};
+    std::array<std::atomic<bool>, kMaxBridgeApprovals>         bridgeWaitingTelemetry_{};
 
     // Wait-free trigger cache read by NotifyPhysicalKeyTransition
     std::array<std::atomic<uint16_t>, mask::core::kMaxComplexSequences> cachedTriggerVk_{};
@@ -193,7 +234,7 @@ private:
     bool     dryRunLaunchesForTest_{false};
     uint32_t testLaunchCount_{0};
     bool     testLastLaunchWasCmd_{false};
-    wchar_t  testLastLaunchText_[128]{};
+    wchar_t  testLastLaunchText_[512]{};
 
     uint64_t qpcFreqHz_{10'000'000ULL};
     HANDLE   wakeEvent_{nullptr};

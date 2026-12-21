@@ -9,10 +9,12 @@
 #include <cstdint>
 #include <atomic>
 #include <array>
+#include <string_view>
 
 namespace mask::input {
 
 inline constexpr UINT WM_APP_KEY_CAPTURED = WM_APP + 42;
+inline constexpr UINT WM_APP_REFRESH_RAW  = WM_APP + 55;
 inline constexpr size_t kMaxPhysicalGameInputDevices = 16;
 
 // Exact VID/PID of our two default HIDMaestro virtual controllers so we can filter their readings out
@@ -26,7 +28,7 @@ inline constexpr uint16_t kHidMaestroKeyboardPid    = 0x0160U;
 inline constexpr uint16_t kHidMaestroKeyboardPidAlt = 0x0161U;
 
 /**
- * @brief Snapshot of an observed physical GameInput keyboard/mouse device for UI display and remapping.
+ * @brief Snapshot of an observed physical GameInput keyboard/mouse/gamepad device for UI display and remapping.
  */
 struct PhysicalDeviceInfo {
     uint8_t  deviceIdBytes[32]{};
@@ -35,7 +37,13 @@ struct PhysicalDeviceInfo {
     bool     isKeyboard{false};
     bool     isMouse{false};
     wchar_t  displayName[40]{};
+    bool     isGamepad{false};
+    char     deviceIdHex[65]{};
+    wchar_t  nickname[40]{};
 };
+
+void FormatDeviceIdHex(const uint8_t bytes[32], char outHex[65]) noexcept;
+[[nodiscard]] bool ParseDeviceIdHex(std::string_view hex, uint8_t outBytes[32]) noexcept;
 
 static_assert(sizeof(APP_LOCAL_DEVICE_ID::value) == 32, "APP_LOCAL_DEVICE_ID::value must be 32 bytes.");
 
@@ -114,7 +122,21 @@ void UpdatePhysicalAndEnqueueTransition(
     uint16_t vk,
     bool isDown,
     uint64_t nowTsc,
-    bool isMouse
+    bool isMouse,
+    bool trustedPhysicalSource = false
+) noexcept;
+
+/**
+ * @brief Live Event Inspector telemetry hook: records a physical key/button transition
+ *        with its raw VK and hardware device slot (0..15) before rule matching.
+ */
+void OnPhysicalInputForInspector(
+    mask::core::EngineSharedState& state,
+    uint16_t vk,
+    bool isDown,
+    uint8_t deviceSlot,
+    uint64_t nowTsc,
+    bool isMouse = false
 ) noexcept;
 
 [[nodiscard]] PerDeviceInputState* FindOrAllocatePhysicalDeviceSlot(
@@ -136,6 +158,22 @@ void PopulatePhysicalDeviceMetadata(
 ) noexcept;
 
 void ProcessGameInputReading(IGameInputReading* reading) noexcept;
+
+/**
+ * @brief Second physical input source that keeps working while Mask is not the foreground window:
+ * Win32 Raw Input with RIDEV_INPUTSINK on a dedicated thread. Readings from HIDMaestro virtual devices are
+ * dropped by device (same rules as RemapEngine), and every transition goes through
+ * UpdatePhysicalAndEnqueueTransition, which ignores repeats, so GameInput and Raw Input can both report the
+ * same key without double-triggering.
+ *
+ * Raw Input allows one target window per process for each device type. While RemapEngine's hook thread holds
+ * that registration, it forwards each WM_INPUT to ProcessRawInputData; when it lets go, the listener takes the
+ * registration back (checked every 100 ms).
+ */
+void StartRawInputListener() noexcept;
+void StopRawInputListener() noexcept;
+void NotifyRawInputOwnerReleased() noexcept;
+void ProcessRawInputData(const RAWINPUT& raw) noexcept;
 
 void CALLBACK OnGameInputReadingCallback(
     _In_ GameInputCallbackToken callbackToken,
@@ -219,15 +257,34 @@ public:
         int32_t dy,
         int32_t wheel,
         int32_t pan,
-        uint64_t benchToken = 0
+        uint64_t benchToken = 0ULL,
+        int32_t ruleIndex = -1,
+        uint8_t deviceSlot = 0U
     ) noexcept;
 
     [[nodiscard]] bool EnqueueKeyboardItem(
         uint8_t mods,
         const uint8_t* keys,
         int32_t keyCount,
-        uint64_t benchToken = 0
+        uint64_t benchToken = 0ULL,
+        int32_t ruleIndex = -1,
+        uint8_t deviceSlot = 0U
     ) noexcept;
+
+    [[nodiscard]] bool EnqueueGamepadItem(
+        uint16_t buttons,
+        uint8_t lt,
+        uint8_t rt,
+        int16_t lx,
+        int16_t ly,
+        int16_t rx,
+        int16_t ry,
+        uint64_t benchToken = 0ULL,
+        int32_t ruleIndex = -1,
+        uint8_t deviceSlot = 0U
+    ) noexcept;
+
+    [[nodiscard]] bool DispatchOutputBatchItem(const mask::core::OutputBatchItem& item) noexcept;
 
     void FlushBatchWake() noexcept;
 
@@ -237,6 +294,17 @@ public:
     bool DispatchMouseMoveUncoalesced(int32_t dx, int32_t dy) noexcept;
     bool DispatchScrollWheel(int32_t wheelDelta, int32_t panDelta = 0) noexcept;
     bool DispatchAbsoluteCursorMove(int32_t screenX, int32_t screenY) noexcept;
+    bool DispatchGamepadState(
+        uint16_t buttons,
+        uint8_t lt,
+        uint8_t rt,
+        int16_t lx,
+        int16_t ly,
+        int16_t rx,
+        int16_t ry,
+        int32_t ruleIndex = -1,
+        uint8_t deviceSlot = 0U
+    ) noexcept;
 
     [[nodiscard]] uint64_t GetTotalDispatched() const noexcept {
         return totalDispatched_;
@@ -246,6 +314,7 @@ private:
     static constexpr std::array<uint16_t, 256> kVkToHidAndMod = detail::BuildVkToHidAndModTable();
 
     void StampSyntheticWrite() noexcept;
+    void PushOutputInspectorEvent(const mask::core::OutputBatchItem& item) const noexcept;
     [[nodiscard]] bool SubmitMouseReport(uint32_t buttons, int32_t dx, int32_t dy, int32_t wheel, int32_t pan) noexcept;
     bool SubmitKeyboardReport() noexcept;
     bool Record(bool ok) noexcept;

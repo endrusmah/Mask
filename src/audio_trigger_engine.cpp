@@ -1,0 +1,1275 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "audio_trigger_engine.hpp"
+#include "input_pipeline.hpp"
+
+#include <windows.h>
+#include <objbase.h>
+#include <mmreg.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <intrin.h>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "ole32.lib")
+#endif
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace mask::triggers {
+
+namespace {
+
+inline constexpr double kPi                 = 3.14159265358979323846;
+inline constexpr double kButterworthQ       = 0.70710678118654752440; // 1 / sqrt(2)
+inline constexpr double kLowCutoffHz        = 250.0;
+inline constexpr double kHighCutoffHz       = 4000.0;
+inline constexpr double kSilenceFloorDb     = -96.0;
+inline constexpr int32_t kSilenceFloorDbX100 = -9600;
+inline constexpr uint64_t kWasapiRetryUs    = 500'000ULL;
+inline constexpr uint64_t kSilentDecayUs    = 40'000ULL;
+
+// Standard GUIDs for WAVE_FORMAT_EXTENSIBLE without needing <ksmedia.h> include-order workarounds
+inline constexpr GUID kSubFormatPcm = {
+    0x00000001U, 0x0000U, 0x0010U, { 0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U }
+};
+inline constexpr GUID kSubFormatIeeeFloat = {
+    0x00000003U, 0x0000U, 0x0010U, { 0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U }
+};
+
+template <typename T>
+inline void SafeRelease(T*& ptr) noexcept {
+    if (ptr != nullptr) {
+        ptr->Release();
+        ptr = nullptr;
+    }
+}
+
+[[nodiscard]] uint64_t QueryMonotonicUs() noexcept {
+    static const int64_t kQpf = []() noexcept {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0) ? f.QuadPart : 10'000'000LL;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const uint64_t ticks = static_cast<uint64_t>(now.QuadPart);
+    const uint64_t freq  = static_cast<uint64_t>(kQpf);
+    const uint64_t sec   = ticks / freq;
+    const uint64_t rem   = ticks % freq;
+    return sec * 1'000'000ULL + (rem * 1'000'000ULL) / freq;
+}
+
+// =====================================================================================
+//  2nd-Order IIR Butterworth Biquad Filter (Direct Form II Transposed, double precision)
+// =====================================================================================
+
+class BiquadFilter {
+public:
+    void ConfigureLowPass(double sampleRateHz, double cutoffHz, double q = kButterworthQ) noexcept {
+        const double safeFs = (std::max)(1000.0, sampleRateHz);
+        const double safeFc = std::clamp(cutoffHz, 10.0, safeFs * 0.45);
+        const double w0     = (2.0 * kPi * safeFc) / safeFs;
+        const double cosW0  = std::cos(w0);
+        const double sinW0  = std::sin(w0);
+        const double alpha  = sinW0 / (2.0 * (std::max)(0.1, q));
+
+        const double a0 = 1.0 + alpha;
+        b0_ = ((1.0 - cosW0) * 0.5) / a0;
+        b1_ = (1.0 - cosW0) / a0;
+        b2_ = b0_;
+        a1_ = (-2.0 * cosW0) / a0;
+        a2_ = (1.0 - alpha) / a0;
+    }
+
+    void ConfigureHighPass(double sampleRateHz, double cutoffHz, double q = kButterworthQ) noexcept {
+        const double safeFs = (std::max)(1000.0, sampleRateHz);
+        const double safeFc = std::clamp(cutoffHz, 10.0, safeFs * 0.45);
+        const double w0     = (2.0 * kPi * safeFc) / safeFs;
+        const double cosW0  = std::cos(w0);
+        const double sinW0  = std::sin(w0);
+        const double alpha  = sinW0 / (2.0 * (std::max)(0.1, q));
+
+        const double a0 = 1.0 + alpha;
+        b0_ = ((1.0 + cosW0) * 0.5) / a0;
+        b1_ = (-(1.0 + cosW0)) / a0;
+        b2_ = b0_;
+        a1_ = (-2.0 * cosW0) / a0;
+        a2_ = (1.0 - alpha) / a0;
+    }
+
+    void Reset() noexcept {
+        z1_ = 0.0;
+        z2_ = 0.0;
+    }
+
+    [[nodiscard]] double Process(double x) noexcept {
+        const double y = b0_ * x + z1_;
+        z1_ = b1_ * x - a1_ * y + z2_;
+        z2_ = b2_ * x - a2_ * y;
+        return y;
+    }
+
+private:
+    double b0_{1.0}, b1_{0.0}, b2_{0.0}, a1_{0.0}, a2_{0.0};
+    double z1_{0.0}, z2_{0.0};
+};
+
+// =====================================================================================
+//  4-Band Cascaded Biquad DSP + Persistence State Machine
+// =====================================================================================
+
+class AudioDspPipeline {
+public:
+    struct BandLevelsDbX100 {
+        int32_t dbX100[4]{kSilenceFloorDbX100, kSilenceFloorDbX100, kSilenceFloorDbX100, kSilenceFloorDbX100};
+    };
+
+    void ConfigureSampleRate(uint32_t sampleRateHz) noexcept {
+        const uint32_t sr = (sampleRateHz >= 8000U) ? sampleRateHz : 48000U;
+        if (configuredSampleRate_ == sr) {
+            return;
+        }
+        configuredSampleRate_ = sr;
+        const double fs = static_cast<double>(sr);
+
+        lowStage1_.ConfigureLowPass(fs, kLowCutoffHz);
+        lowStage2_.ConfigureLowPass(fs, kLowCutoffHz);
+
+        midHpStage1_.ConfigureHighPass(fs, kLowCutoffHz);
+        midHpStage2_.ConfigureHighPass(fs, kLowCutoffHz);
+        midLpStage1_.ConfigureLowPass(fs, kHighCutoffHz);
+        midLpStage2_.ConfigureLowPass(fs, kHighCutoffHz);
+
+        highStage1_.ConfigureHighPass(fs, kHighCutoffHz);
+        highStage2_.ConfigureHighPass(fs, kHighCutoffHz);
+
+        ResetFilters();
+    }
+
+    void ResetFilters() noexcept {
+        lowStage1_.Reset();
+        lowStage2_.Reset();
+        midHpStage1_.Reset();
+        midHpStage2_.Reset();
+        midLpStage1_.Reset();
+        midLpStage2_.Reset();
+        highStage1_.Reset();
+        highStage2_.Reset();
+    }
+
+    void ResetPersistence() noexcept {
+        aboveDurationUs_.fill(0ULL);
+        matchedFlags_.fill(0U);
+    }
+
+    [[nodiscard]] BandLevelsDbX100 ProcessMonoBlock(const float* monoSamples, size_t frameCount) noexcept {
+        BandLevelsDbX100 out{};
+        if (monoSamples == nullptr || frameCount == 0U) {
+            return out;
+        }
+        if (configuredSampleRate_ == 0U) {
+            ConfigureSampleRate(48000U);
+        }
+
+        double sumSqFull = 0.0;
+        double sumSqLow  = 0.0;
+        double sumSqMid  = 0.0;
+        double sumSqHigh = 0.0;
+
+        for (size_t i = 0U; i < frameCount; ++i) {
+            const double x = static_cast<double>(monoSamples[i]);
+
+            const double low  = lowStage2_.Process(lowStage1_.Process(x));
+            const double midH = midHpStage2_.Process(midHpStage1_.Process(x));
+            const double mid  = midLpStage2_.Process(midLpStage1_.Process(midH));
+            const double high = highStage2_.Process(highStage1_.Process(x));
+
+            sumSqFull += x * x;
+            sumSqLow  += low * low;
+            sumSqMid  += mid * mid;
+            sumSqHigh += high * high;
+        }
+
+        const double invN = 1.0 / static_cast<double>(frameCount);
+        out.dbX100[0] = RmsSqToDbX100(sumSqFull * invN);
+        out.dbX100[1] = RmsSqToDbX100(sumSqLow  * invN);
+        out.dbX100[2] = RmsSqToDbX100(sumSqMid  * invN);
+        out.dbX100[3] = RmsSqToDbX100(sumSqHigh * invN);
+        return out;
+    }
+
+    [[nodiscard]] BandLevelsDbX100 ProcessSilenceBlock(size_t frameCount) noexcept {
+        BandLevelsDbX100 out{};
+        if (frameCount == 0U) {
+            return out;
+        }
+        if (configuredSampleRate_ == 0U) {
+            ConfigureSampleRate(48000U);
+        }
+
+        double sumSqFull = 0.0;
+        double sumSqLow  = 0.0;
+        double sumSqMid  = 0.0;
+        double sumSqHigh = 0.0;
+
+        for (size_t i = 0U; i < frameCount; ++i) {
+            const double low  = lowStage2_.Process(lowStage1_.Process(0.0));
+            const double midH = midHpStage2_.Process(midHpStage1_.Process(0.0));
+            const double mid  = midLpStage2_.Process(midLpStage1_.Process(midH));
+            const double high = highStage2_.Process(highStage1_.Process(0.0));
+
+            sumSqLow  += low * low;
+            sumSqMid  += mid * mid;
+            sumSqHigh += high * high;
+        }
+
+        const double invN = 1.0 / static_cast<double>(frameCount);
+        out.dbX100[0] = RmsSqToDbX100(sumSqFull * invN);
+        out.dbX100[1] = RmsSqToDbX100(sumSqLow  * invN);
+        out.dbX100[2] = RmsSqToDbX100(sumSqMid  * invN);
+        out.dbX100[3] = RmsSqToDbX100(sumSqHigh * invN);
+        return out;
+    }
+
+    void EvaluateConditions(
+        const mask::runtime::CompiledRuleSnapshot* snap,
+        const BandLevelsDbX100& levels,
+        uint64_t blockDurationUs,
+        bool pausedOrSuppressed,
+        std::array<uint64_t, 4>& outMatchedBits
+    ) noexcept {
+        outMatchedBits.fill(0ULL);
+        if (snap == nullptr || pausedOrSuppressed) {
+            ResetPersistence();
+            return;
+        }
+
+        for (const auto& cond : snap->conditions) {
+            if (cond.kind != mask::rules::ConditionKind::AudioPeak) {
+                continue;
+            }
+            const uint16_t slot = cond.audioSensorSlot;
+            if (slot >= kMaxAudioConditionSlots) {
+                continue;
+            }
+
+            const size_t band = (static_cast<size_t>(cond.audioBand) < 4U)
+                ? static_cast<size_t>(cond.audioBand) : 0U;
+            const int32_t peakDbX100 = levels.dbX100[band];
+            const int32_t threshX100 = static_cast<int32_t>(std::llround(
+                static_cast<double>(cond.audioThresholdDb) * 100.0));
+            const bool above = (peakDbX100 >= threshX100);
+
+            if (!above) {
+                aboveDurationUs_[slot] = 0ULL;
+                matchedFlags_[slot]    = 0U;
+                continue;
+            }
+
+            if (cond.audioPersistenceMs == 0U) {
+                matchedFlags_[slot] = 1U;
+            } else {
+                const uint64_t reqUs = static_cast<uint64_t>(cond.audioPersistenceMs) * 1000ULL;
+                aboveDurationUs_[slot] += blockDurationUs;
+                if (aboveDurationUs_[slot] >= reqUs) {
+                    matchedFlags_[slot] = 1U;
+                }
+            }
+
+            if (matchedFlags_[slot] != 0U) {
+                outMatchedBits[slot >> 6U] |= (1ULL << (slot & 63U));
+            }
+        }
+    }
+
+private:
+    [[nodiscard]] static int32_t RmsSqToDbX100(double meanSq) noexcept {
+        if (!(meanSq > 1.0e-12)) {
+            return kSilenceFloorDbX100;
+        }
+        const double rms = std::sqrt(meanSq);
+        double db        = 20.0 * std::log10(rms);
+        if (!std::isfinite(db) || db < kSilenceFloorDb) {
+            db = kSilenceFloorDb;
+        } else if (db > 6.0) {
+            db = 6.0;
+        }
+        return static_cast<int32_t>(std::llround(db * 100.0));
+    }
+
+    uint32_t configuredSampleRate_{0U};
+
+    BiquadFilter lowStage1_{};
+    BiquadFilter lowStage2_{};
+
+    BiquadFilter midHpStage1_{};
+    BiquadFilter midHpStage2_{};
+    BiquadFilter midLpStage1_{};
+    BiquadFilter midLpStage2_{};
+
+    BiquadFilter highStage1_{};
+    BiquadFilter highStage2_{};
+
+    std::array<uint64_t, kMaxAudioConditionSlots> aboveDurationUs_{};
+    std::array<uint8_t,  kMaxAudioConditionSlots> matchedFlags_{};
+};
+
+// =====================================================================================
+//  Sample Format Conversion (IEEE Float32, PCM 16-bit, PCM 24-bit, PCM 32-bit -> Mono)
+// =====================================================================================
+
+enum class PcmSampleFormat : uint8_t {
+    Unsupported = 0,
+    Float32     = 1,
+    Int16       = 2,
+    Int24       = 3,
+    Int32       = 4
+};
+
+[[nodiscard]] PcmSampleFormat ClassifyWaveFormat(const WAVEFORMATEX* wfx) noexcept {
+    if (wfx == nullptr || wfx->nChannels == 0U || wfx->nSamplesPerSec == 0U) {
+        return PcmSampleFormat::Unsupported;
+    }
+
+    if (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && wfx->wBitsPerSample == 32U) {
+        return PcmSampleFormat::Float32;
+    }
+    if (wfx->wFormatTag == WAVE_FORMAT_PCM) {
+        if (wfx->wBitsPerSample == 16U) return PcmSampleFormat::Int16;
+        if (wfx->wBitsPerSample == 24U) return PcmSampleFormat::Int24;
+        if (wfx->wBitsPerSample == 32U) return PcmSampleFormat::Int32;
+        return PcmSampleFormat::Unsupported;
+    }
+    if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        wfx->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx);
+        if (IsEqualGUID(ext->SubFormat, kSubFormatIeeeFloat) && wfx->wBitsPerSample == 32U) {
+            return PcmSampleFormat::Float32;
+        }
+        if (IsEqualGUID(ext->SubFormat, kSubFormatPcm)) {
+            if (wfx->wBitsPerSample == 16U) return PcmSampleFormat::Int16;
+            if (wfx->wBitsPerSample == 24U) return PcmSampleFormat::Int24;
+            if (wfx->wBitsPerSample == 32U) return PcmSampleFormat::Int32;
+        }
+    }
+    return PcmSampleFormat::Unsupported;
+}
+
+void DownmixFramesToMonoFloat(
+    const uint8_t* rawData,
+    uint32_t frames,
+    uint16_t channels,
+    PcmSampleFormat fmt,
+    std::vector<float>& outMono
+) noexcept {
+    if (rawData == nullptr || frames == 0U || channels == 0U || fmt == PcmSampleFormat::Unsupported) {
+        outMono.clear();
+        return;
+    }
+    outMono.resize(frames);
+    const float invCh = 1.0f / static_cast<float>(channels);
+
+    switch (fmt) {
+        case PcmSampleFormat::Float32: {
+            const auto* src = reinterpret_cast<const float*>(rawData);
+            for (uint32_t f = 0U; f < frames; ++f) {
+                double sum = 0.0;
+                const size_t base = static_cast<size_t>(f) * channels;
+                for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    const float s = src[base + ch];
+                    sum += std::isfinite(s) ? static_cast<double>(s) : 0.0;
+                }
+                outMono[f] = static_cast<float>(sum * static_cast<double>(invCh));
+            }
+            break;
+        }
+
+        case PcmSampleFormat::Int16: {
+            const auto* src = reinterpret_cast<const int16_t*>(rawData);
+            constexpr double kScale16 = 1.0 / 32768.0;
+            for (uint32_t f = 0U; f < frames; ++f) {
+                double sum = 0.0;
+                const size_t base = static_cast<size_t>(f) * channels;
+                for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    sum += static_cast<double>(src[base + ch]) * kScale16;
+                }
+                outMono[f] = static_cast<float>(sum * static_cast<double>(invCh));
+            }
+            break;
+        }
+
+        case PcmSampleFormat::Int24: {
+            constexpr double kScale24 = 1.0 / 8388608.0;
+            for (uint32_t f = 0U; f < frames; ++f) {
+                double sum = 0.0;
+                const size_t base = static_cast<size_t>(f) * channels * 3U;
+                for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    const size_t off = base + static_cast<size_t>(ch) * 3U;
+                    int32_t v = static_cast<int32_t>(rawData[off]) |
+                                (static_cast<int32_t>(rawData[off + 1U]) << 8) |
+                                (static_cast<int32_t>(static_cast<int8_t>(rawData[off + 2U])) << 16);
+                    sum += static_cast<double>(v) * kScale24;
+                }
+                outMono[f] = static_cast<float>(sum * static_cast<double>(invCh));
+            }
+            break;
+        }
+
+        case PcmSampleFormat::Int32: {
+            const auto* src = reinterpret_cast<const int32_t*>(rawData);
+            constexpr double kScale32 = 1.0 / 2147483648.0;
+            for (uint32_t f = 0U; f < frames; ++f) {
+                double sum = 0.0;
+                const size_t base = static_cast<size_t>(f) * channels;
+                for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    sum += static_cast<double>(src[base + ch]) * kScale32;
+                }
+                outMono[f] = static_cast<float>(sum * static_cast<double>(invCh));
+            }
+            break;
+        }
+
+        default:
+            outMono.assign(frames, 0.0f);
+            break;
+    }
+}
+
+// =====================================================================================
+//  WASAPI Loopback Client (Render Endpoint Loopback Capture)
+// =====================================================================================
+
+class WasapiLoopbackCapture {
+public:
+    WasapiLoopbackCapture() noexcept = default;
+    ~WasapiLoopbackCapture() noexcept { Shutdown(); }
+
+    WasapiLoopbackCapture(const WasapiLoopbackCapture&) = delete;
+    WasapiLoopbackCapture& operator=(const WasapiLoopbackCapture&) = delete;
+
+    void Shutdown() noexcept {
+        if (started_ && audioClient_ != nullptr) {
+            (void)audioClient_->Stop();
+        }
+        started_ = false;
+        SafeRelease(captureClient_);
+        SafeRelease(audioClient_);
+        SafeRelease(device_);
+        SafeRelease(enumerator_);
+        sampleRateHz_ = 0U;
+        channels_     = 0U;
+        format_       = PcmSampleFormat::Unsupported;
+    }
+
+    [[nodiscard]] bool IsReady() const noexcept {
+        return started_ && audioClient_ != nullptr && captureClient_ != nullptr;
+    }
+
+    [[nodiscard]] uint32_t SampleRateHz() const noexcept { return sampleRateHz_; }
+    [[nodiscard]] uint16_t Channels() const noexcept { return channels_; }
+    [[nodiscard]] PcmSampleFormat Format() const noexcept { return format_; }
+
+    [[nodiscard]] bool EnsureStarted(uint64_t nowUs) noexcept {
+        if (IsReady()) {
+            return true;
+        }
+        if (nowUs < retryAfterUs_) {
+            return false;
+        }
+
+        Shutdown();
+
+        HRESULT hr = CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator),
+            reinterpret_cast<void**>(&enumerator_)
+        );
+        if (FAILED(hr) || enumerator_ == nullptr) {
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        hr = enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
+        if (FAILED(hr) || device_ == nullptr) {
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        hr = device_->Activate(
+            __uuidof(IAudioClient),
+            CLSCTX_ALL,
+            nullptr,
+            reinterpret_cast<void**>(&audioClient_)
+        );
+        if (FAILED(hr) || audioClient_ == nullptr) {
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        WAVEFORMATEX* pwfx = nullptr;
+        hr = audioClient_->GetMixFormat(&pwfx);
+        if (FAILED(hr) || pwfx == nullptr) {
+            if (pwfx != nullptr) CoTaskMemFree(pwfx);
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        const PcmSampleFormat fmt = ClassifyWaveFormat(pwfx);
+        const uint32_t sr         = pwfx->nSamplesPerSec;
+        const uint16_t ch         = pwfx->nChannels;
+
+        if (fmt == PcmSampleFormat::Unsupported) {
+            CoTaskMemFree(pwfx);
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        // 20 ms buffer in 100-ns units
+        constexpr REFERENCE_TIME kRequestedDuration = 200'000LL;
+        hr = audioClient_->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            kRequestedDuration,
+            0,
+            pwfx,
+            nullptr
+        );
+        CoTaskMemFree(pwfx);
+
+        if (FAILED(hr)) {
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        hr = audioClient_->GetService(
+            __uuidof(IAudioCaptureClient),
+            reinterpret_cast<void**>(&captureClient_)
+        );
+        if (FAILED(hr) || captureClient_ == nullptr) {
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        hr = audioClient_->Start();
+        if (FAILED(hr)) {
+            Shutdown();
+            retryAfterUs_ = nowUs + kWasapiRetryUs;
+            return false;
+        }
+
+        sampleRateHz_ = sr;
+        channels_     = ch;
+        format_       = fmt;
+        started_      = true;
+        return true;
+    }
+
+    enum class DrainStatus : uint8_t {
+        GotAudio      = 0,
+        NoPackets     = 1,
+        DeviceLost    = 2
+    };
+
+    template <typename Callback>
+    [[nodiscard]] DrainStatus DrainPackets(
+        std::vector<float>& scratchMono,
+        Callback&& onBlock
+    ) noexcept {
+        if (!IsReady()) {
+            return DrainStatus::DeviceLost;
+        }
+
+        bool gotAny = false;
+        UINT32 packetFrames = 0U;
+        for (;;) {
+            HRESULT hr = captureClient_->GetNextPacketSize(&packetFrames);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+                hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                FAILED(hr)) {
+                Shutdown();
+                retryAfterUs_ = QueryMonotonicUs() + kWasapiRetryUs;
+                return DrainStatus::DeviceLost;
+            }
+            if (packetFrames == 0U) {
+                break;
+            }
+
+            BYTE* pData        = nullptr;
+            UINT32 numFrames   = 0U;
+            DWORD flags        = 0U;
+            hr = captureClient_->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+                hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                FAILED(hr)) {
+                Shutdown();
+                retryAfterUs_ = QueryMonotonicUs() + kWasapiRetryUs;
+                return DrainStatus::DeviceLost;
+            }
+
+            if (numFrames > 0U) {
+                gotAny = true;
+                const bool isSilent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0U) || (pData == nullptr);
+                if (!isSilent) {
+                    DownmixFramesToMonoFloat(pData, numFrames, channels_, format_, scratchMono);
+                }
+                onBlock(isSilent ? nullptr : scratchMono.data(), numFrames, isSilent);
+            }
+
+            hr = captureClient_->ReleaseBuffer(numFrames);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+                hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                FAILED(hr)) {
+                Shutdown();
+                retryAfterUs_ = QueryMonotonicUs() + kWasapiRetryUs;
+                return DrainStatus::DeviceLost;
+            }
+        }
+
+        return gotAny ? DrainStatus::GotAudio : DrainStatus::NoPackets;
+    }
+
+private:
+    IMMDeviceEnumerator* enumerator_{nullptr};
+    IMMDevice*           device_{nullptr};
+    IAudioClient*        audioClient_{nullptr};
+    IAudioCaptureClient* captureClient_{nullptr};
+    uint32_t             sampleRateHz_{0U};
+    uint16_t             channels_{0U};
+    PcmSampleFormat      format_{PcmSampleFormat::Unsupported};
+    uint64_t             retryAfterUs_{0ULL};
+    bool                 started_{false};
+};
+
+} // namespace
+
+// =====================================================================================
+//  AudioTriggerEngine Lifecycle & Public Control API
+// =====================================================================================
+
+AudioTriggerEngine::AudioTriggerEngine(mask::core::EngineSharedState& sharedState) noexcept
+    : sharedState_(sharedState) {
+    wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
+
+AudioTriggerEngine::~AudioTriggerEngine() noexcept {
+    Stop();
+    if (wakeEvent_ != nullptr) {
+        CloseHandle(wakeEvent_);
+        wakeEvent_ = nullptr;
+    }
+}
+
+void AudioTriggerEngine::Start() {
+    AcquireSRWLockExclusive(&lifecycleLock_);
+    if (workerThread_ != nullptr) {
+        ReleaseSRWLockExclusive(&lifecycleLock_);
+        return;
+    }
+    if (wakeEvent_ == nullptr) {
+        wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    stopRequested_.store(false, std::memory_order_release);
+
+    workerThread_ = CreateThread(
+        nullptr,
+        0,
+        &AudioTriggerEngine::WorkerThreadProc,
+        this,
+        0,
+        nullptr
+    );
+    ReleaseSRWLockExclusive(&lifecycleLock_);
+}
+
+void AudioTriggerEngine::Stop() noexcept {
+    HANDLE threadToJoin = nullptr;
+
+    AcquireSRWLockExclusive(&lifecycleLock_);
+    stopRequested_.store(true, std::memory_order_release);
+    SignalWake();
+    threadToJoin  = workerThread_;
+    workerThread_ = nullptr;
+    ReleaseSRWLockExclusive(&lifecycleLock_);
+
+    if (threadToJoin != nullptr) {
+        WaitForSingleObject(threadToJoin, INFINITE);
+        CloseHandle(threadToJoin);
+    }
+}
+
+void AudioTriggerEngine::SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holder) noexcept {
+    snapshotHolder_.store(holder, std::memory_order_release);
+    SignalWake();
+}
+
+void AudioTriggerEngine::NotifySnapshotUpdated() noexcept {
+    SignalWake();
+}
+
+void AudioTriggerEngine::SetPreviewActive(bool active) noexcept {
+    previewActive_.store(active, std::memory_order_release);
+    SignalWake();
+}
+
+void AudioTriggerEngine::ResetState() noexcept {
+    resetRequested_.store(true, std::memory_order_release);
+    SignalWake();
+}
+
+AudioMeterSnapshot AudioTriggerEngine::GetMeterSnapshot() const noexcept {
+    AudioMeterSnapshot local{};
+    uint64_t seq0 = 0ULL;
+    uint64_t seq1 = 0ULL;
+    do {
+        seq0 = meterSeq_.load(std::memory_order_acquire);
+        if ((seq0 & 1ULL) != 0ULL) {
+            _mm_pause();
+            continue;
+        }
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        local = meterSnapshot_;
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        seq1 = meterSeq_.load(std::memory_order_acquire);
+    } while (seq0 != seq1);
+    return local;
+}
+
+bool AudioTriggerEngine::IsAudioConditionMatched(
+    uint64_t snapshotGen,
+    uint16_t audioSensorSlot
+) const noexcept {
+    if (snapshotGen == 0ULL ||
+        audioSensorSlot >= kMaxAudioConditionSlots ||
+        matchedGen_.load(std::memory_order_acquire) != snapshotGen) {
+        return false;
+    }
+    const uint64_t bits = matchedBits_[audioSensorSlot >> 6U].load(std::memory_order_acquire);
+    return ((bits >> (audioSensorSlot & 63U)) & 1ULL) != 0ULL;
+}
+
+void AudioTriggerEngine::SignalWake() noexcept {
+    if (wakeEvent_ != nullptr) {
+        SetEvent(wakeEvent_);
+    }
+}
+
+void AudioTriggerEngine::PublishMeterSnapshot(const AudioMeterSnapshot& snap) noexcept {
+    const uint64_t seq = meterSeq_.load(std::memory_order_relaxed);
+    meterSeq_.store(seq + 1ULL, std::memory_order_release);
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    meterSnapshot_ = snap;
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    meterSeq_.store(seq + 2ULL, std::memory_order_release);
+}
+
+void AudioTriggerEngine::PublishMatchedBits(
+    uint64_t snapshotGen,
+    const std::array<uint64_t, 4>& bits
+) noexcept {
+    for (size_t w = 0U; w < 4U; ++w) {
+        matchedBits_[w].store(bits[w], std::memory_order_release);
+    }
+    matchedGen_.store(snapshotGen, std::memory_order_release);
+}
+
+void AudioTriggerEngine::ClearPublishedAudioState() noexcept {
+    for (auto& peak : sharedState_.audioPeakDbX100) {
+        peak.store(kSilenceFloorDbX100, std::memory_order_release);
+    }
+    for (auto& w : matchedBits_) {
+        w.store(0ULL, std::memory_order_release);
+    }
+    matchedGen_.store(0ULL, std::memory_order_release);
+    PublishMeterSnapshot(AudioMeterSnapshot{});
+}
+
+DWORD WINAPI AudioTriggerEngine::WorkerThreadProc(LPVOID param) noexcept {
+    auto* self = static_cast<AudioTriggerEngine*>(param);
+    if (self != nullptr) {
+        self->WorkerLoop();
+    }
+    return 0;
+}
+
+// =====================================================================================
+//  Worker Thread Loop (COINIT_MULTITHREADED + WASAPI Loopback + 0% CPU Idle Park)
+// =====================================================================================
+
+void AudioTriggerEngine::WorkerLoop() noexcept {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInited = SUCCEEDED(comHr);
+
+    {
+        WasapiLoopbackCapture loopback{};
+        auto dspPtr = std::make_unique<AudioDspPipeline>();
+        if (!dspPtr) {
+            if (comInited) {
+                CoUninitialize();
+            }
+            return;
+        }
+        auto& dsp = *dspPtr;
+
+        std::vector<float> scratchMono{};
+        scratchMono.reserve(4096U);
+
+        mask::runtime::CompiledSnapshotHolder* observedHolder = nullptr;
+        std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> localSnapshot{};
+        uint64_t observedSnapshotGen = 0ULL;
+
+        std::array<uint64_t, 4> prevPublishedMatched{};
+        bool hasPublishedMatched = false;
+        uint64_t lastPacketUs    = 0ULL;
+        AudioDspPipeline::BandLevelsDbX100 latestLevels{};
+
+        while (!stopRequested_.load(std::memory_order_acquire)) {
+            mask::runtime::CompiledSnapshotHolder* holder = snapshotHolder_.load(std::memory_order_acquire);
+            if (holder != observedHolder) {
+                observedHolder      = holder;
+                observedSnapshotGen = 0ULL;
+                localSnapshot.reset();
+                dsp.ResetPersistence();
+                prevPublishedMatched.fill(0ULL);
+                hasPublishedMatched = false;
+            }
+            if (holder != nullptr) {
+                const uint64_t pubGen = holder->PublishedGeneration();
+                if (pubGen != observedSnapshotGen) {
+                    localSnapshot       = holder->AcquireSnapshot();
+                    observedSnapshotGen = (localSnapshot != nullptr) ? localSnapshot->generation : pubGen;
+                    dsp.ResetPersistence();
+                    prevPublishedMatched.fill(0ULL);
+                    hasPublishedMatched = false;
+                }
+            }
+
+            if (resetRequested_.exchange(false, std::memory_order_acq_rel)) {
+                dsp.ResetFilters();
+                dsp.ResetPersistence();
+                latestLevels = AudioDspPipeline::BandLevelsDbX100{};
+                ClearPublishedAudioState();
+                prevPublishedMatched.fill(0ULL);
+                hasPublishedMatched = false;
+            }
+
+            const bool previewOn  = previewActive_.load(std::memory_order_acquire);
+            const bool paused     = sharedState_.automationPaused.load(std::memory_order_acquire) ||
+                                    !sharedState_.engineRunning.load(std::memory_order_acquire);
+            const bool suppressed = sharedState_.suppressTriggers.load(std::memory_order_acquire);
+
+            bool anyAudioPeakEnabled = false;
+            if (localSnapshot != nullptr) {
+                for (const auto& cond : localSnapshot->conditions) {
+                    if (cond.kind == mask::rules::ConditionKind::AudioPeak) {
+                        anyAudioPeakEnabled = true;
+                        break;
+                    }
+                }
+            }
+
+            // Completely park at 0% CPU whenever zero AudioPeak conditions exist AND preview is off
+            if ((!anyAudioPeakEnabled && !previewOn) || (paused && !previewOn)) {
+                loopback.Shutdown();
+                dsp.ResetFilters();
+                dsp.ResetPersistence();
+                latestLevels = AudioDspPipeline::BandLevelsDbX100{};
+                ClearPublishedAudioState();
+                prevPublishedMatched.fill(0ULL);
+                hasPublishedMatched = false;
+                lastPacketUs        = 0ULL;
+                WaitForSingleObject(wakeEvent_, INFINITE);
+                continue;
+            }
+
+            const uint64_t nowUs = QueryMonotonicUs();
+            if (!loopback.EnsureStarted(nowUs)) {
+                ClearPublishedAudioState();
+                WaitForSingleObject(wakeEvent_, 200U);
+                continue;
+            }
+
+            dsp.ConfigureSampleRate(loopback.SampleRateHz());
+            const uint64_t tStartUs = QueryMonotonicUs();
+            bool processedBlock = false;
+            std::array<uint64_t, 4> matchedBits{};
+
+            const auto status = loopback.DrainPackets(
+                scratchMono,
+                [&](const float* monoData, uint32_t frames, bool isSilent) noexcept {
+                    processedBlock = true;
+                    lastPacketUs   = QueryMonotonicUs();
+
+                    latestLevels = isSilent
+                        ? dsp.ProcessSilenceBlock(frames)
+                        : dsp.ProcessMonoBlock(monoData, frames);
+
+                    for (size_t b = 0U; b < 4U; ++b) {
+                        sharedState_.audioPeakDbX100[b].store(latestLevels.dbX100[b], std::memory_order_release);
+                    }
+
+                    const uint64_t durUs = (static_cast<uint64_t>(frames) * 1'000'000ULL) /
+                                           (std::max<uint32_t>)(1U, loopback.SampleRateHz());
+                    dsp.EvaluateConditions(
+                        localSnapshot.get(),
+                        latestLevels,
+                        durUs,
+                        paused || suppressed,
+                        matchedBits
+                    );
+                }
+            );
+
+            if (status == WasapiLoopbackCapture::DrainStatus::DeviceLost) {
+                ClearPublishedAudioState();
+                WaitForSingleObject(wakeEvent_, 100U);
+                continue;
+            }
+
+            if (!processedBlock) {
+                if (lastPacketUs == 0ULL) {
+                    lastPacketUs = nowUs;
+                } else if ((nowUs - lastPacketUs) >= kSilentDecayUs) {
+                    const uint32_t sr         = (std::max<uint32_t>)(8000U, loopback.SampleRateHz());
+                    const size_t silentFrames = static_cast<size_t>(sr / 100U); // 10ms silent flush
+                    latestLevels              = dsp.ProcessSilenceBlock(silentFrames);
+                    for (size_t b = 0U; b < 4U; ++b) {
+                        sharedState_.audioPeakDbX100[b].store(latestLevels.dbX100[b], std::memory_order_release);
+                    }
+                    dsp.EvaluateConditions(
+                        localSnapshot.get(),
+                        latestLevels,
+                        10'000ULL,
+                        paused || suppressed,
+                        matchedBits
+                    );
+                    processedBlock = true;
+                    lastPacketUs   = nowUs;
+                }
+            }
+
+            if (processedBlock) {
+                const uint64_t gen = (localSnapshot != nullptr) ? localSnapshot->generation : 0ULL;
+                const bool changed = !hasPublishedMatched || (matchedBits != prevPublishedMatched);
+                PublishMatchedBits(gen, matchedBits);
+                if (changed) {
+                    prevPublishedMatched = matchedBits;
+                    hasPublishedMatched  = true;
+                    mask::input::WakeEngine();
+                } else if (anyAudioPeakEnabled && !paused && !suppressed) {
+                    // Wake engine if any band crosses a rule's threshold even before persistence finishes
+                    for (const auto& cond : localSnapshot->conditions) {
+                        if (cond.kind != mask::rules::ConditionKind::AudioPeak) continue;
+                        const size_t b = (static_cast<size_t>(cond.audioBand) < 4U)
+                            ? static_cast<size_t>(cond.audioBand) : 0U;
+                        const int32_t thX100 = static_cast<int32_t>(
+                            std::llround(static_cast<double>(cond.audioThresholdDb) * 100.0));
+                        if (latestLevels.dbX100[b] >= thX100) {
+                            mask::input::WakeEngine();
+                            break;
+                        }
+                    }
+                }
+
+                if (previewOn) {
+                    const uint64_t elapsedUs = QueryMonotonicUs() - tStartUs;
+                    AudioMeterSnapshot meter{};
+                    for (size_t b = 0U; b < 4U; ++b) {
+                        meter.bandDbX100[b]           = latestLevels.dbX100[b];
+                        meter.matchedConditionBits[b] = matchedBits[b];
+                    }
+                    meter.snapshotGen   = gen;
+                    meter.sampleRateHz  = loopback.SampleRateHz();
+                    meter.channels      = loopback.Channels();
+                    meter.lastBlockUs   = static_cast<uint32_t>((std::min<uint64_t>)(999'999ULL, elapsedUs));
+                    meter.usingLoopback = true;
+                    meter.active        = true;
+                    PublishMeterSnapshot(meter);
+                }
+            }
+
+            WaitForSingleObject(wakeEvent_, 10U);
+        }
+
+        loopback.Shutdown();
+        ClearPublishedAudioState();
+    }
+
+    if (comInited) {
+        CoUninitialize();
+    }
+}
+
+// =====================================================================================
+//  Deterministic Offline DSP + Persistence Self-Test
+// =====================================================================================
+
+bool AudioTriggerEngine::RunAudioTriggerSelfTest() noexcept {
+    using namespace mask::rules;
+    using namespace mask::runtime;
+    using namespace mask::core;
+
+    constexpr uint32_t kSampleRate = 48000U;
+    constexpr size_t   kBlockFrames = 480U; // 10 ms at 48 kHz (exact integer periods for 100 Hz, 1 kHz, 8 kHz)
+    constexpr uint64_t kBlockDurUs  = 10'000ULL;
+
+    auto genSineBlock = [](
+        std::vector<float>& outMono,
+        double freqHz,
+        double targetRmsDb,
+        size_t frames,
+        uint32_t sr,
+        size_t sampleOffset
+    ) {
+        outMono.resize(frames);
+        const double rmsAmp  = std::pow(10.0, targetRmsDb / 20.0);
+        const double peakAmp = rmsAmp * 1.4142135623730951; // sqrt(2)
+        const double w       = (2.0 * kPi * freqHz) / static_cast<double>(sr);
+        for (size_t i = 0U; i < frames; ++i) {
+            outMono[i] = static_cast<float>(peakAmp * std::sin(w * static_cast<double>(sampleOffset + i)));
+        }
+    };
+
+    auto sharedPtr = std::make_unique<EngineSharedState>();
+    auto dspPtr    = std::make_unique<AudioDspPipeline>();
+    if (!sharedPtr || !dspPtr) {
+        return false;
+    }
+    auto& shared = *sharedPtr;
+    auto& dsp    = *dspPtr;
+    dsp.ConfigureSampleRate(kSampleRate);
+
+    // Build compiled snapshot with 4 AudioPeak conditions:
+    //  slot 0: Low (<250 Hz),  thresh = -12.0 dB, persistence = 30 ms
+    //  slot 1: Mid (250-4k),   thresh = -12.0 dB, persistence = 20 ms
+    //  slot 2: High (>4k Hz),  thresh = -12.0 dB, persistence = 0 ms
+    //  slot 3: Full,           thresh = -10.0 dB, persistence = 30 ms
+    RuleProfile prof{};
+    prof.EnsureBaseLayer();
+
+    auto makeAudioRule = [](AudioBand band, float threshDb, uint32_t persistMs) {
+        RuleChain r = CreateRuleFromTemplate(TemplateKind::BlankChain);
+        r.enabled = true;
+        r.trigger.type = TriggerType::AlwaysActive;
+        r.trigger.mode = TriggerMode::AlwaysActive;
+        ConditionNode c{};
+        c.kind = ConditionKind::AudioPeak;
+        c.audioPeak.band = band;
+        c.audioPeak.thresholdDb = threshDb;
+        c.audioPeak.persistenceMs = persistMs;
+        r.conditions.nodes.push_back(c);
+        return r;
+    };
+
+    prof.rules = {
+        makeAudioRule(AudioBand::Low,  -12.0f, 30U),
+        makeAudioRule(AudioBand::Mid,  -12.0f, 20U),
+        makeAudioRule(AudioBand::High, -12.0f, 0U),
+        makeAudioRule(AudioBand::Full, -10.0f, 30U)
+    };
+
+    const auto snap = RuleCompiler::Compile(prof, 77ULL);
+    if (!snap || snap->conditions.size() != 4U) {
+        return false;
+    }
+
+    std::vector<float> mono{};
+    std::array<uint64_t, 4> matchedBits{};
+
+    // 1. Silence test: must read -9600 (-96.00 dBFS) across all 4 bands & trigger nothing
+    {
+        mono.assign(kBlockFrames, 0.0f);
+        const auto lvl = dsp.ProcessMonoBlock(mono.data(), mono.size());
+        for (int b = 0; b < 4; ++b) {
+            if (lvl.dbX100[b] != kSilenceFloorDbX100) {
+                return false;
+            }
+            shared.audioPeakDbX100[b].store(lvl.dbX100[b], std::memory_order_release);
+        }
+        dsp.EvaluateConditions(snap.get(), lvl, kBlockDurUs, false, matchedBits);
+        if (matchedBits[0] != 0ULL) {
+            return false;
+        }
+    }
+
+    // 2. Low 100 Hz bass spike (-6.00 dBFS RMS) across 3 blocks (30 ms total) -> tests persistenceMs=30 & Low isolation
+    {
+        dsp.ResetFilters();
+        dsp.ResetPersistence();
+        AudioDspPipeline::BandLevelsDbX100 steadyLvl{};
+        for (size_t blk = 0U; blk < 3U; ++blk) {
+            genSineBlock(mono, 100.0, -6.0, kBlockFrames, kSampleRate, blk * kBlockFrames);
+            steadyLvl = dsp.ProcessMonoBlock(mono.data(), mono.size());
+            dsp.EvaluateConditions(snap.get(), steadyLvl, kBlockDurUs, false, matchedBits);
+
+            if (blk < 2U) {
+                // Before 30 ms -> Low (slot 0) and Full (slot 3) MUST NOT have matched yet!
+                if ((matchedBits[0] & ((1ULL << 0U) | (1ULL << 3U))) != 0ULL) {
+                    return false;
+                }
+            }
+        }
+
+        // After 30 ms: slot 0 (Low) & slot 3 (Full) MUST match; slot 1 (Mid) & slot 2 (High) MUST NOT!
+        if ((matchedBits[0] & (1ULL << 0U)) == 0ULL ||
+            (matchedBits[0] & (1ULL << 3U)) == 0ULL ||
+            (matchedBits[0] & (1ULL << 1U)) != 0ULL ||
+            (matchedBits[0] & (1ULL << 2U)) != 0ULL) {
+            return false;
+        }
+        // Verify exact dBFS levels & isolation: Full ~ -600, Low ~ -610, Mid < -3000, High < -7000
+        if (steadyLvl.dbX100[0] < -650 || steadyLvl.dbX100[0] > -550 ||
+            steadyLvl.dbX100[1] < -700 || steadyLvl.dbX100[1] > -550 ||
+            steadyLvl.dbX100[2] > -3000 ||
+            steadyLvl.dbX100[3] > -7000) {
+            return false;
+        }
+        for (size_t b = 0U; b < 4U; ++b) {
+            shared.audioPeakDbX100[b].store(steadyLvl.dbX100[b], std::memory_order_release);
+        }
+        if (shared.audioPeakDbX100[1].load(std::memory_order_acquire) != steadyLvl.dbX100[1]) {
+            return false;
+        }
+    }
+
+    // 3. Silence drop + Persistence gating interruption check (loud 10ms -> silence 10ms -> loud 10ms -> MUST NOT match)
+    {
+        genSineBlock(mono, 100.0, -6.0, kBlockFrames, kSampleRate, 0U);
+        (void)dsp.ProcessMonoBlock(mono.data(), mono.size());
+
+        mono.assign(kBlockFrames, 0.0f);
+        auto silLvl = dsp.ProcessMonoBlock(mono.data(), mono.size());
+        dsp.EvaluateConditions(snap.get(), silLvl, kBlockDurUs, false, matchedBits);
+        if (matchedBits[0] != 0ULL) {
+            return false;
+        }
+
+        // One 10ms 100Hz block -> not enough for 30ms
+        genSineBlock(mono, 100.0, -6.0, kBlockFrames, kSampleRate, 0U);
+        auto l1 = dsp.ProcessMonoBlock(mono.data(), mono.size());
+        dsp.EvaluateConditions(snap.get(), l1, kBlockDurUs, false, matchedBits);
+        if ((matchedBits[0] & (1ULL << 0U)) != 0ULL) {
+            return false;
+        }
+
+        // Interrupted by 10ms silence -> persistence resets
+        mono.assign(kBlockFrames, 0.0f);
+        auto lSil = dsp.ProcessMonoBlock(mono.data(), mono.size());
+        dsp.EvaluateConditions(snap.get(), lSil, kBlockDurUs, false, matchedBits);
+
+        // Two more 10ms blocks (only 20ms continuous) -> STILL must not match slot 0 (needs 30ms continuous)
+        for (size_t blk = 0U; blk < 2U; ++blk) {
+            genSineBlock(mono, 100.0, -6.0, kBlockFrames, kSampleRate, blk * kBlockFrames);
+            auto l2 = dsp.ProcessMonoBlock(mono.data(), mono.size());
+            dsp.EvaluateConditions(snap.get(), l2, kBlockDurUs, false, matchedBits);
+            if ((matchedBits[0] & (1ULL << 0U)) != 0ULL) {
+                return false;
+            }
+        }
+    }
+
+    // 4. Mid 1 kHz burst (-6.00 dBFS RMS) -> isolates Mid, rejects Low & High
+    {
+        dsp.ResetFilters();
+        dsp.ResetPersistence();
+        AudioDspPipeline::BandLevelsDbX100 steadyLvl{};
+        for (size_t blk = 0U; blk < 3U; ++blk) {
+            genSineBlock(mono, 1000.0, -6.0, kBlockFrames, kSampleRate, blk * kBlockFrames);
+            steadyLvl = dsp.ProcessMonoBlock(mono.data(), mono.size());
+            dsp.EvaluateConditions(snap.get(), steadyLvl, kBlockDurUs, false, matchedBits);
+        }
+        if ((matchedBits[0] & (1ULL << 1U)) == 0ULL || // Mid (persistence 20ms) matched
+            (matchedBits[0] & (1ULL << 0U)) != 0ULL || // Low rejected
+            (matchedBits[0] & (1ULL << 2U)) != 0ULL) { // High rejected
+            return false;
+        }
+        if (steadyLvl.dbX100[2] < -650 || steadyLvl.dbX100[2] > -550 ||
+            steadyLvl.dbX100[1] > -4000 ||
+            steadyLvl.dbX100[3] > -4000) {
+            return false;
+        }
+    }
+
+    // 5. High 8 kHz burst (-6.00 dBFS RMS) + 16-bit PCM stereo downmix verification -> isolates High
+    {
+        dsp.ResetFilters();
+        dsp.ResetPersistence();
+
+        std::vector<int16_t> stereoPcm16(kBlockFrames * 2U);
+        const double rmsAmp  = std::pow(10.0, -6.0 / 20.0);
+        const double peakAmp = rmsAmp * 1.4142135623730951;
+        const double w       = (2.0 * kPi * 8000.0) / static_cast<double>(kSampleRate);
+
+        AudioDspPipeline::BandLevelsDbX100 steadyLvl{};
+        for (size_t blk = 0U; blk < 3U; ++blk) {
+            for (size_t i = 0U; i < kBlockFrames; ++i) {
+                const double s   = peakAmp * std::sin(w * static_cast<double>(blk * kBlockFrames + i));
+                const int16_t q  = static_cast<int16_t>(std::llround(std::clamp(s, -1.0, 1.0) * 32767.0));
+                stereoPcm16[i * 2U]      = q;
+                stereoPcm16[i * 2U + 1U] = q;
+            }
+            DownmixFramesToMonoFloat(
+                reinterpret_cast<const uint8_t*>(stereoPcm16.data()),
+                static_cast<uint32_t>(kBlockFrames),
+                2U,
+                PcmSampleFormat::Int16,
+                mono
+            );
+            steadyLvl = dsp.ProcessMonoBlock(mono.data(), mono.size());
+            dsp.EvaluateConditions(snap.get(), steadyLvl, kBlockDurUs, false, matchedBits);
+        }
+        if ((matchedBits[0] & (1ULL << 2U)) == 0ULL || // High (persistence 0ms) matched
+            (matchedBits[0] & (1ULL << 0U)) != 0ULL || // Low rejected
+            (matchedBits[0] & (1ULL << 1U)) != 0ULL) { // Mid rejected
+            return false;
+        }
+        if (steadyLvl.dbX100[3] < -700 || steadyLvl.dbX100[3] > -550 ||
+            steadyLvl.dbX100[1] > -7000 ||
+            steadyLvl.dbX100[2] > -2400) {
+            return false;
+        }
+    }
+
+    // 6. Idle Start/Stop zero-CPU park sanity check
+    {
+        auto engine = std::make_unique<AudioTriggerEngine>(shared);
+        if (!engine) return false;
+        CompiledSnapshotHolder holder{};
+        RuleProfile emptyProf{};
+        emptyProf.EnsureBaseLayer();
+        holder.PublishSnapshot(RuleCompiler::Compile(emptyProf, 1ULL), &shared);
+        engine->SetSnapshotHolder(&holder);
+        engine->Start();
+        Sleep(15);
+        const auto meter = engine->GetMeterSnapshot();
+        engine->Stop();
+        if (meter.active) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace mask::triggers

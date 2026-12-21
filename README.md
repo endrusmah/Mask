@@ -1,54 +1,76 @@
 # Mask
 
-**Mask** is a deterministic, hardware-accelerated Windows C++23 input automation, complex workflow sequencing, multi-device remapping, and screen-color trigger suite powered by **Microsoft GameInput**, **Direct3D 11 / Direct2D 1.1 / DirectWrite**, and **HIDMaestro v2.1.0**.
+**Mask** is a deterministic, hardware-accelerated Windows x64 C++23 input automation, composable Rule Chain orchestration, multi-device/layer remapping, perceptual vision & audio sensing, and virtual HID suite powered by **Microsoft GameInput**, **Direct3D 11 / Direct2D 1.1 / DirectWrite**, and **HIDMaestro v2.1.0** UMDF2 virtual hardware — with **zero `.NET` / CoreCLR (`hostfxr` / `mscoree` / `coreclr`) on the hot path**.
 
 ---
 
-## Measured Performance (`--bench` & `--self-test`)
+## Measured Native C++23 UMDF2 Performance (`--bench` & `--self-test`)
 
-Measured on Windows x64 Release (`MaskEngine.exe --bench` and `MaskEngine.exe --self-test`, `3.2938 GHz` calibrated TSC, **AVX2 + BMI2** fast path):
+Windows x64 Release medians from nine alternating runs of the previous engine with the new timing harness and the optimized build. Run `.\build\Release\MaskEngine.exe --bench` without elevation to measure loopback. The desktop benchmark samples the first monitor near its center and retains only timings. With elevation and a working driver, the benchmark can send live mouse clicks.
 
-- **Input-to-Output Latency** (`500` samples, physical trigger -> `EngineThreadMain` -> `outputBatchQueue` -> MMCSS `"Pro Audio"` `OutputThreadMain` -> CoreCLR `HMBridge_SubmitBatch` dry-run pipeline):
-  - **`p50`**: `~4.4 us` (`4.39–4.50 us` across verified runs)
-  - **`p99`**: `9.75–12.57 us`
-  - **`max`**: `11.82–25.38 us`
-- **Sustained Batched Output Throughput** (`10,000` clicks / `20,000` HID reports across `2,850–3,520` batches):
-  - **Elapsed**: `~0.62 ms` (`0.615–0.634 ms`)
-  - **Sustained Click Rate**: **`15.8M–16.3M clicks/sec`** (`15,774,140–16,270,401 clicks/sec`)
-  - **HID Report Rate**: **`31.5M–32.5M HID reports/sec`** (`31,548,279–32,540,802 reports/sec`)
-  - *Note:* In un-elevated runs, `--bench` uses `[CoreCLR HMBridge_SubmitBatch Dry-Run Pipeline]` to benchmark the full C++ engine, lock-free `SPSCQueue`, MMCSS `"Pro Audio"` output worker, and `.NET 10` `[UnmanagedCallersOnly]` batch marshaling path without USB/IP driver I/O. Running `MaskEngine.exe --bench` as **Administrator** switches to `[Live HIDMaestro UMDF2 Hardware]` and also exercises the physical UMDF2 virtual USB pipes (`logitech-g502-hero` and `keychron-q6`).
-- **Timer Precision & Pixel Trigger ROI (`--self-test`)**:
-  - **Timing error**: `p50: 9 ns` | `p99 / max: 29 ns` (`20/20 < 100 ns` on clean run; up to `9106 ns` on OS scheduler outlier runs)
-  - **Trigger logic (`15x15` ROI analysis)**: `1.02–1.04 us/frame` (`PASS`)
+| Test | Previous | Optimized |
+| --- | ---: | ---: |
+| RGB AnyPixel 1�1 | 32.12 ns | 11.77 ns |
+| RGB AnyPixel 7�7 | 373.61 ns | 32.12 ns |
+| RGB AnyPixel 15�15 | 1,544.73 ns | 67.83 ns |
+| RGB AnyPixel 31�31 | 6,441.04 ns | 206.97 ns |
+| Published match, two coordinator ticks and output per click | 751.31 ns | 758.95 ns |
+| RepeatOutput per click | 832.53 ns | 837.66 ns |
+| Loop tap per click | 818.42 ns | 822.04 ns |
+| Key input to submission, p50 | 5.65 �s | 4.84 �s |
+| Key input to submission, p99 | 17.72 �s | 17.02 �s |
+| Output hub clicks/s | 1,133,424 | 1,186,973 |
+
+The RGB tests alternate misses with a match on the last pixel of a prepared patch. They exclude screen capture. DXGI duplication returned access denied here. The GDI fallback measured 6.98 ms for a single pixel. Four nearby targets on the same monitor took 27.72 ms separately and 7.02 ms grouped. Other GPUs, displays and desktop sessions can give different results.
+
+**Continuous screen taps.** MaxPrecision can recheck a persistent single screen condition without waiting for the 500 �s poll when an eligible atomic tap has zero hold, release and cooldown, and concurrency permits repetition. It took 1.38 �s per click in the 256-click held-match loopback test. This measures repeated action on one sustained match. New visual information still depends on capture cadence. MaxPrecision increases CPU usage. Existing timing settings stay in effect, including the Screen Trigger template's 15 ms hold and 20 ms cooldown. Keep a nonzero hold when the receiving application polls button state.
+
+All nine optimized runs completed 20,000 RepeatOutput clicks and 20,000 loop taps each with exact submission counts. The separate polling receiver verified 180,000 of 180,000 shared-memory reports, including identical payloads and sequence wrap. These tests cannot establish live device delivery or application registration.
+
+Each wire frame carries the existing 32-bit sequence. Mask pairs it with a local 64-bit tag for diagnostics. Tags cannot control Windows message coalescing. The transport waits for the previous delivery on ACK-capable live devices, including direct and batched output. A stalled fast handoff gets one extra wake without resending the payload. After the default 8 ms ACK budget, writes continue so releases can proceed. Check `NativeHidTelemetry::ackTimeouts` for potential losses. The live benchmark requires mouse ACK support, checks the final release and fails on timeouts. MaxPrecision spends additional CPU polling briefly after activity.
+
+**25 / 25 self-tests passed** (`--self-test`), covering calibrated TSC precision & jitter, `NativeHidTransport` seqlock & wire layouts, AVX2/SSE2 SIMD equivalence (`Deadline Scan + SAD 16x16/32x32`), Schema v3 `MacroRuntime`, `PixelTriggerEngine`, `AudioTriggerEngine`, `RemapEngine`, `GamepadEngine`, `MacroRecorder`, `AppSwitcher`, `RadialOverlay`, `ComplexSequenceEngine`, `Watchdog`, and all v1/v2/v3 `.bin` & JSON migrations.
 
 ---
 
-## Features
+## Subsystems & Features
 
-- **Autoclicker Studio (`Auto` / badge `A`)** *(replaces the legacy Macro tab)*
-  - Click-to-bind keyboard triggers/outputs and mouse buttons (`L/R/M/X1/X2`, plus quick mouse and scroll wheel presets).
-  - Three dedicated trigger modes: **Hold** (`HoldToLoop`), **Toggle** (`InfiniteToggleLoop`), and **Burst** (`RepeatNTimes` with configurable `Repeats`).
-  - Editable **CPS**, **Hold (ms)**, **Release (ms)**, **Duty cycle** slider, optional per-click pointer delta (`Move pointer` X/Y), optional timing jitter (**Exact**, **`±5%`**, **`±10%`**, **`±20%`**, **`±35%`**), and glowing **Signal view** pulse oscilloscope.
-  - **Unrestricted CPS & ms values:** Allows arbitrary rates and pulse widths—including `0 ms` and `<0.05 ms`—with zero artificial floor clamping, paired with a built-in amber **stability warning banner** whenever `CPS > 1,000` or `Hold/Release < 0.05 ms` (or `0 ms`).
-  - Sub-microsecond `__rdtscp()` + High-Resolution Waitable Timer scheduling with isolated **AVX2 + BMI2** deadline scanning (`src/macro_runtime_avx2.cpp`) and automatic **SSE2** fallback.
-- **Screen-Color Trigger Bot (`Trigger` / `Trig`, badge `T`)**
-  - Pure Ring-3 DXGI Desktop Duplication (`32x32` staging surface) with cached `32x32` GDI `DIBSection` fallback — zero process memory reading and zero DLL injection.
-  - Clean **Color Match** (`MatchColor`) and **Color Change** (`ColorChanged`) modes with selectable match rules (**Any Pixel** / **Zone Average**).
-  - Plain-English studio featuring a `15x15` live color loupe comparing *"Seeing now"* vs *"Target color"*, one-click **Pick color & spot** global eyedropper, **Screen center** lock, 6 quick color presets, single **Color leeway** tolerance slider, sample radius, `Always Active` / `While Key Held` / `Toggle Key` arming, `Click Key` / `Hold Key` / `Run Clicker` / `Run Sequence` actions, Delay/Hold/Cooldown (`ms`), and multi-monitor selection (up to 8 screens).
-- **Complex Sequence Builder (`Sequence` / `Seq`, badge `S`)**
-  - Two-column workflow studio supporting up to **16 sequences × 128 steps** and **8-level nested loops** (`LoopStart` / `LoopEnd`).
-  - Supports **conditional branching (`If check` / `Else` / `End if`)** over `KeyHeld`, `ColorMatches`, `LayerIs`, `UnlockStateIs`, `MacroActive`, and `RandomChance` (with negation), alongside key/mouse actions, coordinates, scrolling, `Wait`, `Wait for color`, `Open app` (`LaunchProgram`), `Run command` (`RunCommand`), `Switch layer`, and `Toggle clicker` (`ToggleMacro`) with optional timing jitter and `RunOnce` / `ToggleLoop` / `WhileHeld` triggers.
-  - **JSON Profile Import/Export** (`Export JSON` / `Import JSON` in `Settings -> Hardware & Profiles`) with an **automatic user confirmation prompt** (`MessageBoxW` trust gate and amber untrusted-import badge) before executing `LaunchProgram` or `RunCommand` steps loaded from imported JSON profiles.
-- **Multi-Device & Multi-Monitor Remapping (`Remap` / `Map`, badge `R`)**
-  - Up to **32 rules across 4 layers** (`Default` + 3 switchable layers) with unlock policy gating, multi-monitor cursor warping (`WarpToMonitor`), and **Raw Input hardware enumeration** (`GetRawInputDeviceList` correlated with GameInput `APP_LOCAL_DEVICE_ID`).
-  - Unified hook-driven **`RemapHookPipeline`** (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) installed on demand only when active rules require interception or suppression, paired with per-VK **virtual echo tokens** so synthetic HIDMaestro outputs pass through without triggering remap loops.
-- **Cosmic Blue/Black D3D11 + Direct2D 1.1 UI**
-  - Native **Direct3D 11 + DXGI Flip-Model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) + Direct2D 1.1 + DirectWrite** glassmorphic UI with an embedded HLSL **Cosmic Nebula & Starfield** shader, spring animations (`Full` / `Reduced` / `Off`), 5 cosmic palettes (`Cosmic Cyan`, `Deep Sapphire`, `Ice Starlight`, `Nebula Violet`, `Aurora Teal`), 5-tab Settings overlay, 3 atomic profile banks, and system tray minimization (`--minimized`).
-  - **Focused-only GPU animations** (`0%` background idle CPU when unfocused or minimized), **`TrimGpu()`** (`IDXGIDevice3::Trim()`) + working-set trim on minimize/tray hide, and multi-resolution embedded application icon (`assets/mask.ico`).
-  - **Hardened & Versioned:** MSVC-only Windows x64 C++23 build, AVX2 strictly isolated to `src/macro_runtime_avx2.cpp` with automatic SSE2 fallback, `/GS` stack buffer security checks enabled, versioned crash-safe binary saves (`profiles*.bin` `v1/v2 -> v3`; `sequences*.bin`, `triggers*.bin`, `remaps*.bin`, `settings.bin` `v1 -> v2` with `.tmp`/`.bak` recovery), and UTF-8 JSON profile import/export (`profile_json` schema v2).
-- **Virtual Hardware Emulation & Safety**
-  - Zero `SendInput`, `mouse_event`, or `keybd_event`. All synthetic output routes through `.NET 10` (`Mask.HIDMaestroBridge.dll`) via batched `HMBridge_SubmitBatch` on an MMCSS `"Pro Audio"` output thread into **HIDMaestro v2.1.0** UMDF2 virtual HID hardware (`337` profiles).
-  - Dedicated **Watchdog** thread with `L-Ctrl + R-Ctrl + Esc` global panic chord, heartbeat stall neutralization (`400 ms`), Windows session-lock stop, and automatic neutral HID release on exit or crash.
+- **Zero-CLR Native C++23 UMDF2 Transport (`NativeHidTransport`)**
+  - Zero `SendInput`, `mouse_event`, or `keybd_event`, and zero `.NET` / CoreCLR runtime imports inside `MaskEngine.exe`.
+  - All mouse (`logitech-g502-hero`, `razer-deathadder-v3-pro`, `zowie-ec2-cw`, `logitech-g-pro-x-superlight`), keyboard (`keychron-q6`, `wooting-60he`, `razer-huntsman-v3-pro`, `corsair-k70-rgb-pro`), and gamepad (`xbox-360-wired`, `xbox-series-xs`, `dualsense`) output reports write directly in native C++23 through `Global\HIDMaestroInput<N>` lock-free seqlocks + `SetEvent` handoffs using 64-byte `OutputBatchItem` frames on an MMCSS `"Pro Audio"` output thread.
+  - When running as Administrator, cold-path hardware provisioning is delegated out-of-process to `MaskHidProvisioner.exe` bound to the parent via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+
+- **Full-Width Horizontal Rule Chain UI (D3D11 + D2D1.1 + HLSL)**
+  - `4-band` borderless **Cosmic Nebula & Starfield** D3D11 Flip-Model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) + Direct2D 1.1 + DirectWrite interface over deep `#040712` space (`50 px` top bar, `44 px` filter strip, flex Rule Chain canvas / Keymap Grid, `36 px` footer + sliding `200 px` Inspector Drawer).
+  - **Expanded & Collapsed Rule Cards:** Glowing `#38BDF8 -> #A855F7` expanded Rule Cards (`TRIGGER -> CONDITION -> ACTIONS` pipeline), `48 px` collapsed cards, **Quick-Start Templates** (`TemplatePicker` with 5 templates + Paste JSON), inline `15x15` ROI loupe, **Pulse Waveform Oscilloscope**, **Pointer Offset Curve** graph, and **Bottom Progressive-Disclosure Modifier Strip** (`Custom Override` indicators & `Reset to Chain Default`).
+  - **Keymap Grid & Pop-Out Sequence Studio:** Toggle between Rule Chains and the **Keymap Grid** (visual 104-key ANSI Keyboard + Virtual Mouse diagram with per-layer badges and safety-key lock icons), plus **Wrap Rows** and the `780 x 520` **Pop-Out Sequence Studio** for deep multi-step chains.
+  - **`Simulate Only` & Live Event Inspector:** Non-destructive **`Simulate Only`** dry-run toggle paired with the sliding `200 px` **Live Event Inspector Drawer**, plus a centered `760 x 540` 5-tab Settings Modal (`Engine & HID Hardware`, `Devices & Layers`, `Safety & Hotkeys`, `Appearance & Shader`, `Profiles, Import & Security`).
+  - **Zero-Idle Resource Discipline:** Focus-gated GPU shader/spring animations (`0%` background CPU when unfocused or minimized), `TrimGpu()` (`IDXGIDevice3::Trim()`), and working-set trim.
+
+- **Universal Remapping & QMK / Kanata Logic**
+  - Dynamic compiled rule tables across up to **32 named layers** (`0..31`, 16+ in the Keymap Grid selector) and **unlimited named profiles** with **`Global Base` inheritance** (`RuleWorkspace`).
+  - **QMK/Kanata Trigger Mechanics:** **Tap-Hold** (`tappingTermMs`, `permissiveHold`, `holdOnOtherKey`), **Multi-Tap / Tap-Dance** (`Tap` / `DoubleTap` / `TripleTap` / `TapThenHold`), **Chords / Combos** (`chordWindowMs`), and **SOCD Cleaning** (`LastInput`, `FirstInput`, `Neutral`, `AbsolutePrimary`).
+  - **Layer Actions & Device Scoping:** `MO` (momentary), `TG` (toggle), `OSL` (one-shot), and `Set` layer switches; Raw Input (`GetRawInputDeviceList`) + GameInput (`APP_LOCAL_DEVICE_ID` / `VID:PID`) per-device scoping and custom device nicknames; on-demand `RemapHookPipeline` (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) with per-VK virtual echo tokens; and a per-pixel alpha **Radial Menu Overlay** (`UpdateLayeredWindow`).
+
+- **Macros, Unrestricted Autoclicker & Sequencing**
+  - **Live Macro Recorder (`MacroRecorder`):** Captures keystrokes, mouse buttons, scroll, and coalesced pointer deltas with post-capture **`Quantize`**, **`Strip Micro-Pauses`**, and **`Scale Speed`** (`0.25x..4.0x`) tools.
+  - **Orchestration & State:** Concurrency policies (`Ignore`, `Restart`, `Queue`, `Cancel`, `Parallel`), **Stateful Variables** (`vars[64]`) & **Cooldown Timers** (`cooldownExpireTsc[32]`), **Multi-Point Bezier Pointer Curves** (`PointerDelta`) with fractional sub-pixel accumulator & per-axis variance, and `Exact` / `Uniform` / `Gaussian` timing jitter.
+  - **Unrestricted CPS & ms Timings:** Zero artificial minimum pulse floor (`kMinimumPulseFloorNs = 0`), preserving `0 ms` and `<0.05 ms` pulse widths with a non-blocking amber stability notice whenever `CPS > 1,000` or `Hold/Release < 0.05 ms`.
+  - **Control Flow:** Up to **8-level nested loops** (`LoopStart` / `LoopEnd`), structured **`If / Else / EndIf`** branching, and isolated `/arch:AVX2` + BMI2 deadline scanning (`src/macro_runtime_avx2.cpp`) with automatic SSE2 fallback.
+
+- **Perceptual Vision & Audio Sensing**
+  - **Screen ROI Sensing (`PixelTriggerEngine`):** Pure Ring-3 DXGI Desktop Duplication (`32x32` staging surface) with cached `32x32` GDI `DIBSection` fallback across up to 8 monitors — zero process memory reading and zero DLL injection.
+  - **Color Spaces, Template Matching & Logic:** **`RGB`**, **`HSV`** with circular hue wrap (`min(|dH|, 360 - |dH|)`), and **`CIELAB`** Delta-E; **`16x16` and `32x32` AVX2/SSE2 Template SAD** matching; Multi-Zone **`AND` / `OR` / `NOT`** condition groups; **Persistence Debounce**; and **`Fixed` / `ScreenCenter` / `CursorRelative`** anchors.
+  - **Audio Peak Trigger (`AudioTriggerEngine`):** Optional WASAPI Loopback 4-band RMS dBFS trigger (`Full`, `Low <250 Hz`, `Mid 250–4000 Hz`, `High >4000 Hz` biquad filters) that parks at `0%` CPU when no audio condition or meter preview is active.
+
+- **Per-Layer Mouse Curves, Gamepad <-> KBM & Per-App Auto-Switching**
+  - **Per-Layer Mouse Curves:** `RawAccel`-style per-layer sensitivity multiplier, acceleration strength, and independent X/Y scaling (`LayerMouseCurve`) with sub-pixel residual tracking.
+  - **Bidirectional Gamepad Engine (`GamepadEngine`):** **Stick-to-WASD** with inner/outer deadzones and outer-ring sprint threshold, **Stick/Gyro-to-Mouse** with deadzones & response gamma, **Dual-Stage analog triggers**, and **KBM-to-Virtual-Gamepad** 64-byte report packing.
+  - **Per-App Auto-Switching (`AppSwitcher`):** `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, ...)` automatic profile matching by `.exe` basename and window title substring.
+
+- **Schema v3 JSON & Migration**
+  - Crash-safe atomic **`workspace.v3.json`** persistence (`.tmp -> ReplaceFileW -> .bak`), single-profile and single-rule JSON export/import, and automatic one-way migration from legacy `v1/v2` `.bin` banks (`profiles*.bin`, `sequences*.bin`, `triggers*.bin`, `remaps*.bin`, `settings.bin`) with `.bak` backups preserved.
+  - **Imported Command Approval Gate:** Imported sequences or rules containing `LaunchProgram` or `RunCommand` actions are marked untrusted and pause for explicit user approval before execution.
 
 ---
 
@@ -56,9 +78,9 @@ Measured on Windows x64 Release (`MaskEngine.exe --bench` and `MaskEngine.exe --
 
 - **OS:** Windows 10 / 11 (`x64`)
 - **Toolchain:** Visual Studio 2022 / 2026 Build Tools with **MSVC** (C++23) & CMake `>= 3.24` *(non-MSVC compilers and non-x64 targets are rejected by `CMakeLists.txt`)*
-- **.NET SDK:** `.NET 10.0` (`net10.0-windows10.0.26100.0`) for dependency-tracked `Mask.HIDMaestroBridge.csproj` builds (`MaskBridge` target)
-- **Windows SDK / GameInput:** Windows SDK (`d3d11`, `dxgi`, `d2d1`, `dwrite`, `d3dcompiler`, `comdlg32`, `avrt`, `dwmapi`, etc.) + Microsoft `GameInput` headers/libraries
-- **Permissions:** Standard user mode runs the UI, `--self-test`, and dry-run `--bench`; running as **Administrator** is required to claim live UMDF2 virtual HID hardware pipes via HIDMaestro.
+- **Windows SDK / GameInput:** Windows SDK (`d3d11`, `dxgi`, `d2d1`, `dwrite`, `d3dcompiler`, `comdlg32`, `avrt`, `dwmapi`, `wtsapi32`, `setupapi`, etc.) + Microsoft `GameInput` headers/libraries
+- **.NET SDK (Optional, Cold-Path Only):** `.NET 10.0` (`net10.0-windows10.0.26100.0`) for building the optional out-of-process `MaskProvisioner` target (`MaskHidProvisioner.exe`). `MaskEngine.exe` itself has **zero** compile, link, or runtime dependency on `.NET`.
+- **Permissions:** Standard user mode runs the full UI, `--self-test`, `Simulate Only` dry-run mode, and `--bench` loopback; running as **Administrator** enables live UMDF2 virtual HID hardware provisioning via `MaskHidProvisioner.exe`.
 
 ---
 
@@ -71,13 +93,13 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --clean-first
 ```
 
-Verify calibrated TSC precision, SIMD equivalence, GameInput device enumeration, HIDMaestro bridge readiness, binary migration tests, and JSON round-trip self-tests:
+Verify all 21 subsystem, SIMD equivalence, transport, sensing, gamepad, and migration self-tests (`--self-test`):
 
 ```powershell
 .\build\Release\MaskEngine.exe --self-test | Out-String
 ```
 
-Run the input-to-output latency and sustained batched CPS benchmark (`--bench`):
+Run the native C++23 input-to-output latency and sustained batched throughput benchmark (`--bench`):
 
 ```powershell
 .\build\Release\MaskEngine.exe --bench | Out-String
@@ -89,22 +111,23 @@ Launch the desktop application (or start minimized to tray with `--minimized`):
 .\build\Release\MaskEngine.exe
 ```
 
-*(Tip: Run `MaskEngine.exe` as Administrator to enable live virtual mouse/keyboard output through HIDMaestro's UMDF2 driver.)*
+*(Tip: Run `MaskEngine.exe` as Administrator to provision and drive live virtual mouse, keyboard, and gamepad output through HIDMaestro's UMDF2 driver.)*
 
 ---
 
 ## Safety Controls
 
-- **Global Panic Chord:** `L-Ctrl + R-Ctrl + Esc` immediately pauses automation, tears down active remap hooks, aborts running sequences/triggers, and releases all synthetic virtual keys/buttons.
-- **Pause & Stop-All Hotkeys:** Configurable in `Settings -> Hotkeys` (default Pause: `F8`).
+- **Global Panic Chord:** `L-Ctrl + R-Ctrl + Esc` immediately pauses automation, tears down active remap hooks, aborts running rule chains/sequences, and releases all virtual keys, buttons, and axes to neutral.
+- **Pause & Stop-All Hotkeys:** Configurable in `Settings -> Safety & Hotkeys` (default Pause: `F8`).
 - **Protected Safety Keys:** Remap rules cannot block `Esc`, `Ctrl`, or configured Pause/Stop-All safety hotkeys.
-- **Untrusted Imported Command Gate:** Imported JSON sequences containing `LaunchProgram` or `RunCommand` steps pause and require explicit user confirmation via prompt before executing.
+- **Configurable Watchdog:** `Watchdog` monitors engine heartbeats every `25 ms` (configurable `100..5000 ms` stall threshold, default `400 ms`), handles crashes/console/session-lock events, and resets virtual hardware to neutral.
+- **Untrusted Imported Command Gate:** Imported JSON rules/sequences containing `LaunchProgram` or `RunCommand` steps pause and require explicit user confirmation via prompt before executing.
 
 ---
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation covering the `mask::app::App` coordinator, threading topology, lock-free queues, MMCSS batched output, isolated AVX2/SSE2 runtime, Raw Input + `RemapHookPipeline`, D3D11/D2D1.1/HLSL renderer, persistence migration, and module layout.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation covering the `mask::app::App` coordinator, Zero-CLR Native C++23 UMDF2 transport, Schema v3 `RuleWorkspace` -> `RuleCompiler` -> `CompiledRuleSnapshot` pipeline, threading topology, isolated AVX2/SSE2 kernels, vision/audio sensing, gamepad translation, D3D11/D2D1.1/HLSL Cosmic UI, and verified repository layout.
 
 ---
 

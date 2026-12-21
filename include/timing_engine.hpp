@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <array>
@@ -69,8 +70,22 @@ public:
         return MulShiftQ32(nanoseconds, nsToTscFixedQ32_);
     }
 
+    [[nodiscard]] __forceinline uint64_t MicrosecondsToTsc(uint64_t microseconds) const noexcept {
+        return NanosecondsToTsc(microseconds * 1'000ULL);
+    }
+
+    [[nodiscard]] uint64_t MillisecondsToTsc(double milliseconds) const noexcept;
+
     [[nodiscard]] __forceinline uint64_t TscToNanoseconds(uint64_t tscCycles) const noexcept {
         return MulShiftQ32(tscCycles, tscToNsFixedQ32_);
+    }
+
+    [[nodiscard]] __forceinline double TscToMicroseconds(uint64_t tscCycles) const noexcept {
+        return static_cast<double>(TscToNanoseconds(tscCycles)) / 1000.0;
+    }
+
+    [[nodiscard]] __forceinline double TscToMilliseconds(uint64_t tscCycles) const noexcept {
+        return static_cast<double>(TscToNanoseconds(tscCycles)) / 1'000'000.0;
     }
 
     [[nodiscard]] __forceinline uint64_t GetTscFrequencyHz() const noexcept {
@@ -86,7 +101,26 @@ public:
      * @brief Event-aware hybrid wait used by the engine loop.
      * @return true if targetTsc was reached, false if woken early (caller should re-run its loop).
      */
-    bool WaitUntilTscOrEvent(uint64_t targetTsc, HANDLE wakeEvent, uint64_t maxSliceNs) noexcept;
+    bool WaitUntilTscOrEvent(
+        uint64_t targetTsc,
+        HANDLE wakeEvent,
+        uint64_t maxSliceNs = 25'000'000ULL,
+        const std::atomic<uint32_t>* wakeSeq = nullptr,
+        uint32_t expectedWakeSeq = 0U
+    ) noexcept;
+
+    /**
+     * @brief Thread-safe interruptible hybrid wait using a caller-owned waitable timer.
+     * @return true ONLY if targetTsc was reached cleanly with cancelSeq unchanged; false if aborted/woken/sliced.
+     */
+    [[nodiscard]] bool WaitUntilTscOrCancel(
+        uint64_t targetTsc,
+        HANDLE localWaitTimer,
+        HANDLE wakeEvent,
+        const std::atomic<uint32_t>* cancelSeq,
+        uint32_t expectedSeq,
+        uint64_t maxSliceNs = 25'000'000ULL
+    ) const noexcept;
 
     /**
      * @brief Records a dispatch jitter sample (actualTsc - targetTsc) into a fixed 256-sample ring buffer

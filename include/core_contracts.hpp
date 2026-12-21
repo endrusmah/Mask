@@ -6,6 +6,7 @@
 #include <array>
 #include <type_traits>
 #include <new>
+#include <string_view>
 
 namespace mask::core {
 
@@ -17,6 +18,7 @@ inline constexpr size_t kMaxComplexSteps = 128;
 inline constexpr size_t kMaxColorTriggers = 8;
 inline constexpr size_t kMaxRemapRules = 32;
 inline constexpr size_t kMaxRemapLayers = 4;
+inline constexpr size_t kMaxLayers = 32;
 inline constexpr uint64_t kMinimumPulseFloorNs = 0ULL; // Unrestricted: no artificial minimum pulse floor
 inline constexpr uint16_t kVkLeftButton   = 0x0001U;        // VK_LBUTTON (avoids <windows.h> dependency here)
 inline constexpr uint16_t kVkDefaultPause = 0x0077U;        // VK_F8
@@ -243,32 +245,371 @@ constexpr void SetSequenceUntrustedImport(ComplexSequenceConfig& s, bool untrust
 }
 
 // =====================================================================================
-//  Batched Hardware Output Contract (matches C# HMOutputBatchItem 48-byte unmanaged layout)
+//  Batched Hardware Output Contract (64-byte unified Mouse / Keyboard / Gamepad item)
 // =====================================================================================
 
 enum class OutputBatchKind : uint8_t {
     Mouse    = 0,
-    Keyboard = 1
+    Keyboard = 1,
+    Gamepad  = 2
 };
+
+inline constexpr uint8_t kOutputFlagSimulated  = 0x01U;
+inline constexpr uint8_t kOutputFlagRequireAck = 0x02U;
+inline constexpr uint8_t kOutputFlagTransition = 0x04U;
 
 struct alignas(8) OutputBatchItem {
-    uint8_t  kind{0};          // offset 0: OutputBatchKind
-    uint8_t  modifiersMask{0}; // offset 1
-    uint8_t  keyCount{0};      // offset 2 (0..6)
-    uint8_t  reserved{0};      // offset 3
-    uint32_t buttonsMask{0};   // offset 4
-    int32_t  dx{0};            // offset 8
-    int32_t  dy{0};            // offset 12
-    int32_t  wheel{0};         // offset 16
-    int32_t  pan{0};           // offset 20
-    uint8_t  hidKeyCodes[6]{}; // offset 24
-    uint8_t  pad[2]{0, 0};     // offset 30
-    uint64_t enqueueTsc{0};    // offset 32 (for --bench E2E latency)
-    uint64_t benchToken{0};    // offset 40 (non-zero in --bench)
+    uint8_t  kind{0};          // offset  0: OutputBatchKind (0=Mouse, 1=Keyboard, 2=Gamepad)
+    uint8_t  modifiersMask{0}; // offset  1: Keyboard HMKeyModifiers bitmask
+    uint8_t  keyCount{0};      // offset  2: Keyboard rollover count (0..6)
+    uint8_t  deviceSlot{0};    // offset  3: Target virtual device slot index
+    uint32_t buttonsMask{0};   // offset  4: Mouse buttons bitmask
+    int32_t  dx{0};            // offset  8: Mouse relative X delta
+    int32_t  dy{0};            // offset 12: Mouse relative Y delta
+    int32_t  wheel{0};         // offset 16: Mouse vertical wheel delta
+    int32_t  pan{0};           // offset 20: Mouse horizontal pan delta
+    uint8_t  hidKeyCodes[6]{}; // offset 24: Keyboard USB HID Usage Page 0x07 keycodes
+    uint8_t  simulatedFlag{0}; // offset 30: Bit-flags (kOutputFlagSimulated | kOutputFlagRequireAck | kOutputFlagTransition)
+    uint8_t  reserved{0};      // offset 31: Reserved (zero)
+    uint64_t enqueueTsc{0};    // offset 32: Enqueue RDTSC timestamp (for --bench / Inspector latency)
+    uint64_t benchToken{0};    // offset 40: Benchmark correlation token (non-zero in --bench)
+    uint16_t gpButtons{0};     // offset 48: Gamepad digital button bitmask (Xbox / XInput layout)
+    uint8_t  gpLt{0};          // offset 50: Gamepad left trigger (0..255)
+    uint8_t  gpRt{0};          // offset 51: Gamepad right trigger (0..255)
+    int16_t  gpLx{0};          // offset 52: Gamepad left stick X (-32768..32767)
+    int16_t  gpLy{0};          // offset 54: Gamepad left stick Y (-32768..32767)
+    int16_t  gpRx{0};          // offset 56: Gamepad right stick X (-32768..32767)
+    int16_t  gpRy{0};          // offset 58: Gamepad right stick Y (-32768..32767)
+    int32_t  ruleIndex{-1};    // offset 60: Originating compiled rule index (-1 if none)
+
+    [[nodiscard]] constexpr OutputBatchKind Kind() const noexcept {
+        return static_cast<OutputBatchKind>(kind);
+    }
+    [[nodiscard]] constexpr bool IsMouse() const noexcept {
+        return kind == static_cast<uint8_t>(OutputBatchKind::Mouse);
+    }
+    [[nodiscard]] constexpr bool IsKeyboard() const noexcept {
+        return kind == static_cast<uint8_t>(OutputBatchKind::Keyboard);
+    }
+    [[nodiscard]] constexpr bool IsGamepad() const noexcept {
+        return kind == static_cast<uint8_t>(OutputBatchKind::Gamepad);
+    }
+    [[nodiscard]] constexpr bool IsSimulated() const noexcept {
+        return (simulatedFlag & kOutputFlagSimulated) != 0U;
+    }
+    constexpr void SetSimulated(bool sim) noexcept {
+        if (sim) {
+            simulatedFlag = static_cast<uint8_t>(simulatedFlag | kOutputFlagSimulated);
+        } else {
+            simulatedFlag = static_cast<uint8_t>(simulatedFlag & ~kOutputFlagSimulated);
+        }
+    }
+    [[nodiscard]] constexpr bool RequiresAck() const noexcept {
+        return (simulatedFlag & kOutputFlagRequireAck) != 0U;
+    }
+    constexpr void SetRequireAck(bool req) noexcept {
+        if (req) {
+            simulatedFlag = static_cast<uint8_t>(simulatedFlag | kOutputFlagRequireAck);
+        } else {
+            simulatedFlag = static_cast<uint8_t>(simulatedFlag & ~kOutputFlagRequireAck);
+        }
+    }
+    [[nodiscard]] constexpr bool IsTransition() const noexcept {
+        return (simulatedFlag & kOutputFlagTransition) != 0U;
+    }
+    constexpr void SetTransition(bool trans) noexcept {
+        if (trans) {
+            simulatedFlag = static_cast<uint8_t>(simulatedFlag | kOutputFlagTransition);
+        } else {
+            simulatedFlag = static_cast<uint8_t>(simulatedFlag & ~kOutputFlagTransition);
+        }
+    }
+
+    [[nodiscard]] static constexpr OutputBatchItem MakeMouse(
+        uint32_t buttons,
+        int32_t deltaX,
+        int32_t deltaY,
+        int32_t wheelDelta = 0,
+        int32_t panDelta = 0,
+        uint64_t tsc = 0ULL,
+        uint64_t token = 0ULL,
+        int32_t ruleIdx = -1,
+        uint8_t devSlot = 0U,
+        bool simulated = false
+    ) noexcept {
+        OutputBatchItem item{};
+        item.kind          = static_cast<uint8_t>(OutputBatchKind::Mouse);
+        item.deviceSlot    = devSlot;
+        item.buttonsMask   = buttons;
+        item.dx            = deltaX;
+        item.dy            = deltaY;
+        item.wheel         = wheelDelta;
+        item.pan           = panDelta;
+        item.simulatedFlag = simulated ? kOutputFlagSimulated : 0U;
+        item.enqueueTsc    = tsc;
+        item.benchToken    = token;
+        item.ruleIndex     = ruleIdx;
+        return item;
+    }
+
+    [[nodiscard]] static constexpr OutputBatchItem MakeKeyboard(
+        uint8_t modsMask,
+        const uint8_t* keys,
+        uint8_t count,
+        uint64_t tsc = 0ULL,
+        uint64_t token = 0ULL,
+        int32_t ruleIdx = -1,
+        uint8_t devSlot = 0U,
+        bool simulated = false
+    ) noexcept {
+        OutputBatchItem item{};
+        item.kind          = static_cast<uint8_t>(OutputBatchKind::Keyboard);
+        item.modifiersMask = modsMask;
+        item.deviceSlot    = devSlot;
+        item.simulatedFlag = simulated ? kOutputFlagSimulated : 0U;
+        item.enqueueTsc    = tsc;
+        item.benchToken    = token;
+        item.ruleIndex     = ruleIdx;
+        const uint8_t clamped = (count <= 6U) ? count : 6U;
+        item.keyCount = clamped;
+        if (keys != nullptr) {
+            for (uint8_t i = 0U; i < clamped; ++i) {
+                item.hidKeyCodes[i] = keys[i];
+            }
+        }
+        return item;
+    }
+
+    [[nodiscard]] static constexpr OutputBatchItem MakeGamepad(
+        uint16_t buttons,
+        uint8_t lt,
+        uint8_t rt,
+        int16_t lx,
+        int16_t ly,
+        int16_t rx,
+        int16_t ry,
+        uint64_t tsc = 0ULL,
+        uint64_t token = 0ULL,
+        int32_t ruleIdx = -1,
+        uint8_t devSlot = 0U,
+        bool simulated = false
+    ) noexcept {
+        OutputBatchItem item{};
+        item.kind          = static_cast<uint8_t>(OutputBatchKind::Gamepad);
+        item.deviceSlot    = devSlot;
+        item.simulatedFlag = simulated ? kOutputFlagSimulated : 0U;
+        item.enqueueTsc    = tsc;
+        item.benchToken    = token;
+        item.gpButtons     = buttons;
+        item.gpLt          = lt;
+        item.gpRt          = rt;
+        item.gpLx          = lx;
+        item.gpLy          = ly;
+        item.gpRx          = rx;
+        item.gpRy          = ry;
+        item.ruleIndex     = ruleIdx;
+        return item;
+    }
+
+    constexpr void FillKeyboardBootReport8(uint8_t outReport[8]) const noexcept {
+        if (outReport == nullptr) return;
+        outReport[0] = modifiersMask;
+        outReport[1] = 0U;
+        const uint8_t n = (keyCount <= 6U) ? keyCount : 6U;
+        for (uint8_t i = 0U; i < 6U; ++i) {
+            outReport[2U + i] = (i < n) ? hidKeyCodes[i] : 0U;
+        }
+    }
+
+    constexpr void FillGamepadXInputPayload12(uint8_t outReport[12]) const noexcept {
+        if (outReport == nullptr) return;
+        outReport[0]  = static_cast<uint8_t>(gpButtons & 0xFFU);
+        outReport[1]  = static_cast<uint8_t>((gpButtons >> 8U) & 0xFFU);
+        outReport[2]  = gpLt;
+        outReport[3]  = gpRt;
+        const uint16_t ulx = static_cast<uint16_t>(gpLx);
+        const uint16_t uly = static_cast<uint16_t>(gpLy);
+        const uint16_t urx = static_cast<uint16_t>(gpRx);
+        const uint16_t ury = static_cast<uint16_t>(gpRy);
+        outReport[4]  = static_cast<uint8_t>(ulx & 0xFFU);
+        outReport[5]  = static_cast<uint8_t>((ulx >> 8U) & 0xFFU);
+        outReport[6]  = static_cast<uint8_t>(uly & 0xFFU);
+        outReport[7]  = static_cast<uint8_t>((uly >> 8U) & 0xFFU);
+        outReport[8]  = static_cast<uint8_t>(urx & 0xFFU);
+        outReport[9]  = static_cast<uint8_t>((urx >> 8U) & 0xFFU);
+        outReport[10] = static_cast<uint8_t>(ury & 0xFFU);
+        outReport[11] = static_cast<uint8_t>((ury >> 8U) & 0xFFU);
+    }
 };
 
-static_assert(sizeof(OutputBatchItem) == 48, "OutputBatchItem must be 48 bytes.");
+static_assert(sizeof(OutputBatchItem) == 64, "OutputBatchItem must be 64 bytes.");
+static_assert(alignof(OutputBatchItem) == 8, "OutputBatchItem must be 8-byte aligned.");
 static_assert(std::is_trivially_copyable_v<OutputBatchItem>, "OutputBatchItem must be trivially copyable.");
+static_assert(offsetof(OutputBatchItem, enqueueTsc) == 32, "OutputBatchItem::enqueueTsc offset check.");
+static_assert(offsetof(OutputBatchItem, benchToken) == 40, "OutputBatchItem::benchToken offset check.");
+static_assert(offsetof(OutputBatchItem, gpButtons) == 48, "OutputBatchItem::gpButtons offset check.");
+static_assert(offsetof(OutputBatchItem, ruleIndex) == 60, "OutputBatchItem::ruleIndex offset check.");
+
+// =====================================================================================
+//  Live Event Inspector Contract & Lock-Free Overwriting Ring Buffer
+// =====================================================================================
+
+struct alignas(8) InspectorEvent {
+    uint64_t timestampTsc{0};
+    float    latencyUs{0.0f};
+    int32_t  matchedRuleIdx{-1};
+    uint16_t rawVk{0};
+    bool     isDown{false};
+    uint8_t  activeLayer{0};
+    uint8_t  deviceSlot{0};
+    uint8_t  outputKind{0}; // OutputBatchKind or 0xFF for none/blocked
+    bool     simulated{false};
+    uint8_t  batchCount{0};
+    wchar_t  summaryText[48]{};
+
+    constexpr void SetSummary(const wchar_t* text) noexcept {
+        for (size_t i = 0U; i < 48U; ++i) {
+            summaryText[i] = L'\0';
+        }
+        if (text == nullptr) return;
+        for (size_t i = 0U; i < 47U && text[i] != L'\0'; ++i) {
+            summaryText[i] = text[i];
+        }
+    }
+
+    constexpr void SetSummaryAscii(const char* text) noexcept {
+        for (size_t i = 0U; i < 48U; ++i) {
+            summaryText[i] = L'\0';
+        }
+        if (text == nullptr) return;
+        for (size_t i = 0U; i < 47U && text[i] != '\0'; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(text[i]);
+            summaryText[i] = static_cast<wchar_t>(ch < 0x80U ? ch : '?');
+        }
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<InspectorEvent>, "InspectorEvent must be trivially copyable.");
+
+template <size_t Capacity>
+class alignas(kCacheLineSize) InspectorEventRing {
+    static_assert((Capacity >= 2U) && ((Capacity & (Capacity - 1U)) == 0U),
+                  "InspectorEventRing Capacity must be a power of 2 >= 2.");
+
+    struct alignas(kCacheLineSize) Slot {
+        std::atomic<uint32_t> writing{0U};
+        std::atomic<uint64_t> seq{0ULL};
+        uint64_t              ticket{0ULL};
+        InspectorEvent        event{};
+    };
+
+public:
+    InspectorEventRing() noexcept = default;
+    ~InspectorEventRing() noexcept = default;
+
+    InspectorEventRing(const InspectorEventRing&) = delete;
+    InspectorEventRing& operator=(const InspectorEventRing&) = delete;
+
+    void Push(const InspectorEvent& ev) noexcept {
+        const uint64_t t = writeSeq.fetch_add(1ULL, std::memory_order_acq_rel);
+        Slot& s = slots[t & kIndexMask];
+        while (s.writing.exchange(1U, std::memory_order_acquire) != 0U) {
+            // Contention occurs only if >= Capacity writers wrap simultaneously onto the exact same slot.
+        }
+        const uint64_t curSeq = s.seq.load(std::memory_order_relaxed);
+        s.seq.store(curSeq + 1ULL, std::memory_order_release); // Odd: write in progress
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        s.ticket = t;
+        s.event  = ev;
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        s.seq.store(curSeq + 2ULL, std::memory_order_release); // Even: consistent
+        s.writing.store(0U, std::memory_order_release);
+    }
+
+    [[nodiscard]] size_t DrainSince(
+        uint64_t& inOutCursor,
+        InspectorEvent* outBuffer,
+        size_t maxOut
+    ) const noexcept {
+        if (outBuffer == nullptr || maxOut == 0U) {
+            return 0U;
+        }
+        const uint64_t head = writeSeq.load(std::memory_order_acquire);
+        if (head <= inOutCursor) {
+            return 0U;
+        }
+        if ((head - inOutCursor) > Capacity) {
+            inOutCursor = head - Capacity;
+        }
+
+        size_t count = 0U;
+        while (inOutCursor < head && count < maxOut) {
+            const uint64_t target = inOutCursor;
+            const Slot& s = slots[target & kIndexMask];
+            const uint64_t s0 = s.seq.load(std::memory_order_acquire);
+            if ((s0 & 1ULL) != 0ULL || s0 == 0ULL) {
+                break;
+            }
+            std::atomic_signal_fence(std::memory_order_acq_rel);
+            const uint64_t slotTicket = s.ticket;
+            const InspectorEvent localEv = s.event;
+            std::atomic_signal_fence(std::memory_order_acq_rel);
+            const uint64_t s1 = s.seq.load(std::memory_order_acquire);
+            if (s0 != s1) {
+                const uint64_t curHead = writeSeq.load(std::memory_order_acquire);
+                if ((curHead - target) > Capacity) {
+                    inOutCursor = curHead - Capacity;
+                }
+                continue;
+            }
+            if (slotTicket == target) {
+                outBuffer[count++] = localEv;
+                ++inOutCursor;
+            } else if (slotTicket > target) {
+                const uint64_t curHead = writeSeq.load(std::memory_order_acquire);
+                inOutCursor = (curHead > Capacity) ? (curHead - Capacity) : (target + 1ULL);
+            } else {
+                break;
+            }
+        }
+        return count;
+    }
+
+    [[nodiscard]] size_t CopyRecent(InspectorEvent* outBuffer, size_t maxOut) const noexcept {
+        if (outBuffer == nullptr || maxOut == 0U) {
+            return 0U;
+        }
+        const uint64_t head = writeSeq.load(std::memory_order_acquire);
+        const uint64_t window = (maxOut < Capacity) ? static_cast<uint64_t>(maxOut) : static_cast<uint64_t>(Capacity);
+        uint64_t cursor = (head > window) ? (head - window) : 0ULL;
+        return DrainSince(cursor, outBuffer, maxOut);
+    }
+
+    void Clear() noexcept {
+        const uint64_t head = writeSeq.load(std::memory_order_acquire);
+        for (auto& s : slots) {
+            while (s.writing.exchange(1U, std::memory_order_acquire) != 0U) {}
+            const uint64_t cur = s.seq.load(std::memory_order_relaxed);
+            s.seq.store(cur + 1ULL, std::memory_order_release);
+            s.ticket = 0ULL;
+            s.event  = InspectorEvent{};
+            s.seq.store(0ULL, std::memory_order_release);
+            s.writing.store(0U, std::memory_order_release);
+        }
+        (void)head;
+        writeSeq.store(0ULL, std::memory_order_release);
+    }
+
+    [[nodiscard]] uint64_t WriteSeq() const noexcept {
+        return writeSeq.load(std::memory_order_acquire);
+    }
+
+    alignas(kCacheLineSize) std::atomic<uint64_t> writeSeq{0ULL};
+    alignas(kCacheLineSize) std::array<Slot, Capacity> slots{};
+
+private:
+    static constexpr size_t kIndexMask = Capacity - 1U;
+};
 
 // =====================================================================================
 //  Pixel / Color Triggers (Ring-3 DXGI/GDI Screen Color Automation)
@@ -422,6 +763,24 @@ public:
 
         buffer_[currentTail] = item;
         tail_.store(nextTail, std::memory_order_release);
+        return true;
+    }
+
+    // Producer-only. One release publishes both edges, including across wrap.
+    // The single consumer can only increase the space available after this check.
+    [[nodiscard]] bool can_push_pair() noexcept {
+        const auto t = tail_.load(std::memory_order_relaxed);
+        const auto enough = [&] { return ((headCache_ - t - 1) & kIndexMask) >= 2; };
+        if (!enough()) headCache_ = head_.load(std::memory_order_acquire);
+        return enough();
+    }
+
+    [[nodiscard]] bool try_push_pair(const T& first, const T& second) noexcept {
+        if (!can_push_pair()) return false;
+        const auto t = tail_.load(std::memory_order_relaxed);
+        buffer_[t] = first;
+        buffer_[(t + 1) & kIndexMask] = second;
+        tail_.store((t + 2) & kIndexMask, std::memory_order_release);
         return true;
     }
 
@@ -628,12 +987,43 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<uint64_t> benchCompletedCount{0};
     std::atomic<uint64_t> benchTotalBatches{0};
 
+    // Schema v3 Runtime Controls, Multi-Layer Mask, Audio Peaks, Radial Menu & Live Inspector
+    alignas(kCacheLineSize) std::atomic<bool> simulateOnly{false};
+    std::atomic<bool>     inspectorEnabled{false};
+    std::atomic<uint32_t> activeLayerMask{1U};        // Bitmask across up to 32 layers (bit 0 = Base)
+    std::array<std::atomic<int32_t>, 4> audioPeakDbX100{}; // Full(0)/Low(1)/Mid(2)/High(3) peak in dBFS * 100
+    std::atomic<uint64_t> compiledSnapshotGen{0ULL};
+    std::atomic<bool>     radialMenuVisible{false};
+    std::atomic<int32_t>  radialSelectedSlice{-1};
+    InspectorEventRing<256> inspectorRing{};
+
+    // Foreground app tracking & lock-free wakeup sequence counters
+    alignas(kCacheLineSize) std::atomic<uint32_t> foregroundExeSeq{0U};
+    char                  foregroundExeLower[64]{};
+    std::atomic<uint32_t> engineWakeSeq{0U};
+    std::atomic<uint32_t> sensorWakeSeq{0U};
+
     EngineSharedState() noexcept {
         benchDryRunOutput.store(false, std::memory_order_relaxed);
         benchLastCompleteTsc.store(0, std::memory_order_relaxed);
         benchLastCompleteToken.store(0, std::memory_order_relaxed);
         benchCompletedCount.store(0, std::memory_order_relaxed);
         benchTotalBatches.store(0, std::memory_order_relaxed);
+        simulateOnly.store(false, std::memory_order_relaxed);
+        inspectorEnabled.store(false, std::memory_order_relaxed);
+        activeLayerMask.store(1U, std::memory_order_relaxed);
+        for (auto& peak : audioPeakDbX100) {
+            peak.store(-9600, std::memory_order_relaxed);
+        }
+        compiledSnapshotGen.store(0ULL, std::memory_order_relaxed);
+        radialMenuVisible.store(false, std::memory_order_relaxed);
+        radialSelectedSlice.store(-1, std::memory_order_relaxed);
+        foregroundExeSeq.store(0U, std::memory_order_relaxed);
+        for (size_t i = 0U; i < sizeof(foregroundExeLower); ++i) {
+            foregroundExeLower[i] = '\0';
+        }
+        engineWakeSeq.store(0U, std::memory_order_relaxed);
+        sensorWakeSeq.store(0U, std::memory_order_relaxed);
         for (size_t i = 0; i < 256; ++i) {
             physicalKeyState[i].store(0, std::memory_order_relaxed);
             syntheticHeldState[i].store(0, std::memory_order_relaxed);
@@ -650,6 +1040,27 @@ struct alignas(kCacheLineSize) EngineSharedState {
         }
         for (auto& w : suppressedVkBits) {
             w.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    void SetLayerActive(uint8_t layer, bool active) noexcept {
+        if (layer >= kMaxLayers) return;
+        const uint32_t bit = (1U << layer);
+        if (active) {
+            activeLayerMask.fetch_or(bit, std::memory_order_acq_rel);
+        } else {
+            activeLayerMask.fetch_and(~bit, std::memory_order_acq_rel);
+        }
+    }
+
+    [[nodiscard]] bool IsLayerActive(uint8_t layer) const noexcept {
+        if (layer >= kMaxLayers) return false;
+        return (activeLayerMask.load(std::memory_order_acquire) & (1U << layer)) != 0U;
+    }
+
+    void TryPushInspectorEvent(const InspectorEvent& ev) noexcept {
+        if (inspectorEnabled.load(std::memory_order_acquire)) {
+            inspectorRing.Push(ev);
         }
     }
 
@@ -677,6 +1088,44 @@ struct alignas(kCacheLineSize) EngineSharedState {
             seq1 = telemetrySequence.load(std::memory_order_acquire);
         } while (seq0 != seq1);
         return local;
+    }
+
+    void SetForegroundExeLower(std::string_view exe) noexcept {
+        const uint32_t seq = foregroundExeSeq.load(std::memory_order_relaxed);
+        foregroundExeSeq.store(seq + 1U, std::memory_order_release); // Odd = write in progress
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        const size_t n = (exe.size() < 63U) ? exe.size() : 63U;
+        for (size_t i = 0U; i < n; ++i) {
+            char c = exe[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c + ('a' - 'A'));
+            }
+            foregroundExeLower[i] = c;
+        }
+        for (size_t i = n; i < 64U; ++i) {
+            foregroundExeLower[i] = '\0';
+        }
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        foregroundExeSeq.store(seq + 2U, std::memory_order_release); // Even = consistent
+    }
+
+    void ReadForegroundExeLower(char out[64]) const noexcept {
+        if (out == nullptr) return;
+        uint32_t seq0 = 0U;
+        uint32_t seq1 = 0U;
+        do {
+            seq0 = foregroundExeSeq.load(std::memory_order_acquire);
+            if ((seq0 & 1U) != 0U) {
+                continue;
+            }
+            std::atomic_signal_fence(std::memory_order_acq_rel);
+            for (size_t i = 0U; i < 64U; ++i) {
+                out[i] = foregroundExeLower[i];
+            }
+            std::atomic_signal_fence(std::memory_order_acq_rel);
+            seq1 = foregroundExeSeq.load(std::memory_order_acquire);
+        } while (seq0 != seq1);
+        out[63] = '\0';
     }
 };
 
