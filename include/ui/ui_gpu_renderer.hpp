@@ -261,6 +261,44 @@ public:
     void DrawClickRipples(const std::array<ClickRipple, UiAnimator::kRippleCount>& ripples) noexcept;
     void DrawClickRipples(const ClickRipple* ripples, size_t count) noexcept;
 
+    // ---------------------------------------------------------------------------------
+    //  Monochrome v3 API (owner: UI-foundation specialist, src/ui/gpu_canvas_mono.cpp)
+    // ---------------------------------------------------------------------------------
+
+    enum class UiFont : uint8_t {
+        Brand = 0,     // Segoe UI Variable Display Bold 13 (MASK wordmark)
+        Header,        // 11px bold, uppercase tracked section headers
+        Body,          // Segoe UI Variable Text 12
+        BodyStrong,    // Segoe UI Variable Text 12 semibold
+        Mono,          // Cascadia Mono / JetBrains Mono / Consolas 11, tabular figures
+        MonoSmall,     // Mono 10 (port labels, grid readouts)
+        MonoBold,      // Mono 11 bold (node titles, status readouts)
+        MonoLarge,     // Mono 14 semibold (big numeric readouts)
+        Count
+    };
+
+    /// Monochrome text format (never null after Initialize; falls back to an existing format).
+    [[nodiscard]] IDWriteTextFormat* Font(UiFont font) const noexcept;
+    /// Text with optional letter spacing (em) and tabular numerals; supports trimming.
+    void TextEx(const wchar_t* text, UiFont font, const D2D1_RECT_F& r, UINT32 rgb,
+                DWRITE_TEXT_ALIGNMENT h = DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT v = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                float alpha = 1.0f, float letterSpacingEm = 0.0f) noexcept;
+    [[nodiscard]] float MeasureTextEx(const wchar_t* text, UiFont font, float letterSpacingEm = 0.0f) const noexcept;
+    /// Device-pixel snapping helpers: SnapCoord(x) puts a 1px stroke on a pixel center.
+    [[nodiscard]] float SnapCoord(float dip) const noexcept;
+    [[nodiscard]] D2D1_RECT_F SnapRectForStroke(const D2D1_RECT_F& r) const noexcept;
+    /// 45-degree diagonal hatch fill (hazard stripes), clipped to a rounded rect.
+    void FillHatch(const D2D1_RECT_F& r, float radius, UINT32 rgbA, UINT32 rgbB, float stripeDip = 6.0f,
+                   float alpha = 1.0f) noexcept;
+    /// Dashed 1px rect stroke (marquee selection, bypassed nodes).
+    void StrokeDashedRect(const D2D1_RECT_F& r, float radius, UINT32 rgb, float width = 1.0f,
+                          float alpha = 1.0f) noexcept;
+    /// Orthogonal polyline with rounded elbows (wires). `pts` are interleaved x,y DIPs.
+    void StrokeOrthoPath(const float* pts, int pointCount, float elbowRadius, UINT32 rgb, float width,
+                         float alpha = 1.0f, bool dashed = false, float dashOffset = 0.0f) noexcept;
+    /// Plain clear of the whole target (replaces the cosmic background pass).
+    void Clear(UINT32 rgb) noexcept;
 private:
     std::array<IDWriteTextFormat**, 11> AllFormats() noexcept;
 

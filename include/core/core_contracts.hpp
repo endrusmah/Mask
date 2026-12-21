@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/graph_telemetry.hpp"
+
 #include <cstdint>
 #include <cstddef>
 #include <atomic>
@@ -996,6 +998,9 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<bool>     radialMenuVisible{false};
     std::atomic<int32_t>  radialSelectedSlice{-1};
     InspectorEventRing<256> inspectorRing{};
+
+    // Node-graph execution telemetry (written by engine, read by UI for signal animations)
+    GraphTelemetry graphTelemetry{};
 
     // Foreground app tracking & lock-free wakeup sequence counters
     alignas(kCacheLineSize) std::atomic<uint32_t> foregroundExeSeq{0U};
