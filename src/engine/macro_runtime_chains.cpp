@@ -311,6 +311,9 @@ void MacroRuntime::BeginActionStep(
         }
 
         const auto& act = activeSnap_->actions[inst.pc];
+        if (act.telemetrySlot != mask::core::kNoTelemetrySlot) {
+            sharedState_.graphTelemetry.Stamp(act.telemetrySlot, currentTsc);
+        }
         switch (act.kind) {
             case mask::rules::ActionNodeKind::KeyAction: {
                 const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
@@ -648,6 +651,13 @@ void MacroRuntime::BeginActionStep(
                 EmitBridgeCommand(RuntimeBridgeKind::RunCommand, rule, act, inst.pc);
                 ++inst.pc;
                 break;
+
+            case mask::rules::ActionNodeKind::StopFlow: {
+                // This single-threaded runtime ends the current chain for every scope; the
+                // ParallelRuleScheduler (live engine) also honours EntireFlow / AllFlows.
+                StopAndReleaseChainInstance(static_cast<size_t>(&inst - chainPool_.data()));
+                return;
+            }
         }
         previousTargetTsc = currentTsc;
     }

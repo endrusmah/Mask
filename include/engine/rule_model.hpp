@@ -121,6 +121,9 @@ struct ChainSettings {
     JitterConfig      jitter{};         // Deprecated: always Exact/0 (timing jitter is node-local only)
     bool              releaseToAbort{false};
     FeedbackMode      feedback{FeedbackMode::None};
+    // Appended (graph compiler): chains compiled from the same graph flow share a non-zero group
+    // id so a Stop "Entire flow" action can cancel all of them. 0 = not part of a graph flow.
+    uint32_t          flowGroupId{0};
 };
 
 // =====================================================================================
@@ -147,7 +150,10 @@ enum class TriggerMode : uint8_t {
     TapThenHold  = 6,
     Chord        = 7,
     Socd         = 8,
-    AlwaysActive = 9
+    AlwaysActive = 9,
+    // Appended (graph compiler):
+    Press        = 10, // Fires on press and runs to completion (release does not cancel)
+    Release      = 11  // Fires when the key/button is released
 };
 
 enum class SocdMode : uint8_t {
@@ -175,6 +181,7 @@ struct TriggerNode {
     bool                       permissiveHold{false};
     bool                       holdOnOtherKey{false};
     SocdMode                   socdMode{SocdMode::LastInput};
+    uint16_t                   telemetrySlot{0}; // Graph telemetry slot stamped on fire (0 = none)
 
     void AddSecondaryCode(uint16_t vk, std::string_view code = {});
 };
@@ -311,7 +318,8 @@ enum class ActionNodeKind : uint8_t {
     WarpToMonitor = 14,
     SwitchProfile = 15,
     LaunchProgram = 16,
-    RunCommand    = 17
+    RunCommand    = 17,
+    StopFlow      = 18  // Appended (graph compiler): ends the run / flow / all flows
 };
 
 enum class KeyActionMode : uint8_t {
@@ -467,6 +475,16 @@ struct CommandActionData {
     bool        untrustedImport{false};
 };
 
+enum class StopScope : uint8_t {
+    ThisRun    = 0, // End this chain instance
+    EntireFlow = 1, // Also cancel running chains with the same ChainSettings::flowGroupId
+    AllFlows   = 2  // Cancel every running chain
+};
+
+struct StopFlowData {
+    StopScope scope{StopScope::ThisRun};
+};
+
 struct ActionNode {
     ActionNodeKind    kind{ActionNodeKind::KeyAction};
     KeyActionData     keyAction{};
@@ -483,6 +501,8 @@ struct ActionNode {
     WarpToMonitorData warpToMonitor{};
     SwitchProfileData switchProfile{};
     CommandActionData command{};
+    StopFlowData      stopFlow{};      // Appended (graph compiler)
+    uint16_t          telemetrySlot{0}; // Graph telemetry slot stamped on execution (0 = none)
 };
 
 // =====================================================================================

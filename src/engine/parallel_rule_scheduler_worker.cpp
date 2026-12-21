@@ -60,6 +60,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         const uint32_t myCancelGen = slot.jobExpectedCancelGen;
 
         if (snap != nullptr && !slot.stopRequested.load(std::memory_order_acquire)) {
+            sharedState_.graphTelemetry.activeInstances.fetch_add(1U, std::memory_order_relaxed);
             for (;;) {
                 ExecuteRuleOnWorker(
                     slotIdx,
@@ -94,6 +95,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                 }
                 break;
             }
+            sharedState_.graphTelemetry.activeInstances.fetch_sub(1U, std::memory_order_relaxed);
         } else {
             outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
             slot.exclusiveMouseLockHeld = false;
@@ -228,8 +230,14 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         return true;
     };
 
+    bool stoppedByFlow = false;
+    auto& graphTelemetry = sharedState_.graphTelemetry;
+
     while (pc < ruleEnd && !isCancelled()) {
         const auto& act = snap.actions[pc];
+        if (act.telemetrySlot != mask::core::kNoTelemetrySlot) {
+            graphTelemetry.Stamp(act.telemetrySlot, mask::timing::TimingEngine::ReadTsc());
+        }
 
         switch (act.kind) {
             case mask::rules::ActionNodeKind::KeyAction: {
@@ -431,6 +439,9 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                         if (tap.kind == mask::rules::ActionNodeKind::KeyAction &&
                             tap.subMode == static_cast<uint8_t>(mask::rules::KeyActionMode::Tap) &&
                             instantTap(tap)) {
+                            if (tap.telemetrySlot != mask::core::kNoTelemetrySlot) {
+                                graphTelemetry.Stamp(tap.telemetrySlot, mask::timing::TimingEngine::ReadTsc());
+                            }
                             if (!repeatInstant(tap.vkCode, act.repeatCount, act.flagA && triggerVk)) return;
                             pc += 3U;
                             break;
@@ -630,11 +641,33 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 EmitBridgeCommand(snap, RuntimeBridgeKind::RunCommand, rule, act, pc);
                 ++pc;
                 break;
+
+            case mask::rules::ActionNodeKind::StopFlow: {
+                const auto scope = static_cast<mask::rules::StopScope>(act.subMode);
+                if (scope != mask::rules::StopScope::ThisRun) {
+                    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
+                        if (i == slotIdx || !workers_[i].busy.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        if (scope == mask::rules::StopScope::EntireFlow) {
+                            const auto* other = snap.GetRule(workers_[i].assignedRuleIndex.load(std::memory_order_acquire));
+                            if (other == nullptr || rule.flowGroupId == 0U || other->flowGroupId != rule.flowGroupId) {
+                                continue;
+                            }
+                        }
+                        CancelWorkerSlot(i);
+                    }
+                }
+                stoppedByFlow = true;
+                pc = ruleEnd;
+                break;
+            }
         }
     }
 
     // Hold-until-release: park at 0% CPU until cancelled on key release / condition fall / abort
-    if (!isCancelled() &&
+    if (!stoppedByFlow &&
+        !isCancelled() &&
         triggeredByHold &&
         (heldAnyKey || heldAnyGamepad || slot.momentaryLayerMask != 0U || slot.exclusiveMouseLockHeld)) {
         while (!isCancelled()) {

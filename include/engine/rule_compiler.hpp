@@ -174,6 +174,10 @@ struct CompiledAction {
     uint32_t  radialMenuIndex{kInvalidIndex};
     uint32_t  commandIndex{kInvalidIndex};
     StringRef profileIdRef{};
+
+    // Graph telemetry slot stamped into EngineSharedState::graphTelemetry when this action
+    // starts executing (0 = none). StopFlow keeps its StopScope in subMode.
+    uint16_t telemetrySlot{0};
 };
 
 struct CompiledRule {
@@ -228,6 +232,11 @@ struct CompiledRule {
     bool     hasHoldWhileHeldAction{false};
     bool     hasMomentaryLayerAction{false};
     bool     hasHeldGamepadAction{false};
+
+    // Graph telemetry: trigger slot stamped when the chain fires (0 = none) and the flow group
+    // shared by chains compiled from the same graph flow (0 = none).
+    uint16_t telemetrySlot{0};
+    uint32_t flowGroupId{0};
 
     [[nodiscard]] uint8_t EffectiveLayerRank(uint32_t activeLayerMask) const noexcept {
         const uint32_t matched = layerGateMask & activeLayerMask;

@@ -28,7 +28,9 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
             }
             if (rule.triggerMode != mask::rules::TriggerMode::Hold &&
                 rule.triggerMode != mask::rules::TriggerMode::Toggle &&
-                rule.triggerMode != mask::rules::TriggerMode::Tap) {
+                rule.triggerMode != mask::rules::TriggerMode::Tap &&
+                rule.triggerMode != mask::rules::TriggerMode::Press &&
+                rule.triggerMode != mask::rules::TriggerMode::Release) {
                 continue;
             }
             if ((rule.layerGateMask & layerMask) == 0U ||
@@ -37,6 +39,12 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
             }
 
             const uint32_t ruleIdx = rule.ruleIndex;
+
+            // On-release rules fire from the key-up branch below; the press only claims the key.
+            if (rule.triggerMode == mask::rules::TriggerMode::Release) {
+                anyRuleMatched = true;
+                continue;
+            }
 
             // Composite Hold + dynamic condition (ScreenRoi / AudioPeak / StateCheck)
             if (rule.triggerMode == mask::rules::TriggerMode::Hold &&
@@ -151,6 +159,25 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
         if ((rawFallbackAllowed || wasChordFallbackHeld) && !hadActiveOnVk) {
             chordFallbackPressedVkBits_[b >> 6U] &= ~fbBit;
             (void)outputHub_.SetKeyUp(kCoordinatorWorkerId, 1U, vk);
+        }
+
+        // On-release rules (graph "On release" triggers) fire after release handling.
+        for (const auto& rule : activeSnap_->rules) {
+            if (!rule.enabled || rule.triggerVk != vk ||
+                rule.triggerMode != mask::rules::TriggerMode::Release) {
+                continue;
+            }
+            if ((rule.layerGateMask & layerMask) == 0U ||
+                !MatchesAppOverride(*activeSnap_, rule, fgExeLower)) {
+                continue;
+            }
+            bool skipFirst = false;
+            if (!EvaluateRuleEntryConditions(*activeSnap_, rule, currentTsc, coordPrngState_, skipFirst)) {
+                continue;
+            }
+            TriggerRuleChain(rule.ruleIndex, vk, false, false, 0xFFU, eventTsc, currentTsc, skipFirst);
+            PushInspectorTelemetry(activeSnap_, vk, false, static_cast<int32_t>(rule.ruleIndex), eventTsc, currentTsc,
+                                   0xFFU, "Release Matched");
         }
     }
 }
@@ -290,6 +317,9 @@ void ParallelRuleScheduler::TriggerRuleChain(
         if (rule.cooldownNs > 0ULL && ruleIndex < kMaxCompiledTrackedRules) {
             ruleCooldownExpireTsc_[ruleIndex] = currentTsc + timingEngine_.NanosecondsToTsc(rule.cooldownNs);
         }
+        if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
+            NoteGraphTriggerFired(*activeSnap_, rule, currentTsc, true);
+        }
         if (!rule.atomicTapDownNs && !mask::core::kMinimumPulseFloorNs &&
             !mask::input::InputDispatcher::IsWheelVirtualKey(rule.atomicTapVk) &&
             !HasActiveAuxTimedReleaseForVk(rule.atomicTapVk)) {
@@ -366,6 +396,21 @@ void ParallelRuleScheduler::TriggerRuleChain(
         skipFirstAction);
 }
 
+void ParallelRuleScheduler::NoteGraphTriggerFired(
+    const CompiledRuleSnapshot& snap,
+    const CompiledRule& rule,
+    uint64_t tsc,
+    bool stampFirstAction
+) noexcept {
+    auto& t = sharedState_.graphTelemetry;
+    t.Stamp(rule.telemetrySlot, tsc);
+    t.triggerActivations.fetch_add(1ULL, std::memory_order_relaxed);
+    // The coordinator's atomic single-tap path runs the first action without a worker.
+    if (stampFirstAction && rule.actionCount > 0U && rule.firstActionIdx < snap.actions.size()) {
+        t.Stamp(snap.actions[rule.firstActionIdx].telemetrySlot, tsc);
+    }
+}
+
 void ParallelRuleScheduler::LaunchOnFreeWorker(
     uint32_t ruleIndex,
     uint16_t triggerVk,
@@ -394,6 +439,9 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     }
 
     const auto& rule = ownedSnapshot_->rules[ruleIndex];
+    if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
+        NoteGraphTriggerFired(*ownedSnapshot_, rule, launchTsc, false);
+    }
     if (rule.feedback == mask::rules::FeedbackMode::AudioTick) {
         EmitBridgeCommand(*ownedSnapshot_, RuntimeBridgeKind::FeedbackAudio, rule, CompiledAction{}, kInvalidIndex);
     } else if (rule.feedback == mask::rules::FeedbackMode::Toast) {

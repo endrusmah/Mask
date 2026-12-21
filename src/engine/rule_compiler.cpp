@@ -555,6 +555,8 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
         // Timing jitter is strictly node-local; chain-level jitter is forced Exact/0.
         cr.jitterMode       = mask::rules::JitterMode::Exact;
         cr.jitterPct        = 0U;
+        cr.telemetrySlot    = src.trigger.telemetrySlot;
+        cr.flowGroupId      = src.settings.flowGroupId;
 
         // Trigger
         cr.triggerType     = src.trigger.type;
@@ -614,6 +616,7 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
             const uint32_t actIdx = static_cast<uint32_t>(snap->actions.size());
             CompiledAction ca{};
             ca.kind = an.kind;
+            ca.telemetrySlot = an.telemetrySlot;
 
             auto resolveJitter = [&](const std::optional<mask::rules::JitterConfig>& ov) noexcept {
                 if (ov.has_value()) {
@@ -823,6 +826,12 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
                     ca.flagA            = an.command.untrustedImport;
                     ca.commandIndex     = static_cast<uint32_t>(snap->commands.size());
                     snap->commands.push_back(cmd);
+                    break;
+                }
+
+                case mask::rules::ActionNodeKind::StopFlow: {
+                    ca.subMode = (std::min<uint8_t>)(static_cast<uint8_t>(an.stopFlow.scope),
+                                                     static_cast<uint8_t>(mask::rules::StopScope::AllFlows));
                     break;
                 }
             }
