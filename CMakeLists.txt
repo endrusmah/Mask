@@ -16,45 +16,20 @@ endif()
 
 find_program(DOTNET_EXECUTABLE dotnet)
 
+# Every .cpp under src/<domain>/ is part of MaskEngine (the .NET provisioner lives in src/hid/provisioner
+# and is built separately below). CONFIGURE_DEPENDS re-globs on build, so adding or splitting a file
+# needs no edit here. See docs/FILE_MAP.md for what each folder owns.
+file(GLOB_RECURSE MASK_ENGINE_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+)
+list(FILTER MASK_ENGINE_SOURCES EXCLUDE REGEX "/src/hid/provisioner/")
+file(GLOB_RECURSE MASK_ENGINE_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
+)
+
 add_executable(MaskEngine
-    src/main.cpp
-    src/app_window.cpp
-    src/app_commands.cpp
-    src/app_tray.cpp
-    src/app_settings_io.cpp
-    src/app_engine_threads.cpp
-    src/app_selftest.cpp
-    src/app_model.cpp
-    src/app_settings.cpp
-    src/rule_model.cpp
-    src/rule_compiler.cpp
-    src/profile_json.cpp
-    src/profile_json_v3.cpp
-    src/ui_anim.cpp
-    src/ui_gpu_renderer.cpp
-    src/app_view.cpp
-    src/app_view_canvas.cpp
-    src/app_view_popovers.cpp
-    src/app_view_keymap.cpp
-    src/app_view_settings.cpp
-    src/radial_overlay.cpp
-    src/macro_recorder.cpp
-    src/app_switcher.cpp
-    src/timing_engine.cpp
-    src/native_hid_transport.cpp
-    src/hidmaestro_bridge.cpp
-    src/input_pipeline.cpp
-    src/gamepad_engine.cpp
-    src/macro_runtime.cpp
-    src/macro_runtime_avx2.cpp
-    src/parallel_output_hub.cpp
-    src/parallel_rule_scheduler.cpp
-    src/eyedropper_overlay.cpp
-    src/pixel_trigger_engine.cpp
-    src/audio_trigger_engine.cpp
-    src/complex_sequence_engine.cpp
-    src/remap_engine.cpp
-    src/watchdog.cpp
+    ${MASK_ENGINE_SOURCES}
+    ${MASK_ENGINE_HEADERS}
     resources/mask.rc
 )
 
@@ -84,7 +59,7 @@ target_compile_options(MaskEngine PRIVATE
 )
 
 # Isolate AVX2 codegen strictly to the CPUID-gated runtime kernel TU.
-set_source_files_properties(src/macro_runtime_avx2.cpp PROPERTIES
+set_source_files_properties(src/engine/macro_runtime_avx2.cpp PROPERTIES
     COMPILE_OPTIONS "/arch:AVX2"
 )
 
@@ -93,7 +68,7 @@ target_link_options(MaskEngine PRIVATE
     /SUBSYSTEM:WINDOWS
 )
 
-# 100% Native Win32 links only — ZERO .NET / hostfxr / mscoree / coreclr dependency.
+# 100% Native Win32 links only â€” ZERO .NET / hostfxr / mscoree / coreclr dependency.
 target_link_libraries(MaskEngine PRIVATE
     ole32
     setupapi
@@ -124,7 +99,7 @@ if(DOTNET_EXECUTABLE)
     add_custom_command(
         OUTPUT "${MASK_PROVISIONER_STAMP}"
         COMMAND ${CMAKE_COMMAND} -E env --unset=LIB
-                "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/src/provisioner/Mask.HIDMaestroProvisioner.csproj"
+                "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/src/hid/provisioner/Mask.HIDMaestroProvisioner.csproj"
                 -c Release
                 -o "$<TARGET_FILE_DIR:MaskEngine>"
                 --nologo
@@ -134,8 +109,8 @@ if(DOTNET_EXECUTABLE)
                 "$<TARGET_FILE_DIR:MaskEngine>/HIDMaestro.Core.dll"
         COMMAND ${CMAKE_COMMAND} -E touch "${MASK_PROVISIONER_STAMP}"
         DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/provisioner/Mask.HIDMaestroProvisioner.csproj"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/provisioner/Program.cs"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/hid/provisioner/Mask.HIDMaestroProvisioner.csproj"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/hid/provisioner/Program.cs"
             "${CMAKE_CURRENT_SOURCE_DIR}/lib/HIDMaestro.Core.dll"
         COMMENT "Building MaskHidProvisioner.exe (cold-path only, triggered when provisioner inputs change)..."
         VERBATIM

@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "dgSpecHash": "kDv1YHg3Utk=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\user\\Desktop\\Projects\\Mask\\src\\hid\\provisioner\\Mask.HIDMaestroProvisioner.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\user\\.nuget\\packages\\microsoft.windows.sdk.net.ref\\10.0.26100.57\\microsoft.windows.sdk.net.ref.10.0.26100.57.nupkg.sha512"
+  ],
+  "logs": []
+}
