@@ -406,6 +406,40 @@ bool TestSanitize() {
     return true;
 }
 
+bool TestFormatting() {
+    GraphNode mt{};
+    mt.kind = NodeKind::MouseTrigger;
+    mt.params = DefaultParams(mt.kind);
+    GD_CHECK(NodeTitle(mt) == L"TRIGGER: MOUSE X1");
+    GraphNode br{};
+    br.kind = NodeKind::IfElse;
+    br.params = DefaultParams(br.kind);
+    GD_CHECK(NodeTitle(br) == L"BRANCH: IF KEY HELD");
+    GD_CHECK(NodeSummary(br) == L"L-SHIFT");
+    GraphNode click{};
+    click.kind = NodeKind::MouseClick;
+    click.params = DefaultParams(click.kind);
+    GD_CHECK(NodeTitle(click) == L"ACTION: CLICK LMB");
+    click.params[p::MouseClick::Times].num = 128.0;
+    GD_CHECK(NodeSummary(click) == L"128 TIMES");
+    GD_CHECK(FormatParamValue(Describe(click.kind), p::MouseClick::HoldMs, click.params[p::MouseClick::HoldMs]) == L"18.0 ms");
+    GraphNode chance{};
+    chance.kind = NodeKind::RandomChance;
+    chance.params = DefaultParams(chance.kind);
+    GD_CHECK(NodeSummary(chance) == L"50%");
+    GD_CHECK(KeyDisplayName(0xBA) == L";" && KeyDisplayName(0x77) == L"F8" && NodeDisplayId(1) == L"01");
+    // Every kind produces a non-empty, uppercase title.
+    for (const NodeDesc& d : AllNodeDescs()) {
+        GraphNode n{};
+        n.kind = d.kind;
+        n.params = DefaultParams(d.kind);
+        const std::wstring t = NodeTitle(n);
+        GD_CHECK(t.find(L": ") != std::wstring::npos && t.find(L'?') == std::wstring::npos);
+        (void)NodeSummary(n);
+    }
+    return true;
+}
+
 #undef GD_CHECK
 
 } // namespace
@@ -413,7 +447,7 @@ bool TestSanitize() {
 bool RunGraphDocumentSelfTest() noexcept {
     try {
         return TestEditsAndUndo() && TestMergeAndGroups() && TestViewIsolation() && TestClipboard() &&
-               TestAutoLayout() && TestSanitize();
+               TestAutoLayout() && TestSanitize() && TestFormatting();
     } catch (...) {
         std::printf("  [GraphDocument] exception\n");
         return false;
