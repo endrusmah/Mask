@@ -1,6 +1,9 @@
 #include "app/app.hpp"
 #include "persist/profile_json.hpp"
 #include "persist/profile_json_v3.hpp"
+#include "graph/graph_document.hpp"
+#include "graph/graph_store.hpp"
+#include "graph/graph_compiler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -582,6 +585,18 @@ int App::RunSelfTest() noexcept {
 
     RunCheck("ProfileJsonV3SelfTest (Schema v3 Roundtrip, Workspace GlobalBase Override, .bak Fallback)",
              []() noexcept { return mask::profile_json_v3::RunProfileJsonV3SelfTest(); },
+             passed, total, logOut);
+
+    RunCheck("GraphDocument (Edits, Undo/Redo, Clipboard, Sanitize)",
+             []() noexcept { return mask::graph::RunGraphDocumentSelfTest(); },
+             passed, total, logOut);
+
+    RunCheck("GraphStore (Bank .bin Atomic Save, JSON v3 Roundtrip, Trust Gate, Legacy Import)",
+             []() noexcept { return mask::graph::RunGraphStoreSelfTest(); },
+             passed, total, logOut);
+
+    RunCheck("GraphCompiler (Flows, Loops, Branches, Link Settings, Telemetry Slots)",
+             []() noexcept { return mask::graph::RunGraphCompilerSelfTest(); },
              passed, total, logOut);
 
     std::printf("--------------------------------\n");
