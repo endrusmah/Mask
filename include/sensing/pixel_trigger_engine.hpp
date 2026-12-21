@@ -231,7 +231,6 @@ private:
 
     void SignalWake() noexcept;
     void PublishPreview(const ColorTriggerPreviewSnapshot& snap) noexcept;
-    void PushAuxCommand(const mask::core::AuxOutputCommand& cmd) noexcept;
 
     static DWORD WINAPI WorkerThreadProc(LPVOID param) noexcept;
     void WaitForNextTick(HANDLE waitTimer, uint32_t intervalUs) noexcept;
