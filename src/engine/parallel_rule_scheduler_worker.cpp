@@ -1,0 +1,837 @@
+// ParallelRuleScheduler worker pool: parked worker threads, phase-locked waits and the
+// compiled action interpreter (ExecuteRuleOnWorker / Bezier), plus worker cancellation.
+// This is the real-time hot path: no allocation, no blocking locks.
+
+#include "parallel_rule_scheduler_internal.hpp"
+
+namespace mask::runtime {
+
+// =====================================================================================
+//  Worker Pool & Phase-Locked Execution
+// =====================================================================================
+
+void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
+    auto& slot = workers_[slotIdx];
+    uint32_t seenCmdGen = 0U;
+    HANDLE mmcss = nullptr;
+    bool boosted = false;
+
+    while (!slot.stopRequested.load(std::memory_order_acquire)) {
+        const uint32_t curCmdGen = slot.commandGen.load(std::memory_order_acquire);
+        if (curCmdGen == seenCmdGen) {
+            if (boosted) {
+                if (slot.wakeEvent != nullptr) {
+                    (void)WaitForSingleObject(slot.wakeEvent, 50U);
+                } else {
+                    Sleep(1U);
+                }
+                if (slot.stopRequested.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (slot.commandGen.load(std::memory_order_acquire) == seenCmdGen) {
+                    mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
+                    mmcss = nullptr;
+                    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    boosted = false;
+                }
+                continue;
+            }
+            if (slot.wakeEvent != nullptr) {
+                (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
+            } else {
+                Sleep(1U);
+            }
+            continue;
+        }
+
+        seenCmdGen = curCmdGen;
+        if (!boosted) {
+            mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
+            boosted = true;
+        }
+
+        std::shared_ptr<const CompiledRuleSnapshot> snap = slot.jobSnapshot;
+        const uint32_t ruleIdx     = slot.jobRuleIndex;
+        const uint16_t trigVk      = slot.jobTriggerVk;
+        bool byHold                = slot.jobTriggeredByHold;
+        bool byAlways              = slot.jobTriggeredByAlwaysActive;
+        bool skipFirst             = slot.jobSkipFirstAction;
+        uint64_t launchTsc         = slot.jobLaunchTsc;
+        const uint32_t myCancelGen = slot.jobExpectedCancelGen;
+
+        if (snap != nullptr && !slot.stopRequested.load(std::memory_order_acquire)) {
+            for (;;) {
+                ExecuteRuleOnWorker(
+                    slotIdx,
+                    *snap,
+                    ruleIdx,
+                    trigVk,
+                    byHold,
+                    byAlways,
+                    skipFirst,
+                    launchTsc,
+                    myCancelGen
+                );
+
+                outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
+                slot.exclusiveMouseLockHeld = false;
+                ReleaseMomentaryLayers(slot.momentaryLayerMask);
+
+                const bool cancelled = slot.stopRequested.load(std::memory_order_acquire) ||
+                                       (slot.cancelGen.load(std::memory_order_acquire) != myCancelGen);
+                if (!cancelled &&
+                    ruleIdx < kMaxCompiledTrackedRules &&
+                    rulePendingQueue_[ruleIdx].exchange(false, std::memory_order_acq_rel)) {
+                    if (!sharedState_.automationPaused.load(std::memory_order_acquire) &&
+                        !TriggersSuppressed() &&
+                        snap->generation == cachedSnapshotGen_.load(std::memory_order_acquire)) {
+                        byHold    = false;
+                        byAlways  = false;
+                        skipFirst = false;
+                        launchTsc = mask::timing::TimingEngine::ReadTsc();
+                        continue;
+                    }
+                }
+                break;
+            }
+        } else {
+            outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
+            slot.exclusiveMouseLockHeld = false;
+            ReleaseMomentaryLayers(slot.momentaryLayerMask);
+        }
+
+        slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
+        slot.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
+        slot.assignedTriggerVk.store(0U, std::memory_order_release);
+        slot.assignedChordIndex.store(0xFFU, std::memory_order_release);
+        slot.assignedTriggeredByHold.store(false, std::memory_order_release);
+        slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
+        slot.jobSnapshot.reset();
+        slot.busy.store(false, std::memory_order_release);
+    }
+
+    if (boosted) {
+        mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+}
+
+bool ParallelRuleScheduler::WaitPhaseLocked(
+    WorkerSlot& slot,
+    uint64_t targetTsc,
+    uint32_t expectedCancelGen
+) const noexcept {
+    for (;;) {
+        if (slot.stopRequested.load(std::memory_order_acquire) ||
+            slot.cancelGen.load(std::memory_order_acquire) != expectedCancelGen) {
+            return false;
+        }
+        if (mask::timing::TimingEngine::ReadTsc() >= targetTsc) {
+            return true;
+        }
+        if (timingEngine_.WaitUntilTscOrCancel(
+                targetTsc,
+                slot.waitTimer,
+                slot.wakeEvent,
+                &slot.cancelGen,
+                expectedCancelGen)) {
+            return true;
+        }
+    }
+}
+
+void ParallelRuleScheduler::ExecuteRuleOnWorker(
+    size_t slotIdx,
+    const CompiledRuleSnapshot& snap,
+    uint32_t ruleIndex,
+    uint16_t triggerVk,
+    bool triggeredByHold,
+    bool triggeredByAlwaysActive,
+    bool skipFirstAction,
+    uint64_t launchTsc,
+    uint32_t myCancelGen
+) noexcept {
+    if (ruleIndex >= snap.rules.size()) {
+        return;
+    }
+    auto& slot = workers_[slotIdx];
+    const auto& rule = snap.rules[ruleIndex];
+    const uint8_t workerId   = static_cast<uint8_t>(slotIdx);
+    const uint8_t tier       = static_cast<uint8_t>(rule.priority);
+    const int32_t ruleIdxInt = static_cast<int32_t>(ruleIndex);
+    const uint32_t ruleEnd   = rule.firstActionIdx + rule.actionCount;
+
+    const uint64_t runawayClampTsc = timingEngine_.NanosecondsToTsc(50'000'000ULL);
+    uint64_t nextTargetTsc = launchTsc;
+    auto advancePhaseLocked = [&](uint64_t stepTsc) noexcept -> bool {
+        if (slot.stopRequested.load(std::memory_order_acquire) ||
+            slot.cancelGen.load(std::memory_order_acquire) != myCancelGen) {
+            return false;
+        }
+        if (stepTsc == 0ULL) {
+            return true;
+        }
+        const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+        if (nowTsc > nextTargetTsc && (nowTsc - nextTargetTsc) > runawayClampTsc) {
+            nextTargetTsc = nowTsc;
+        }
+        nextTargetTsc += stepTsc;
+        return WaitPhaseLocked(slot, nextTargetTsc, myCancelGen);
+    };
+
+    if (rule.exclusiveMouseLock) {
+        outputHub_.SetExclusiveMouseLock(workerId, tier, true);
+        slot.exclusiveMouseLockHeld = true;
+    }
+
+    uint32_t pc = rule.firstActionIdx + (skipFirstAction ? 1U : 0U);
+    std::array<CompiledLoopFrame, kMaxLoopDepth> loopStack{};
+    uint8_t loopDepth = 0U;
+    bool heldAnyKey     = false;
+    bool heldAnyGamepad = false;
+
+    auto isCancelled = [&]() noexcept -> bool {
+        return slot.stopRequested.load(std::memory_order_acquire) ||
+               slot.cancelGen.load(std::memory_order_acquire) != myCancelGen;
+    };
+
+    auto instantTap = [](const CompiledAction& a) noexcept {
+        return a.vkCode && a.vkCode < 256U && !a.downNs && !a.upNs &&
+               !mask::input::InputDispatcher::IsWheelVirtualKey(a.vkCode);
+    };
+    auto repeatInstant = [&](uint16_t vk, uint32_t count, bool checkHold) noexcept {
+        const bool forever = !count;
+        // Bound queued work and wait outside the compositor lock. Recheck
+        // the shared depth only after using up this worker's local allowance.
+        const uint64_t limit = (forever || checkHold || rule.releaseToAbort) ? 8 : 128;
+        uint64_t allowance = 0;
+        do {
+            if (!allowance) {
+                unsigned spins = 0;
+                for (;;) {
+                    const auto pending = outputHub_.PendingEdges(vk);
+                    if (pending + 2 <= limit) {
+                        allowance = (limit - pending) / 2;
+                        break;
+                    }
+                    if (isCancelled() || !outputHub_.IsRunning()) return false;
+                    if (checkHold && !IsPhysicallyHeld(triggerVk)) return true;
+                    if (++spins == 256) { SwitchToThread(); spins = 0; }
+                    else _mm_pause();
+                }
+            }
+            --allowance;
+            if (isCancelled()) return false;
+            if (checkHold && !IsPhysicallyHeld(triggerVk)) return true;
+            if (!outputHub_.TapInstant(workerId, tier, vk, ruleIdxInt)) return false;
+        } while (forever || --count);
+        return true;
+    };
+
+    while (pc < ruleEnd && !isCancelled()) {
+        const auto& act = snap.actions[pc];
+
+        switch (act.kind) {
+            case mask::rules::ActionNodeKind::KeyAction: {
+                const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
+                if (mode == mask::rules::KeyActionMode::Tap) {
+                    if (instantTap(act)) {
+                        if (!outputHub_.TapInstant(workerId, tier, act.vkCode, ruleIdxInt)) return;
+                        ++pc;
+                        break;
+                    }
+                    if (act.vkCode != 0U) {
+                        (void)outputHub_.SetKeyDown(workerId, tier, act.vkCode, ruleIdxInt);
+                    }
+                    const uint64_t downTsc = ApplyJitterAndSpeedTsc(
+                        act.downNs,
+                        rule.speedScale,
+                        static_cast<mask::rules::JitterMode>(act.effectiveJitterMode),
+                        act.effectiveJitterPct,
+                        slot.prngState);
+                    if (!advancePhaseLocked(downTsc)) {
+                        return;
+                    }
+                    if (act.vkCode != 0U && !mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {
+                        (void)outputHub_.SetKeyUp(workerId, tier, act.vkCode, ruleIdxInt);
+                    }
+                    const uint64_t upTsc = ApplyJitterAndSpeedTsc(
+                        act.upNs,
+                        rule.speedScale,
+                        static_cast<mask::rules::JitterMode>(act.effectiveJitterMode),
+                        act.effectiveJitterPct,
+                        slot.prngState);
+                    if (!advancePhaseLocked(upTsc)) {
+                        return;
+                    }
+                } else if (mode == mask::rules::KeyActionMode::HoldWhileHeld) {
+                    if (act.vkCode != 0U) {
+                        (void)outputHub_.SetKeyDown(workerId, tier, act.vkCode, ruleIdxInt);
+                        if (!mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {
+                            heldAnyKey = true;
+                        }
+                    }
+                } else if (mode == mask::rules::KeyActionMode::DownOnly) {
+                    if (act.vkCode != 0U) {
+                        (void)outputHub_.SetKeyDown(kCoordinatorWorkerId, tier, act.vkCode, ruleIdxInt);
+                    }
+                } else if (mode == mask::rules::KeyActionMode::UpOnly) {
+                    if (act.vkCode != 0U) {
+                        (void)outputHub_.SetKeyUp(workerId, tier, act.vkCode, ruleIdxInt);
+                        (void)outputHub_.SetKeyUp(kCoordinatorWorkerId, tier, act.vkCode, ruleIdxInt);
+                    }
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::RepeatOutput: {
+                uint32_t remaining = act.repeatCount;
+                const bool infinite = (act.repeatCount == 0U);
+                if (instantTap(act) && !act.deltaX && !act.deltaY) {
+                    const bool checkHold = infinite && triggeredByHold && !triggeredByAlwaysActive &&
+                        rule.triggerMode == mask::rules::TriggerMode::Hold && triggerVk;
+                    if (!repeatInstant(act.vkCode, remaining, checkHold) || (checkHold && !IsPhysicallyHeld(triggerVk))) return;
+                    ++pc;
+                    break;
+                }
+                // Convert exact pulse timings once per repeat train. Randomized
+                // timing stays per edge to preserve the PRNG stream.
+                const auto jitter = static_cast<mask::rules::JitterMode>(act.effectiveJitterMode);
+                const bool exact = !act.effectiveJitterPct || jitter == mask::rules::JitterMode::Exact;
+                auto ticks = [&](uint64_t ns) {
+                    return ApplyJitterAndSpeedTsc(ns, rule.speedScale, jitter, act.effectiveJitterPct, slot.prngState);
+                };
+                const auto fixedDown = exact ? ticks(act.downNs) : 0ULL;
+                const auto fixedUp = exact ? ticks(act.upNs) : 0ULL;
+                for (;;) {
+                    if (isCancelled()) {
+                        return;
+                    }
+                    if (infinite && triggeredByHold && !triggeredByAlwaysActive &&
+                        rule.triggerMode == mask::rules::TriggerMode::Hold &&
+                        triggerVk != 0U && !IsPhysicallyHeld(triggerVk)) {
+                        return;
+                    }
+                    if (act.vkCode != 0U) {
+                        (void)outputHub_.SetKeyDown(workerId, tier, act.vkCode, ruleIdxInt);
+                    }
+                    if (act.deltaX != 0 || act.deltaY != 0) {
+                        (void)outputHub_.SetMouseDelta(workerId, tier, act.deltaX, act.deltaY, 0, 0, ruleIdxInt);
+                    }
+
+                    const auto downTsc = exact ? fixedDown : ticks(act.downNs);
+                    if (!advancePhaseLocked(downTsc)) {
+                        return;
+                    }
+
+                    if (act.vkCode != 0U && !mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {
+                        (void)outputHub_.SetKeyUp(workerId, tier, act.vkCode, ruleIdxInt);
+                    }
+
+                    const auto upTsc = exact ? fixedUp : ticks(act.upNs);
+                    if (!advancePhaseLocked(upTsc)) {
+                        return;
+                    }
+
+                    if (!infinite) {
+                        if (remaining <= 1U) {
+                            break;
+                        }
+                        --remaining;
+                    }
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::PointerDelta: {
+                const auto pmode = static_cast<mask::rules::PointerDeltaMode>(act.subMode);
+                const uint64_t durTsc = ApplyJitterAndSpeedTsc(
+                    act.durationNs,
+                    rule.speedScale,
+                    mask::rules::JitterMode::Exact,
+                    0U,
+                    slot.prngState);
+                if (pmode == mask::rules::PointerDeltaMode::RelativeBezier) {
+                    if (!ExecuteBezierOnWorker(slotIdx, snap, rule, act, nextTargetTsc, myCancelGen)) {
+                        return;
+                    }
+                } else if (pmode == mask::rules::PointerDeltaMode::AbsoluteMove) {
+                    (void)outputHub_.SetAbsoluteCursorMove(workerId, tier, act.deltaX, act.deltaY, ruleIdxInt);
+                    if (!advancePhaseLocked(durTsc)) {
+                        return;
+                    }
+                } else if (pmode == mask::rules::PointerDeltaMode::Scroll) {
+                    (void)outputHub_.SetMouseDelta(workerId, tier, 0, 0, act.auxParamA, act.auxParamB, ruleIdxInt);
+                    if (!advancePhaseLocked(durTsc)) {
+                        return;
+                    }
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::Wait: {
+                if (act.flagA) {
+                    const uint64_t startWaitTsc = mask::timing::TimingEngine::ReadTsc();
+                    const uint64_t timeoutTsc = (act.auxParamA > 0)
+                        ? (startWaitTsc + timingEngine_.NanosecondsToTsc(static_cast<uint64_t>(act.auxParamA) * 1'000'000ULL))
+                        : kNoDeadline;
+                    const uint64_t pollStepTsc = timingEngine_.NanosecondsToTsc(1'000'000ULL);
+                    for (;;) {
+                        if (isCancelled()) {
+                            return;
+                        }
+                        const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+                        const bool condMet = (act.conditionIndex != kInvalidIndex)
+                            ? EvaluateCompiledCondition(snap, act.conditionIndex, nowTsc, slot.prngState)
+                            : true;
+                        if (condMet || (timeoutTsc < kNoDeadline && nowTsc >= timeoutTsc)) {
+                            nextTargetTsc = nowTsc;
+                            break;
+                        }
+                        if (!advancePhaseLocked(pollStepTsc)) {
+                            return;
+                        }
+                    }
+                } else {
+                    const uint64_t waitTsc = ApplyJitterAndSpeedTsc(
+                        act.durationNs,
+                        rule.speedScale,
+                        static_cast<mask::rules::JitterMode>(act.effectiveJitterMode),
+                        act.effectiveJitterPct,
+                        slot.prngState);
+                    if (!advancePhaseLocked(waitTsc)) {
+                        return;
+                    }
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::LoopStart: {
+                const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+                bool enter = true;
+                if (act.flagA && triggerVk != 0U && !IsPhysicallyHeld(triggerVk)) {
+                    enter = false;
+                }
+                if (enter && act.flagB && act.conditionIndex != kInvalidIndex) {
+                    enter = EvaluateCompiledCondition(snap, act.conditionIndex, nowTsc, slot.prngState);
+                }
+                if (!enter || loopDepth >= kMaxLoopDepth) {
+                    const uint32_t endIdx = (act.jumpTargetA != kInvalidIndex) ? act.jumpTargetA : ruleEnd;
+                    pc = (endIdx < ruleEnd) ? (endIdx + 1U) : ruleEnd;
+                } else {
+                    // Collapse a pure one-tap loop. Conditional and nested
+                    // bodies retain the interpreter's control-flow checks.
+                    if (!act.flagB && pc + 2U < ruleEnd && act.jumpTargetA == pc + 2U &&
+                        snap.actions[pc + 2U].kind == mask::rules::ActionNodeKind::LoopEnd) {
+                        const auto& tap = snap.actions[pc + 1U];
+                        if (tap.kind == mask::rules::ActionNodeKind::KeyAction &&
+                            tap.subMode == static_cast<uint8_t>(mask::rules::KeyActionMode::Tap) &&
+                            instantTap(tap)) {
+                            if (!repeatInstant(tap.vkCode, act.repeatCount, act.flagA && triggerVk)) return;
+                            pc += 3U;
+                            break;
+                        }
+                    }
+                    auto& frame = loopStack[loopDepth++];
+                    frame.loopStartActionIdx  = pc;
+                    frame.remainingIterations = act.repeatCount;
+                    frame.infinite            = (act.repeatCount == 0U);
+                    frame.whileHeld           = act.flagA;
+                    frame.hasWhileCondition   = act.flagB;
+                    frame.whileConditionIdx   = act.conditionIndex;
+                    ++pc;
+                }
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::LoopEnd: {
+                if (loopDepth == 0U) {
+                    ++pc;
+                    break;
+                }
+                auto& frame = loopStack[loopDepth - 1U];
+                const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+                bool cont = !isCancelled();
+                if (cont && frame.whileHeld && triggerVk != 0U && !IsPhysicallyHeld(triggerVk)) {
+                    cont = false;
+                }
+                if (cont && frame.hasWhileCondition && frame.whileConditionIdx != kInvalidIndex) {
+                    cont = EvaluateCompiledCondition(snap, frame.whileConditionIdx, nowTsc, slot.prngState);
+                }
+                if (cont && !frame.infinite) {
+                    if (frame.remainingIterations > 1U) {
+                        --frame.remainingIterations;
+                    } else {
+                        cont = false;
+                    }
+                }
+                if (cont) {
+                    pc = frame.loopStartActionIdx + 1U;
+                } else {
+                    --loopDepth;
+                    ++pc;
+                }
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::IfCheck: {
+                const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+                const bool condTrue = (act.conditionIndex != kInvalidIndex)
+                    ? EvaluateCompiledCondition(snap, act.conditionIndex, nowTsc, slot.prngState)
+                    : false;
+                if (condTrue) {
+                    ++pc;
+                } else {
+                    const uint32_t target = (act.jumpTargetA != kInvalidIndex) ? act.jumpTargetA : ruleEnd;
+                    pc = (target < ruleEnd) ? (target + 1U) : ruleEnd;
+                }
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::ElseBranch: {
+                const uint32_t target = (act.jumpTargetA != kInvalidIndex) ? act.jumpTargetA : ruleEnd;
+                pc = (target < ruleEnd) ? (target + 1U) : ruleEnd;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::EndIf:
+                ++pc;
+                break;
+
+            case mask::rules::ActionNodeKind::LayerAction: {
+                const auto lmode = static_cast<mask::rules::LayerActionMode>(act.subMode);
+                const uint8_t target = act.targetLayer;
+                if (target < mask::core::kMaxLayers) {
+                    switch (lmode) {
+                        case mask::rules::LayerActionMode::Momentary:
+                            AcquireMomentaryLayer(slot.momentaryLayerMask, target);
+                            break;
+                        case mask::rules::LayerActionMode::Toggle:
+                            ToggleLayerBit(target);
+                            break;
+                        case mask::rules::LayerActionMode::OneShot:
+                            ArmOneShotLayer(target, triggerVk);
+                            break;
+                        case mask::rules::LayerActionMode::Set:
+                            SetBaseLayer(target);
+                            break;
+                    }
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::SetVar: {
+                const auto op = static_cast<mask::rules::SetVarOp>(act.subMode);
+                if (act.varSlot < kMaxVarSlots) {
+                    auto& atom = vars_[act.varSlot];
+                    int64_t newVal = 0LL;
+                    switch (op) {
+                        case mask::rules::SetVarOp::Set:
+                            newVal = act.varValueInt;
+                            atom.store(newVal, std::memory_order_release);
+                            break;
+                        case mask::rules::SetVarOp::Inc:
+                            newVal = atom.fetch_add(act.varValueInt, std::memory_order_acq_rel) + act.varValueInt;
+                            break;
+                        case mask::rules::SetVarOp::Dec:
+                            newVal = atom.fetch_sub(act.varValueInt, std::memory_order_acq_rel) - act.varValueInt;
+                            break;
+                        case mask::rules::SetVarOp::Toggle: {
+                            int64_t expected = atom.load(std::memory_order_acquire);
+                            do {
+                                newVal = (expected == 0LL) ? 1LL : 0LL;
+                            } while (!atom.compare_exchange_weak(
+                                expected, newVal, std::memory_order_acq_rel, std::memory_order_acquire));
+                            break;
+                        }
+                    }
+                    if (act.isBuiltinUnlockedVar) {
+                        sharedState_.remapUnlocked.store(newVal != 0LL, std::memory_order_release);
+                    }
+                } else if (act.isBuiltinUnlockedVar) {
+                    if (op == mask::rules::SetVarOp::Set) {
+                        sharedState_.remapUnlocked.store(act.varValueInt != 0LL, std::memory_order_release);
+                    } else if (op == mask::rules::SetVarOp::Toggle) {
+                        const bool cur = sharedState_.remapUnlocked.load(std::memory_order_acquire);
+                        sharedState_.remapUnlocked.store(!cur, std::memory_order_release);
+                    }
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::StartCooldown: {
+                if (act.cooldownSlot < kMaxCooldownSlots) {
+                    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+                    const uint64_t durTsc = timingEngine_.NanosecondsToTsc(act.durationNs);
+                    cooldownExpireTsc_[act.cooldownSlot].store(nowTsc + durTsc, std::memory_order_release);
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::GamepadOutput: {
+                const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+                ApplyGamepadAction(workerId, tier, act, nowTsc, heldAnyGamepad);
+                if (!act.flagA && act.durationNs > 0ULL) {
+                    const uint64_t durTsc = timingEngine_.NanosecondsToTsc(act.durationNs);
+                    if (!advancePhaseLocked(durTsc)) {
+                        return;
+                    }
+                    (void)outputHub_.SetGamepadContribution(
+                        workerId, tier, 0U, 0U, 0U, 0, 0, 0, 0, false, ruleIdxInt);
+                }
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::RadialMenu: {
+                sharedState_.radialMenuVisible.store(true, std::memory_order_release);
+                EmitBridgeCommand(snap, RuntimeBridgeKind::RadialMenu, rule, act, pc);
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::WarpToMonitor: {
+                MonitorBounds bounds{};
+                bool validMon = false;
+                AcquireSRWLockShared(&monitorLock_);
+                if (act.auxParamA >= 0 && static_cast<size_t>(act.auxParamA) < monitorCount_) {
+                    bounds = monitors_[static_cast<size_t>(act.auxParamA)];
+                    validMon = true;
+                }
+                ReleaseSRWLockShared(&monitorLock_);
+                if (validMon) {
+                    const int32_t cx = bounds.left + (bounds.right - bounds.left) / 2;
+                    const int32_t cy = bounds.top + (bounds.bottom - bounds.top) / 2;
+                    (void)outputHub_.SetAbsoluteCursorMove(workerId, tier, cx, cy, ruleIdxInt);
+                }
+                EmitBridgeCommand(snap, RuntimeBridgeKind::WarpToMonitor, rule, act, pc);
+                ++pc;
+                break;
+            }
+
+            case mask::rules::ActionNodeKind::SwitchProfile:
+                EmitBridgeCommand(snap, RuntimeBridgeKind::SwitchProfile, rule, act, pc);
+                ++pc;
+                break;
+
+            case mask::rules::ActionNodeKind::LaunchProgram:
+                EmitBridgeCommand(snap, RuntimeBridgeKind::LaunchProgram, rule, act, pc);
+                ++pc;
+                break;
+
+            case mask::rules::ActionNodeKind::RunCommand:
+                EmitBridgeCommand(snap, RuntimeBridgeKind::RunCommand, rule, act, pc);
+                ++pc;
+                break;
+        }
+    }
+
+    // Hold-until-release: park at 0% CPU until cancelled on key release / condition fall / abort
+    if (!isCancelled() &&
+        triggeredByHold &&
+        (heldAnyKey || heldAnyGamepad || slot.momentaryLayerMask != 0U || slot.exclusiveMouseLockHeld)) {
+        while (!isCancelled()) {
+            if (slot.wakeEvent != nullptr) {
+                (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
+            } else {
+                Sleep(1U);
+            }
+        }
+    }
+}
+
+bool ParallelRuleScheduler::ExecuteBezierOnWorker(
+    size_t slotIdx,
+    const CompiledRuleSnapshot& snap,
+    const CompiledRule& rule,
+    const CompiledAction& act,
+    uint64_t& nextTargetTsc,
+    uint32_t myCancelGen
+) noexcept {
+    auto& slot = workers_[slotIdx];
+    const uint8_t workerId   = static_cast<uint8_t>(slotIdx);
+    const uint8_t tier       = static_cast<uint8_t>(rule.priority);
+    const int32_t ruleIdxInt = static_cast<int32_t>(rule.ruleIndex);
+
+    const mask::rules::Point2f* pts = (act.curvePointCount > 0U &&
+        act.curvePointStart + act.curvePointCount <= snap.curvePoints.size())
+        ? (snap.curvePoints.data() + act.curvePointStart)
+        : nullptr;
+
+    const Point2d p0 = EvalDeCasteljau(pts, act.curvePointCount, 0.0);
+    double prevCurveX = p0.x;
+    double prevCurveY = p0.y;
+    double fracAccumX = 0.0;
+    double fracAccumY = 0.0;
+
+    auto sampleVar = [&](float maxPx) noexcept -> double {
+        if (maxPx <= 0.0f) return 0.0;
+        const double u = static_cast<double>(NextRandomU64(slot.prngState) >> 11ULL) * (1.0 / 9007199254740992.0);
+        return (u * 2.0 - 1.0) * static_cast<double>(maxPx);
+    };
+    const double varOffsetX = sampleVar(act.variancePx[0]);
+    const double varOffsetY = sampleVar(act.variancePx[1]);
+
+    const uint64_t durTsc = ApplyJitterAndSpeedTsc(
+        act.durationNs,
+        rule.speedScale,
+        mask::rules::JitterMode::Exact,
+        0U,
+        slot.prngState);
+
+    if (durTsc == 0ULL) {
+        const Point2d pEnd = EvalDeCasteljau(pts, act.curvePointCount, 1.0);
+        const double curX = pEnd.x + varOffsetX;
+        const double curY = pEnd.y + varOffsetY;
+        const int32_t emitDx = static_cast<int32_t>(std::llround(curX - prevCurveX));
+        const int32_t emitDy = static_cast<int32_t>(std::llround(curY - prevCurveY));
+        if (emitDx != 0 || emitDy != 0) {
+            (void)outputHub_.SetMouseDelta(workerId, tier, emitDx, emitDy, 0, 0, ruleIdxInt);
+        }
+        return true;
+    }
+
+    const uint64_t runawayClampTsc = timingEngine_.NanosecondsToTsc(50'000'000ULL);
+    const uint64_t nowAnchor = mask::timing::TimingEngine::ReadTsc();
+    if (nowAnchor > nextTargetTsc && (nowAnchor - nextTargetTsc) > runawayClampTsc) {
+        nextTargetTsc = nowAnchor;
+    }
+
+    const uint64_t startTsc = nextTargetTsc;
+    const uint64_t endTsc   = startTsc + durTsc;
+    const uint64_t minStep  = timingEngine_.NanosecondsToTsc(500'000ULL);
+    const uint64_t maxStep  = timingEngine_.NanosecondsToTsc(2'000'000ULL);
+    const uint64_t stepTsc  = std::clamp<uint64_t>(durTsc / 16ULL, minStep, maxStep);
+
+    while (nextTargetTsc < endTsc) {
+        if (slot.stopRequested.load(std::memory_order_acquire) ||
+            slot.cancelGen.load(std::memory_order_acquire) != myCancelGen) {
+            return false;
+        }
+        const uint64_t nextSlice = nextTargetTsc + stepTsc;
+        nextTargetTsc = (nextSlice < endTsc) ? nextSlice : endTsc;
+        if (!WaitPhaseLocked(slot, nextTargetTsc, myCancelGen)) {
+            return false;
+        }
+
+        const bool done = (nextTargetTsc >= endTsc);
+        double u = done ? 1.0 : (static_cast<double>(nextTargetTsc - startTsc) / static_cast<double>(durTsc));
+        if (u > 1.0) u = 1.0;
+
+        double t = u;
+        if (!done && act.smoothing > 0.0f) {
+            const double smooth = u * u * (3.0 - 2.0 * u);
+            t = u + (smooth - u) * static_cast<double>(act.smoothing);
+        }
+
+        const Point2d curvePt = EvalDeCasteljau(pts, act.curvePointCount, t);
+        const double curX = curvePt.x + t * varOffsetX;
+        const double curY = curvePt.y + t * varOffsetY;
+
+        const double rawDx = (curX - prevCurveX) + fracAccumX;
+        const double rawDy = (curY - prevCurveY) + fracAccumY;
+
+        const int32_t emitDx = done ? static_cast<int32_t>(std::llround(rawDx)) : static_cast<int32_t>(std::trunc(rawDx));
+        const int32_t emitDy = done ? static_cast<int32_t>(std::llround(rawDy)) : static_cast<int32_t>(std::trunc(rawDy));
+
+        fracAccumX = rawDx - static_cast<double>(emitDx);
+        fracAccumY = rawDy - static_cast<double>(emitDy);
+        prevCurveX = curX;
+        prevCurveY = curY;
+
+        if (emitDx != 0 || emitDy != 0) {
+            (void)outputHub_.SetMouseDelta(workerId, tier, emitDx, emitDy, 0, 0, ruleIdxInt);
+        }
+    }
+
+    return true;
+}
+
+void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx) noexcept {
+    if (slotIdx >= kMaxParallelWorkers) {
+        return;
+    }
+    auto& w = workers_[slotIdx];
+    w.cancelGen.fetch_add(1U, std::memory_order_acq_rel);
+    if (w.wakeEvent != nullptr) {
+        (void)SetEvent(w.wakeEvent);
+    }
+}
+
+void ParallelRuleScheduler::CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort) noexcept {
+    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
+        auto& w = workers_[i];
+        if (!w.busy.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (w.assignedRuleIndex.load(std::memory_order_acquire) != ruleIndex) {
+            continue;
+        }
+        if (onlyHoldOrReleaseToAbort) {
+            const bool byHold = w.assignedTriggeredByHold.load(std::memory_order_acquire);
+            const auto* r = (activeSnap_ != nullptr) ? activeSnap_->GetRule(ruleIndex) : nullptr;
+            const bool relAbort = (r != nullptr && r->releaseToAbort);
+            if (!byHold && !relAbort) {
+                continue;
+            }
+        }
+        CancelWorkerSlot(i);
+    }
+}
+
+void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
+    if (vk == 0U || activeSnap_ == nullptr) {
+        return;
+    }
+    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
+        auto& w = workers_[i];
+        if (!w.busy.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (w.assignedTriggerVk.load(std::memory_order_acquire) != vk) {
+            continue;
+        }
+        if (w.assignedTriggeredByAlwaysActive.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const uint32_t rIdx = w.assignedRuleIndex.load(std::memory_order_acquire);
+        const auto* r = activeSnap_->GetRule(rIdx);
+        const bool byHold = w.assignedTriggeredByHold.load(std::memory_order_acquire);
+        const bool abortOnRel = byHold || (r != nullptr && r->releaseToAbort);
+        if (abortOnRel) {
+            CancelWorkerSlot(i);
+        }
+    }
+}
+
+void ParallelRuleScheduler::CancelWorkersForChord(uint8_t chordIdx) noexcept {
+    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
+        auto& w = workers_[i];
+        if (w.busy.load(std::memory_order_acquire) &&
+            w.assignedChordIndex.load(std::memory_order_acquire) == chordIdx &&
+            w.assignedTriggeredByHold.load(std::memory_order_acquire)) {
+            CancelWorkerSlot(i);
+        }
+    }
+}
+
+uint32_t ParallelRuleScheduler::CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept {
+    uint32_t cnt = 0U;
+    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
+        const auto& w = workers_[i];
+        if (w.busy.load(std::memory_order_acquire) &&
+            w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+} // namespace mask::runtime
