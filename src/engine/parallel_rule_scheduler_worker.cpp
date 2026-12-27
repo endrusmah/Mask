@@ -14,29 +14,13 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask rule worker");
     auto& slot = workers_[slotIdx];
     uint32_t seenCmdGen = 0U;
-    HANDLE mmcss = nullptr;
-    bool boosted = false;
+    // Boosted for good: a sleeping thread costs nothing, while boosting it after a trigger arrived
+    // roughly doubled the time to the first click after a pause.
+    const HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
 
     while (!slot.stopRequested.load(std::memory_order_acquire)) {
         const uint32_t curCmdGen = slot.commandGen.load(std::memory_order_acquire);
         if (curCmdGen == seenCmdGen) {
-            if (boosted) {
-                if (slot.wakeEvent != nullptr) {
-                    (void)WaitForSingleObject(slot.wakeEvent, 50U);
-                } else {
-                    Sleep(1U);
-                }
-                if (slot.stopRequested.load(std::memory_order_acquire)) {
-                    break;
-                }
-                if (slot.commandGen.load(std::memory_order_acquire) == seenCmdGen) {
-                    mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
-                    mmcss = nullptr;
-                    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-                    boosted = false;
-                }
-                continue;
-            }
             if (slot.wakeEvent != nullptr) {
                 (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
             } else {
@@ -46,10 +30,6 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         }
 
         seenCmdGen = curCmdGen;
-        if (!boosted) {
-            mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
-            boosted = true;
-        }
 
         std::shared_ptr<const CompiledRuleSnapshot> snap = slot.jobSnapshot;
         const uint32_t ruleIdx     = slot.jobRuleIndex;
@@ -113,10 +93,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         slot.busy.store(false, std::memory_order_release);
     }
 
-    if (boosted) {
-        mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
-        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-    }
+    mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
 }
 
 bool ParallelRuleScheduler::WaitPhaseLocked(

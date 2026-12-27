@@ -246,7 +246,11 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
             const uint32_t pollUs = sharedState_.armedPollIntervalUs.load(std::memory_order_relaxed);
             const uint32_t pollMs = std::clamp<uint32_t>((pollUs + 999U) / 1000U, 1U, 20U);
             const uint64_t elapsedNs = timingEngine_.TscToNanoseconds(afterWorkTsc - lastIdlePulseTsc);
-            const DWORD waitMs = (elapsedNs > 100'000'000ULL) ? 20U : static_cast<DWORD>(pollMs);
+            // Paused or no rules: input, stop and panic all set the wake event, so only the watchdog's
+            // heartbeat (checked every 25 ms, at least four misses) needs these ticks.
+            const auto* active = ruleScheduler_.GetActiveSnapshot();
+            const bool parked = pausedNow || active == nullptr || active->rules.empty();
+            const DWORD waitMs = parked ? 40U : (elapsedNs > 100'000'000ULL) ? 20U : static_cast<DWORD>(pollMs);
             if (sharedState_.engineWakeSeq.load(std::memory_order_acquire) == wakeSeqBefore) {
                 if (wakeEvent != nullptr) {
                     (void)WaitForSingleObject(wakeEvent, waitMs);
@@ -310,6 +314,8 @@ void App::GameInputThreadMain(std::atomic<bool>* inputReadyFlag) noexcept {
         inputReadyFlag->store(true, std::memory_order_release);
     }
 
+    const HANDLE pollTimer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     bool  hasLastRecCursor = false;
     POINT lastRecCursor{};
 
@@ -351,9 +357,21 @@ void App::GameInputThreadMain(std::atomic<bool>* inputReadyFlag) noexcept {
 
         const uint32_t pollUs = sharedState_.armedPollIntervalUs.load(std::memory_order_relaxed);
         const uint32_t pollMs = std::clamp<uint32_t>((pollUs + 999U) / 1000U, 1U, 16U);
-        Sleep(pollMs);
+        const auto padCfg = gamepadEngine_.GetConfig();
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(pollMs) * 10'000LL;
+        if (recorder_.IsRecording() || padCfg.kbmToGamepad) {
+            Sleep(pollMs); // both advance once per pass and are tuned to this rate
+        } else if (!padCfg.enabled) {
+            Sleep(50U);    // keys and buttons arrive by callback and Raw Input; this is only a safety net
+        } else if (pollTimer != nullptr && SetWaitableTimer(pollTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            (void)WaitForSingleObject(pollTimer, 20U); // Sleep(1) can take 15 ms, which a stick would feel
+        } else {
+            Sleep(pollMs);
+        }
     }
 
+    if (pollTimer != nullptr) CloseHandle(pollTimer);
     mask::input::StopRawInputListener();
 
     sharedState_.gameInputConnected.store(false, std::memory_order_release);

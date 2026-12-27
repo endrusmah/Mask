@@ -192,6 +192,9 @@ flowchart LR
      or bursty traffic on one device class never stalls another.
    - A 64-worker priority-tiered ownership bitmask compositor (`Low`, `Normal`, `High`, `Realtime`)
      resolves overlapping holds and preemption cleanly and supports instant neutral release.
+   - Rule workers keep their real-time priority while asleep; raising it after a trigger arrived
+     doubled the delay of the first click after a pause. With no rules, or paused, the engine only
+     ticks every 40 ms for the watchdog; input, stop and panic wake it at once.
 
 5. **Native HIDMaestro v2.1.0 Shared-Memory Transport (`src/hid/`)**
    - `NativeHidTransport` encodes verified wire reports and writes them into the UMDF2 driver's
