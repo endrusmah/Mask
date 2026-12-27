@@ -28,6 +28,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 
 ### `include/core/`
 - `core_contracts.hpp` -- Cache-aligned lock-free data contracts, SPSC/MPMC queues, `MacroConfig` (320 B ABI), `EngineSharedState`, and `AuxActionKind`.
+- `delivery_stats.hpp` -- `DeliveryStats` (sent / confirmed / lost / rejected per lane) and `RegistrationMode` (every click counts / frame-safe).
 - `graph_telemetry.hpp` -- Lock-free per-node execution telemetry counters and timestamps written by engine threads and read by the UI for flashes and wire pulses.
 - `timing_engine.hpp` -- High-precision TSC calibration, `Pro Audio` MMCSS boost, EcoQoS disable, hybrid wait-then-spin scheduler, and jitter statistics.
 - `watchdog.hpp` -- Safety watchdog interface: heartbeat stall detection, panic chord (`L-Ctrl + R-Ctrl + Esc`) handling, SEH/console fail-safe recovery, and self-test.
@@ -47,6 +48,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `macro_recorder.hpp` -- Thread-safe live keyboard/mouse transition recorder and post-capture `ActionNode` quantization/trimming tools.
 - `parallel_rule_scheduler.hpp` -- Multi-worker parallel rule scheduler executing compiled chains, composite triggers, dynamic timers, and Bezier paths with no hot-path allocations.
 - `parallel_output_hub.hpp` -- 3-lane output hub (Mouse / Keyboard / Gamepad) with dedicated output threads, 64-worker priority-tiered ownership bitmask compositor, and preemption.
+- `registration_rig.hpp` -- Entry points of the simulated slow-device tests and the registration benchmark.
 - `complex_sequence_engine.hpp` -- Multi-step sequence runner (up to 16 concurrent x 128 steps) and off-hot-path bridge executor (`LaunchProgram`, `RunCommand`, approval gate).
 
 ### `src/engine/`
@@ -65,6 +67,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `parallel_output_internal.hpp` -- Private FIFO pair marker and bit helpers shared across `parallel_output_*.cpp`.
 - `parallel_output_setters.cpp` -- Hot-path lane push/notify, keyboard/gamepad batch builders, and per-device setters (keys, mouse delta/lock/absolute, swap, gamepad mixing).
 - `parallel_output_selftest.cpp` -- Offline self-test for the 3 lanes, compositor ownership, preemption, and mouse lock.
+- `registration_rig.cpp` -- Simulated driver + 100-entry Windows input queue with slow, stalled and deaf variants; proves every edge arrives or is counted, and that the old policy lost some.
 - `parallel_rule_scheduler.cpp` -- Scheduler lifecycle, snapshot binding, live state queries, PRNG/jitter math, shared layer/var/cooldown state, and condition evaluation.
 - `parallel_rule_scheduler_internal.hpp` -- Private helpers shared across `parallel_rule_scheduler*.cpp`.
 - `parallel_rule_scheduler_routing.cpp` -- Coordinator tick entry points, input queue draining, dynamic timers, and routing primitives (one-shot layers, SOCD, chords, tap-hold).
@@ -115,11 +118,14 @@ One-line ownership map for every source and header file under `include/` and `sr
 
 ### `include/hid/`
 - `native_hid_transport.hpp` -- Verified `#pragma pack(1)` HIDMaestro v2.1.0 shared-memory IPC layout (`SharedInput`, `SharedAck`, `SharedSignal`, `SharedOutput`, `SharedVersion`) and native C++23 transport API.
+- `edge_ledger.hpp` -- `EdgeLedger`: matches edges sent with edges Windows reports back.
 - `hidmaestro_bridge.hpp` -- Native host facade (`HIDMaestroHost`), VK-to-HIDMaestro keycode mapping, and mouse/keyboard/gamepad constants (zero `.NET` on hot path).
 
 ### `src/hid/`
 - `native_hid_transport.cpp` -- Lifecycle: singleton, TSC calibration, spin locks, elevation/driver checks, shared-memory slot attach, cold-path provisioner handshake, and teardown.
 - `native_hid_internal.hpp` -- Private lock guards and delivery-tag helpers shared across `native_hid_*.cpp`.
+- `native_hid_delivery.cpp` -- When the next frame may be written: driver ACK, Windows confirmation, pacing, edge counting, `QueryDeliveryStats`.
+- `edge_ledger.cpp` -- `EdgeLedger` implementation and self-test.
 - `native_hid_output.cpp` -- Hot-path seqlock frame writer, verified wire encoders, per-device/batch submit paths, neutral release, LED refresh, and telemetry.
 - `native_hid_selftest.cpp` -- Offline self-tests for seqlock delivery probe, binary wire layouts, and simulate-only mode.
 - `hidmaestro_bridge.cpp` -- Implements `HIDMaestroHost::Instance()` singleton routing directly to `NativeHidTransport`.

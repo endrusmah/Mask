@@ -47,6 +47,9 @@ build\Release\MaskEngine.exe --data-dir C:\temp\mask --ui-state "dpi:96,size:160
 5. **Real-time threads never allocate or block.** UI -> engine communication is the compiled snapshot
    (atomic generation swap) and lock-free queues/atomics in `core/core_contracts.hpp`.
 6. **Atomic persistence.** Every save writes `.tmp`, flushes, swaps, and keeps `.bak`.
+7. **No silent loss.** Never overwrite an undelivered frame, merge two edges, or drop a press without
+   counting it (`NativeHidTransport::CountLost` / `CountRejected`). Never resend an unconfirmed edge.
+   Prove changes here with `src/engine/registration_rig.cpp`, which also runs the old, lossy policy.
 
 ## How the pieces fit (edit the right layer)
 

@@ -197,6 +197,20 @@ flowchart LR
    - `NativeHidTransport` encodes verified wire reports and writes them into the UMDF2 driver's
      shared-memory input region using an odd/even seqlock (`seqNo`, skipping `0 -> 2`), pairing
      with `SharedAck` delivery acknowledgements and release-on-exit fail-safe slots.
+   - **Registration before speed.** The shared section holds one frame, so a new one is written only
+     after the driver took the last (`WaitForRoomLocked`). A refusal is `SubmitResult::Busy`: the lane
+     thread keeps the item and tries again. Only a stop/panic release may replace an undelivered frame.
+   - Behind the driver, Windows' own mouse/keyboard queue (about 100 entries) drops overflow silently.
+     Raw Input reports from Mask's own device feed the `EdgeLedger`; at most 32 edges are in flight.
+     Without reports the transport falls back to a fixed pace, which cannot detect a loss.
+   - Edges are never resent: a late confirmation would turn that into a double click. They are counted
+     as lost, and a late report takes the loss back.
+   - A press and its release enter a lane together or not at all. A full lane returns
+     `HubSubmit::Full`; the last 512 entries are kept for releases. Workers retry, the coordinator
+     counts the press as rejected. A seventh ordinary key is refused, never swapped in.
+   - Stop/panic moves the lane's `discardBefore` mark: queued items are dropped and every wait ends.
+   - Holds are kept when the device stalls: a release waits until the press has been down, as Windows
+     saw it, for as long as the rule asked. Frame-safe mode adds a minimum hold and gap.
    - `InputPipeline` stamps virtual-echo tokens so synthetic outputs are never re-consumed as
      physical user input.
 
