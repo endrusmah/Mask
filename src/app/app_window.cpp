@@ -114,7 +114,9 @@ int App::RunGuiLoop(const LaunchOptions& opts) noexcept {
     int winX = CW_USEDEFAULT;
     int winY = CW_USEDEFAULT;
 
+    // -1 means nothing was saved yet: the stored size is a raw-pixel default that ignores DPI.
     if (model_.settings.rememberWindowBounds &&
+        model_.settings.windowX != -1 && model_.settings.windowY != -1 &&
         model_.settings.windowW >= static_cast<int>(kMinWidthDip) &&
         model_.settings.windowH >= static_cast<int>(kMinHeightDip)) {
         winW = model_.settings.windowW;
