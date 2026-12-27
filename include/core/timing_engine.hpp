@@ -27,13 +27,12 @@ public:
     TimingEngine& operator=(const TimingEngine&) = delete;
 
     /**
-     * @brief Reads the hardware Time Stamp Counter with pipeline serialization (__rdtscp)
+     * @brief Reads the hardware Time Stamp Counter (__rdtsc)
      * and compiler read/write barriers so /O2 cannot hoist reads across kernel waits.
      */
     [[nodiscard]] static __forceinline uint64_t ReadTsc() noexcept {
-        unsigned int aux = 0;
         _ReadWriteBarrier();
-        const uint64_t tsc = __rdtscp(&aux);
+        const uint64_t tsc = __rdtsc(); // not serializing: a few ns of reordering is far below every deadline
         _ReadWriteBarrier();
         return tsc;
     }

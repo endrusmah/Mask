@@ -204,7 +204,8 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
             }
         }
         slot.lastState = edges.state;
-        slot.sentEdges.fetch_add(edges.total, std::memory_order_relaxed);
+        // Written only under spinGuard: no locked add needed.
+        slot.sentEdges.store(slot.sentEdges.load(std::memory_order_relaxed) + edges.total, std::memory_order_relaxed);
         slot.unacceptedEdges.store(edges.total, std::memory_order_relaxed);
     }
     std::atomic_ref<uint32_t>(slot.localSeqNo).store(evenSeq, std::memory_order_release);
