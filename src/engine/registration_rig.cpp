@@ -5,6 +5,8 @@
 
 #include "parallel_output_internal.hpp"
 
+#include <timeapi.h>
+
 #include <mutex>
 #include <vector>
 
@@ -34,6 +36,7 @@ struct RigConfig {
     uint32_t dropCount{0};
     uint32_t lostAfterMs{1'000};    // as in the app; shortened where a test waits for it
     uint32_t giveUpMs{2'000};
+    uint32_t silentAfterMs{250};
 };
 
 void BusyWaitUs(uint32_t us) noexcept {
@@ -45,6 +48,12 @@ constexpr std::array<uint16_t, 3> kButtons{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
 constexpr std::array<uint16_t, 3> kKeys{'A', 'S', VK_LSHIFT};
 
 } // namespace
+
+// Each TimingEngine measures the CPU clock for 50 ms; one is enough for every rig.
+[[nodiscard]] mask::timing::TimingEngine& SharedTiming() {
+    static mask::timing::TimingEngine engine;
+    return engine;
+}
 
 class RegistrationRig {
 public:
@@ -58,12 +67,12 @@ public:
         if (!t.InitializeLoopbackBench(cfg_.ack)) return false;
         t.legacyOverwrite_ = cfg_.oldPolicy;
         t.edgeLostAfterUs_ = cfg_.lostAfterMs * 1'000ULL;
+        t.silentAfterUs_ = cfg_.silentAfterMs * 1'000ULL;
         slot_ = &t.slots_[cfg_.keyboard ? 1U : 0U];
         slot_->paceLikeLive = !cfg_.oldPolicy;
         before_ = Lane();
         state = std::make_unique<mask::core::EngineSharedState>();
-        timing_ = std::make_unique<mask::timing::TimingEngine>();
-        hub = std::make_unique<ParallelOutputHub>(*state, *timing_);
+        hub = std::make_unique<ParallelOutputHub>(*state, SharedTiming());
         previousHub_ = ParallelOutputHub::s_activeHub_.load();
         hub->stallGiveUpUs_ = cfg_.giveUpMs * 1'000ULL;
         hub->Start();
@@ -82,6 +91,7 @@ public:
         ParallelOutputHub::s_activeHub_.store(previousHub_);
         NativeHidTransport::Instance().legacyOverwrite_ = false;
         NativeHidTransport::Instance().edgeLostAfterUs_ = 1'000'000ULL;
+        NativeHidTransport::Instance().silentAfterUs_ = 250'000ULL;
         NativeHidTransport::Instance().Shutdown(false);
         hub.reset();
     }
@@ -241,7 +251,6 @@ private:
 
     RigConfig cfg_{};
     NativeHidTransport::SlotChannel* slot_{nullptr};
-    std::unique_ptr<mask::timing::TimingEngine> timing_{};
     ParallelOutputHub* previousHub_{nullptr};
     mask::core::LaneDelivery before_{};
     Clock::time_point start_{};
@@ -289,6 +298,7 @@ namespace {
 [[nodiscard]] bool PacedBlind(const char* name, RigConfig cfg, uint32_t taps) {
     size_t missing[2]{};
     cfg.confirm = false;
+    cfg.silentAfterMs = 50U; // nothing will report here, so do not sit out the full wait
     for (int attempt = 0; attempt < 3; ++attempt) { // a starved PC can stop the reader itself
         for (const bool oldPolicy : {false, true}) {
             cfg.oldPolicy = oldPolicy;
@@ -465,6 +475,11 @@ bool RunRegistrationSelfTest() noexcept {
         std::printf("    edge ledger\n");
         return false;
     }
+    // This process only, while the test runs: Sleep(1) otherwise takes up to 15 ms.
+    struct FineSleep {
+        FineSleep() noexcept { timeBeginPeriod(1U); }
+        ~FineSleep() { timeEndPeriod(1U); }
+    } const fineSleep;
     try {
         for (const bool keyboard : {false, true}) {
             RigConfig base{};

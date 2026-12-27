@@ -16,7 +16,6 @@ namespace {
 
 constexpr uint32_t kMaxInFlightEdges  = 32U;     // a third of the smallest documented class queue
 constexpr uint32_t kMaxSilentEdges    = 64U;     // hard ceiling while Windows reports nothing
-constexpr uint64_t kSilentAfterUs     = 250'000ULL;
 constexpr uint64_t kSilentProbeUs     = 50'000ULL;
 constexpr uint64_t kTokenUs           = 250ULL;  // unconfirmed pace: 4,000 reports/s after a burst
 constexpr uint32_t kTokenBurst        = 32U;
@@ -106,7 +105,7 @@ bool NativeHidTransport::PaceAllows(SlotChannel& slot, const EdgeSet& edges, uin
     if (edges.confirmable != 0U && ledger.Heard()) {
         if (ledger.Outstanding() + edges.confirmable > kMaxInFlightEdges) ledger.Expire(nowTsc, edgeLostAfterUs_ * us);
         const uint32_t after = ledger.Outstanding() + edges.confirmable;
-        if (!ledger.Silent(nowTsc, kSilentAfterUs * us)) return after <= kMaxInFlightEdges;
+        if (!ledger.Silent(nowTsc, silentAfterUs_ * us)) return after <= kMaxInFlightEdges;
         // Windows stopped reporting: it may be stalled with a filling queue, or be discarding these
         // edges. Keep trying slowly, and never hold back a release.
         bool anyPress = false;
@@ -116,7 +115,7 @@ bool NativeHidTransport::PaceAllows(SlotChannel& slot, const EdgeSet& edges, uin
 
     // Until the first report from Windows, or a moment without one, assume reports are coming: a burst
     // straight after the device appears must not outrun a reader that has only just started.
-    if (edges.confirmable != 0U && (slot.firstEdgeTsc == 0ULL || nowTsc - slot.firstEdgeTsc < kSilentAfterUs * us)) {
+    if (edges.confirmable != 0U && (slot.firstEdgeTsc == 0ULL || nowTsc - slot.firstEdgeTsc < silentAfterUs_ * us)) {
         return ledger.Outstanding() + edges.confirmable <= kMaxInFlightEdges;
     }
 
@@ -149,13 +148,13 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
             delivered = slot.lastWriteTsc == 0ULL || now - slot.lastWriteTsc >= kNoAckSpacingUs * us;
             if (delivered && slot.ledger.Outstanding() != 0U) {
                 if (slot.ledger.Heard()) {
-                    delivered = slot.ledger.Silent(now, kSilentAfterUs * us);
+                    delivered = slot.ledger.Silent(now, silentAfterUs_ * us);
                     // One frame at a time here, so what is still open now was missed. Left open, it would
                     // be confirmed by the next tap of the same button and hold up every frame after it.
                     if (delivered) slot.ledger.Expire(now, 0ULL);
                 } else {
                     // The first report may still be coming; the driver may not even have started reading.
-                    delivered = now - slot.firstEdgeTsc >= kSilentAfterUs * us;
+                    delivered = now - slot.firstEdgeTsc >= silentAfterUs_ * us;
                 }
             }
         }
@@ -230,7 +229,7 @@ uint64_t NativeHidTransport::ArrivedTsc(HidDeviceRole role, uint8_t code, bool d
     if (slot.attached.load(std::memory_order_acquire) && (!slot.isLoopback || slot.paceLikeLive)) {
         const bool acked = slot.ackView != nullptr &&
             (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;
-        const uint64_t quiet = kSilentAfterUs * tscTicksPerUs_.load(std::memory_order_relaxed);
+        const uint64_t quiet = silentAfterUs_ * tscTicksPerUs_.load(std::memory_order_relaxed);
         if (acked && !PreviousDelivered(slot)) {
             out = 0ULL;
         } else if (slot.ledger.Heard() && !slot.ledger.Silent(__rdtsc(), quiet)) {
@@ -275,7 +274,7 @@ mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
         d.sent        = slot.sentEdges.load(std::memory_order_relaxed);
         const bool attached = slot.attached.load(std::memory_order_acquire);
         d.live = attached && controllersLive_.load(std::memory_order_acquire);
-        d.confirmationAvailable = attached && slot.ledger.Heard() && !slot.ledger.Silent(now, kSilentAfterUs * us);
+        d.confirmationAvailable = attached && slot.ledger.Heard() && !slot.ledger.Silent(now, silentAfterUs_ * us);
         if (viewsStable && attached && slot.ackView != nullptr) {
             d.driverAckAvailable =
                 (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;

@@ -566,6 +566,7 @@ private:
     std::atomic<bool>     ackWaitEnabled_{false};
     std::atomic<uint64_t> tscTicksPerUs_{3000ULL};
     std::atomic<uint32_t> ackTimeoutUs_{8000U};
+    uint64_t              silentAfterUs_{250'000ULL};     // no report from Windows this long = not reporting (shorter in tests)
     uint64_t              edgeLostAfterUs_{1'000'000ULL}; // unreported this long = lost (shorter in tests)
     std::atomic<uint32_t> releasePending_{0}; // stop/panic wants a slot: waiters give way
     bool                  legacyOverwrite_{false}; // tests only: the old "time out, then overwrite"

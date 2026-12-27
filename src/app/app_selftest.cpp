@@ -683,7 +683,20 @@ int App::RunBenchmark() noexcept {
     rule.actions[0].keyAction.vkCode = VK_LBUTTON;
     rule.actions[0].keyAction.codeStr = "LMB";
     rule.actions[0].keyAction.mode   = mask::rules::KeyActionMode::HoldWhileHeld;
+    // Two timed taps need a rule worker; the hold above runs on the coordinator.
+    auto tapRule = rule;
+    tapRule.id = "bench-taps";
+    tapRule.trigger.vkCode = 'N';
+    tapRule.trigger.codeStr = "N";
+    tapRule.trigger.mode = mask::rules::TriggerMode::Press;
+    tapRule.actions[0].keyAction.vkCode = VK_RBUTTON;
+    tapRule.actions[0].keyAction.codeStr = "RMB";
+    tapRule.actions[0].keyAction.mode = mask::rules::KeyActionMode::Tap;
+    tapRule.actions[0].keyAction.downMs = 5.0;
+    tapRule.actions[0].keyAction.upMs = 1.0;
+    tapRule.actions.push_back(tapRule.actions[0]);
     benchProf.rules.push_back(std::move(rule));
+    benchProf.rules.push_back(std::move(tapRule));
     benchWs.profiles = { std::move(benchProf) };
     benchWs.activeProfileIdx = 0U;
 
@@ -749,6 +762,40 @@ int App::RunBenchmark() noexcept {
     const double p50Us = latUs[(kLatencySamples * 50U) / 100U];
     const double p99Us = latUs[(kLatencySamples * 99U) / 100U];
     const double maxUs = latUs.back();
+
+    // Single triggers after a pause, when every thread has gone to sleep: what a player feels.
+    for (const uint32_t policy : {0U, 1U}) {
+        sharedState_.spinPolicy.store(policy, std::memory_order_release);
+        for (const bool worker : {false, true}) {
+            constexpr size_t kSparse = 30U;
+            std::array<double, kSparse> us{};
+            for (size_t i = 0; i < kSparse; ++i) {
+                Sleep(70U);
+                const uint16_t vk = worker ? 'N' : 'B';
+                const auto before = transport.SubmittedPackets();
+                const auto start = timingEngine_.ReadTsc();
+                for (const bool down : {true, false}) {
+                    sharedState_.physicalKeyState[vk].store(down ? 1U : 0U, std::memory_order_release);
+                    (void)sharedState_.inputEventQueue.try_push(mask::core::InputTriggerEvent{timingEngine_.ReadTsc(), vk, down, {}});
+                    wakeEngine();
+                    if (!down) break;
+                    while (transport.SubmittedPackets() == before) {
+                        if (timingEngine_.ReadTsc() - start >= edgeBudget) return failBench("sparse trigger");
+                        _mm_pause();
+                    }
+                    us[i] = timingEngine_.TscToMicroseconds(timingEngine_.ReadTsc() - start);
+                }
+                while (transport.SubmittedPackets() < before + (worker ? 4U : 2U)) {
+                    if (timingEngine_.ReadTsc() - start >= edgeBudget * 2U) return failBench("sparse release");
+                    _mm_pause();
+                }
+            }
+            std::sort(us.begin(), us.end());
+            std::printf("  After a pause, %s, %s: median = %.1f us | p90 = %.1f us | max = %.1f us\n",
+                policy == 1U ? "max precision" : "auto         ", worker ? "timed rule" : "direct    ",
+                us[kSparse / 2U], us[kSparse * 9U / 10U], us.back());
+        }
+    }
 
     // 2. 10,000-Click Sustained Throughput (20,000 HID mouse reports through ParallelOutputHub MMCSS lane)
     constexpr uint64_t kClicks  = 10'000ULL;
