@@ -23,6 +23,23 @@ inline constexpr UINT     kRadialTimerMs       = 16U;
 inline constexpr const wchar_t* kOverlayClass  = L"MaskRadialOverlayWindow";
 inline constexpr float    kPi                  = 3.14159265358979323846f;
 inline constexpr float    kTwoPi               = 6.28318530717958647692f;
+inline constexpr float    kAnimRestEpsilon     = 0.001f;
+inline constexpr float    kAnimMaxDtSec        = 0.05f;
+inline constexpr UINT32   kCosmicVoidRgb       = 0x050507U;
+inline constexpr UINT32   kCosmicGlassRgb      = 0x101014U;
+inline constexpr UINT32   kCosmicCyanRgb       = 0xE5E5E5U;
+inline constexpr UINT32   kCosmicVioletRgb     = 0x8C8C8CU;
+
+[[nodiscard]] constexpr UINT32 LerpRgb(UINT32 a, UINT32 b, float t) noexcept {
+    const float u = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    const auto ch = [u](UINT32 x, UINT32 y, unsigned shift) constexpr noexcept -> UINT32 {
+        const float fx = static_cast<float>((x >> shift) & 0xFFU);
+        const float fy = static_cast<float>((y >> shift) & 0xFFU);
+        const float v = fx + (fy - fx) * u;
+        return static_cast<UINT32>(v < 0.0f ? 0.0f : (v > 255.0f ? 255.0f : v + 0.5f)) << shift;
+    };
+    return ch(a, b, 16U) | ch(a, b, 8U) | ch(a, b, 0U);
+}
 
 template <typename T>
 class LocalComPtr {

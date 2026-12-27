@@ -10,8 +10,6 @@
 #include "engine/rule_model.hpp"
 #include "engine/rule_compiler.hpp"
 #include "persist/app_settings.hpp"
-#include "app/ui_actions.hpp"
-#include "ui/app_view.hpp"
 #include "input/input_pipeline.hpp"
 #include "sensing/pixel_trigger_engine.hpp"
 #include "input/remap_engine.hpp"
@@ -164,25 +162,9 @@ public:
     int32_t                                 inspectorSelectedRow{-1};
     float                                   inspectorScrollY{0.0f};
 
-    // Filter, Sort, Search, View Mode & Keymap Grid State
-    RuleCategoryFilter filterCategory{RuleCategoryFilter::All};
-    RuleSortOrder      sortOrder{RuleSortOrder::Priority};
-    bool               filterEnabledOnly{false};
-    std::string        filterDeviceId{};
-    std::wstring       searchQuery{};
-    bool               searchFocused{false};
-    int32_t            layerFilterIdx{-1};
-    RuleViewMode       ruleViewMode{RuleViewMode::Chains};
-    uint8_t            keymapSelectedLayer{0U};
-    uint16_t           keymapSelectedVk{0U};
-
-    // Settings Modal, Popover & Node Selection State
+    // Settings Modal & Selection State
     bool               showSettings{false};
     int                settingsTab{0};
-    PopoverKind        activePopover{PopoverKind::None};
-    int32_t            popoverRuleIdx{-1};
-    int32_t            popoverNodeIdx{-1};
-    D2D1_RECT_F        popoverAnchorRect{};
     int32_t            selectedRuleIdx{0};
     int32_t            selectedNodeIdx{-1};
 
@@ -227,12 +209,10 @@ public:
     bool               recorderRecordDelays{true};
     bool               recorderRecordMouse{true};
 
-    // Confirmations, Hover, Radial & Scroll State
+    // Confirmations, Radial & Scroll State
     bool               pendingDeleteConfirm{false};
     bool               pendingResetConfirm{false};
     int32_t            radialHoverSlice{-1};
-    UiAction           hoveredAction{};
-    HitRole            hoveredRole{HitRole::Action};
     float              canvasScrollY{0.0f};
     std::vector<float> actionRailScrollX{};
 
@@ -249,8 +229,6 @@ public:
     // Toast
     wchar_t            toast[200]{};
     ULONGLONG          toastTick{0};
-    UiAction           toastAction{};
-    wchar_t            toastActionLabel[24]{};
 
     // Persistence & Paths
     SaveState          saveState{SaveState::Saved};
@@ -317,7 +295,7 @@ public:
     void ApplySettings() noexcept;
 
     // ---- Toast --------------------------------------------------------------------
-    void SetToast(const wchar_t* message, UiAction action = UiAction{}, const wchar_t* actionLabel = L"") noexcept;
+    void SetToast(const wchar_t* message) noexcept;
     void ClearToast() noexcept;
 
     // ---- Persistence, Migration & JSON Import/Export ------------------------------

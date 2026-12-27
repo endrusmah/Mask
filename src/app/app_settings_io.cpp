@@ -24,6 +24,7 @@ void App::OnWatchdogSafeStopStatic(mask::core::SafeStopReason reason) noexcept {
     self.sharedState_.automationPaused.store(true, std::memory_order_release);
     self.sharedState_.activeLayerMask.store(1U, std::memory_order_release);
     self.activeRuleMask_.store(0ULL, std::memory_order_release);
+    self.runActive_ = false;
 
     self.ruleScheduler_.AbortAllWorkers();
     self.outputHub_.ReleaseAllNeutral();
@@ -126,14 +127,17 @@ void App::PlayFeedbackTone(bool high) noexcept {
     }).detach();
 }
 
-void App::ShowToast(
-    HWND hwnd,
-    const wchar_t* message,
-    UiAction action,
-    const wchar_t* actionLabel
-) noexcept {
-    model_.SetToast(message, action, actionLabel);
+void App::ShowToast(HWND hwnd, const wchar_t* message) noexcept {
+    if (message == nullptr || message[0] == L'\0') {
+        toastText_.clear();
+        toastStartTick_ = 0ULL;
+    } else {
+        toastText_.assign(message);
+        toastStartTick_ = GetTickCount64();
+    }
+    model_.SetToast(message);
     if (hwnd != nullptr && IsWindow(hwnd)) {
+        motion_.RequestFrames(0.35f);
         EnsureAnimTimer(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -141,7 +145,7 @@ void App::ShowToast(
 
 void App::SyncAllEnginesFromModel() noexcept {
     model_.ApplySettings();
-    model_.SyncAndCompileToEngine();
+    CompileAndPublishActiveGraph();
 
     // Sync RemapEngine device nicknames & refresh physical device/monitor cache
     if (!model_.workspace.deviceNicknames.empty()) {
@@ -177,43 +181,50 @@ void App::SyncMonitorBoundsToEngine() noexcept {
 }
 
 void App::OnForegroundAppChanged(const wchar_t* exeName, const wchar_t* windowTitle) noexcept {
+    (void)windowTitle;
     if (exeName != nullptr && exeName[0] != L'\0') {
         sharedState_.SetForegroundExeLower(mask::rules::WideToUtf8(exeName));
     } else {
         sharedState_.SetForegroundExeLower("");
     }
 
-    if (model_.recordingActive || model_.editingGlobalBase || model_.showSettings ||
-        model_.bindingListenRuleIdx >= 0 || model_.eyedropperActive) {
+    if (model_.recordingActive || settingsOpen_ || !captureTarget_.IsNone() ||
+        eyedropperActive_ || textEdit_.active) {
         return;
     }
 
-    size_t matchedIdx = 0U;
-    if (!mask::switcher::AppSwitcher::MatchBestProfile(
-            model_.workspace,
-            exeName != nullptr ? exeName : L"",
-            windowTitle != nullptr ? windowTitle : L"",
-            matchedIdx)) {
+    const std::string exeUtf8 = (exeName != nullptr) ? mask::rules::WideToUtf8(exeName) : std::string{};
+    if (exeUtf8.empty()) {
         return;
     }
-
-    if (matchedIdx == mask::switcher::kGlobalBaseProfileIdx ||
-        matchedIdx >= model_.workspace.profiles.size()) {
-        return;
-    }
-    if (matchedIdx == model_.workspace.activeProfileIdx) {
-        return;
+    std::string exeLower = exeUtf8;
+    for (char& c : exeLower) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c + ('a' - 'A'));
+        }
     }
 
-    model_.SetActiveProfile(matchedIdx);
-    SyncAllEnginesFromModel();
-
-    if (hwnd_ != nullptr && IsWindow(hwnd_)) {
-        const std::wstring profName = mask::rules::Utf8ToWide(model_.EditableTargetProfile().name);
-        wchar_t msg[128]{};
-        swprintf_s(msg, L"Switched profile: %ls", profName.c_str());
-        ShowToast(hwnd_, msg);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    for (size_t i = 0U; i < banks_.size(); ++i) {
+        const auto& bank = banks_[i].Data().bank;
+        if (!bank.autoSwitch || bank.autoSwitchExe.empty()) {
+            continue;
+        }
+        std::string target = bank.autoSwitchExe;
+        for (char& c : target) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c + ('a' - 'A'));
+            }
+        }
+        if (exeLower == target || exeLower.find(target) != std::string::npos) {
+            if (static_cast<int>(i) != bankIndex_) {
+                SwitchToBank(hwnd_, static_cast<int>(i));
+                wchar_t msg[128]{};
+                const std::wstring wname = mask::rules::Utf8ToWide(bank.name);
+                swprintf_s(msg, L"Switched to %ls", wname.empty() ? L"bank" : wname.c_str());
+                ShowToast(hwnd_, msg);
+            }
+            return;
+        }
     }
 }
 
@@ -229,7 +240,7 @@ void App::StopEverythingRunning() noexcept {
         model_.recordingActive  = false;
         model_.recordingRuleIdx = -1;
     }
-    if (model_.eyedropperActive) {
+    if (eyedropperActive_) {
         CancelTriggerEyedropper(hwnd_);
     }
 
@@ -249,14 +260,12 @@ void App::StopEverythingRunning() noexcept {
 }
 
 void App::UpdateTriggerSuppression() noexcept {
-    const bool typingInMask = windowFocused_ &&
-        (model_.inlineEditRuleIdx >= 0 || model_.inlineNumberFieldId != 0 ||
-         model_.searchFocused || model_.inspectorFilterFocused);
+    const bool typingInMask = windowFocused_ && textEdit_.active;
     sharedState_.suppressTriggers.store(
         typingInMask && model_.settings.suppressWhileTypingInApp,
         std::memory_order_release);
 
-    if (model_.eyedropperActive) {
+    if (eyedropperActive_) {
         uint64_t word0 = sharedState_.watchedVkBits[0].load(std::memory_order_acquire);
         word0 |= (1ULL << VK_LBUTTON);
         sharedState_.watchedVkBits[0].store(word0, std::memory_order_release);
@@ -361,7 +370,7 @@ void App::StartOutputWorker() noexcept {
 }
 
 void App::RestartAsAdministrator(HWND hwnd) noexcept {
-    (void)model_.SaveToDisk();
+    (void)SaveAllBanksAndSettings();
 
     wchar_t exePath[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath))) == 0U) {

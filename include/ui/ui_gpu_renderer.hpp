@@ -1,20 +1,18 @@
 #pragma once
 
-// Windows 11 GPU-Accelerated UI Rendering Engine for Mask.
+// Windows 11 GPU-Accelerated Monochrome UI Rendering Engine for Mask.
+// Owner: UI-foundation specialist.
 //
 // Pipeline:
-// - Direct3D 11 (`D3D11_CREATE_DEVICE_BGRA_SUPPORT`) + DXGI 1.2/1.3 Flip-Model SwapChain
-//   (`DXGI_SWAP_EFFECT_FLIP_DISCARD`, `BufferCount = 2`, `DXGI_ALPHA_MODE_IGNORE`, `DXGI_SCALING_STRETCH`)
-// - Embedded HLSL Fullscreen-Triangle Vertex Shader + Cosmic Nebula & Starfield Pixel Shader
-//   with `ShaderQuality` (`0 = Full`, `1 = Reduced`, `2 = Static`), compiled once via `D3DCompile`
-//   (zero external shader file dependencies; clean D2D gradient fallback if shader compilation ever
-//   fails; full device-lost recovery on DXGI reset/removed)
-// - Direct2D 1.1 (`ID2D1DeviceContext`) + DirectWrite (`Segoe UI Variable` / `Cascadia Mono`
-//   with `tnum` tabular figures for `fNum`) + `uiScale` multiplier (`0.90f..1.25f`) composited
-//   directly onto the DXGI backbuffer
-// - `TrimGpu()` calls `IDXGIDevice3::Trim()` on minimize / tray hide for near-zero idle GPU footprint.
-
-#include "ui/ui_anim.hpp"
+// - Direct3D 11 (D3D11_CREATE_DEVICE_BGRA_SUPPORT) + DXGI 1.2/1.3 Flip-Model SwapChain
+//   (DXGI_SWAP_EFFECT_FLIP_DISCARD, BufferCount = 2, DXGI_ALPHA_MODE_IGNORE, DXGI_SCALING_STRETCH)
+// - Direct2D 1.1 (ID2D1DeviceContext) + DirectWrite (Segoe UI Variable / Inter / Segoe UI and
+//   Cascadia Mono / JetBrains Mono / Consolas with OpenType tabular figures) composited directly
+//   onto the DXGI backbuffer.
+// - No HLSL background shader, no glow passes, no frosted glass; BeginFrameMono clears flat to
+//   the active palette background. Legacy BeginFrame/glass/glow signatures remain temporarily
+//   for Wave 1 callers and render crisp flat equivalents until Wave 2 removes legacy views.
+// - TrimGpu() calls IDXGIDevice3::Trim() on minimize / tray hide for near-zero idle GPU footprint.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,12 +26,35 @@
 #include <d2d1_1.h>
 #include <dwrite.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace mask::ui {
+
+[[nodiscard]] inline UINT32 LerpRgb(UINT32 a, UINT32 b, float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float ar = static_cast<float>((a >> 16) & 0xFFU);
+    const float ag = static_cast<float>((a >> 8) & 0xFFU);
+    const float ab = static_cast<float>(a & 0xFFU);
+    const float br = static_cast<float>((b >> 16) & 0xFFU);
+    const float bg = static_cast<float>((b >> 8) & 0xFFU);
+    const float bb = static_cast<float>(b & 0xFFU);
+    const UINT32 r  = static_cast<UINT32>(std::clamp(ar + (br - ar) * t + 0.5f, 0.0f, 255.0f));
+    const UINT32 g  = static_cast<UINT32>(std::clamp(ag + (bg - ag) * t + 0.5f, 0.0f, 255.0f));
+    const UINT32 bl = static_cast<UINT32>(std::clamp(ab + (bb - ab) * t + 0.5f, 0.0f, 255.0f));
+    return (r << 16) | (g << 8) | bl;
+}
+
+[[nodiscard]] inline D2D1_COLOR_F ColorFromRgba(UINT32 rgba, float alphaMul = 1.0f) noexcept {
+    const float r = static_cast<float>((rgba >> 24) & 0xFFU) / 255.0f;
+    const float g = static_cast<float>((rgba >> 16) & 0xFFU) / 255.0f;
+    const float b = static_cast<float>((rgba >> 8) & 0xFFU) / 255.0f;
+    const float a = (static_cast<float>(rgba & 0xFFU) / 255.0f) * std::clamp(alphaMul, 0.0f, 1.0f);
+    return D2D1::ColorF(r, g, b, a);
+}
 
 enum class ShaderQuality : uint8_t {
     Full    = 0,
@@ -97,7 +118,7 @@ public:
     static constexpr float kMinUiScale = 0.90f;
     static constexpr float kMaxUiScale = 1.25f;
 
-    // Cached DirectWrite Text Formats (Windows 11 Segoe UI Variable / Cascadia Mono with fallbacks)
+    // Legacy DirectWrite Text Formats kept for Wave 1 caller compatibility
     IDWriteTextFormat* fHero{nullptr};
     IDWriteTextFormat* fTitle{nullptr};
     IDWriteTextFormat* fHeading{nullptr};
@@ -126,6 +147,11 @@ public:
     /// Drops DXGI/D3D11 staging and intermediate buffers when window minimizes or hides to tray.
     void TrimGpu() noexcept;
 
+    /// Monochrome v3 frame entry point: flat clear to clearRgb, no shader pass.
+    [[nodiscard]] bool BeginFrameMono(HWND hwnd, UINT pixelW, UINT pixelH, float dpi,
+                                      UINT32 clearRgb) noexcept;
+
+    /// Legacy entry point kept for Wave 1 callers; clears flat to 0x000000 (no shader pass).
     [[nodiscard]] bool BeginFrame(HWND hwnd, UINT pixelW, UINT pixelH, float dpi,
                                   bool focused, float ambientSec,
                                   float cursorX, float cursorY, bool cursorIn,
@@ -149,7 +175,7 @@ public:
         return D2D1::SizeF(static_cast<float>(widthPx_) / s, static_cast<float>(heightPx_) / s);
     }
     [[nodiscard]] bool IsDeviceReady() const noexcept { return d3dDevice_ && d2dContext_ && swapChain_ && d2dTargetBitmap_; }
-    [[nodiscard]] bool IsShaderActive() const noexcept { return shaderReady_; }
+    [[nodiscard]] bool IsShaderActive() const noexcept { return false; }
     [[nodiscard]] ID2D1DeviceContext* Context() const noexcept { return d2dContext_.Get(); }
     [[nodiscard]] IDWriteFactory* DWriteFactory() const noexcept { return dwriteFactory_.Get(); }
     [[nodiscard]] ID3D11Device* D3DDevice() const noexcept { return d3dDevice_.Get(); }
@@ -187,7 +213,7 @@ public:
     [[nodiscard]] float MeasureWidth(const wchar_t* text, IDWriteTextFormat* fmt) const noexcept;
 
     // ---------------------------------------------------------------------------------
-    //  High-Craft Cosmic Glass, Gradients, Bloom & Rule-Chain Primitives
+    //  Legacy Compatibility Helpers (simplified flat non-glowing equivalents)
     // ---------------------------------------------------------------------------------
 
     void FillLinearRect(const D2D1_RECT_F& r, float radius,
@@ -198,71 +224,55 @@ public:
                         UINT32 centerColor, float centerAlpha,
                         UINT32 edgeColor, float edgeAlpha) noexcept;
 
-    /// Soft neon outer aura + crisp horizontal/diagonal gradient border (e.g. #38BDF8 -> #A855F7).
     void StrokeGradientRoundRect(const D2D1_RECT_F& r, float radius,
                                  UINT32 rgbStart, UINT32 rgbEnd,
                                  float width = 1.5f, float alpha = 1.0f,
                                  float outerGlowAlpha = 0.25f) noexcept;
 
-    /// Translucent dark glass surface (rgba(14,17,26,0.72)), inner top highlight edge, crisp 1px slate border.
     void FillGlassPanel(const D2D1_RECT_F& r, float radius,
-                        UINT32 baseRgb = 0x0E111AU,
-                        float fillAlpha = 0.72f, float borderAlpha = 0.22f,
+                        UINT32 baseRgb = 0x0A0A0AU,
+                        float fillAlpha = 0.92f, float borderAlpha = 0.22f,
                         bool hovered = false) noexcept;
 
-    /// Dark obsidian translucent glass card with vertical gradient, inner top specular highlight,
-    /// crisp 1px border, and interactive cursor-tracked border/surface sheen when focused.
     void FillGlassCard(const D2D1_RECT_F& r, float radius,
                        UINT32 fillTopRgba, UINT32 fillBotRgba, UINT32 borderRgba,
                        float topSpecularAlpha, float cursorX, float cursorY,
                        bool hoverHighlight, UINT32 glowRgb) noexcept;
 
-    /// Crisp connector arrow with arrowhead and optional centered `+` insert badge on hover.
     void DrawFlowArrow(float x1, float y1, float x2, float y2,
                        UINT32 rgb, float alpha = 1.0f, bool hoveredPlus = false) noexcept;
 
-    /// Glowing square-wave / pulse oscilloscope with baseline, division ticks, jitter zone, and shimmer.
     void DrawOscilloscopeWave(const D2D1_RECT_F& r, double cps, double dutyPct,
                               double jitterPct, float phaseSec, UINT32 rgb) noexcept;
 
-    /// Subtle grid + glowing gradient Bezier curve + control handles for Pointer Delta graphs.
-    /// `ptsXY` holds `pointCount` interleaved `(x, y)` floats (typically normalized `[0, 1]`).
     void DrawOffsetCurveGraph(const D2D1_RECT_F& r, const float* ptsXY, int pointCount,
                               UINT32 rgb) noexcept;
 
-    /// Top-left pill badge + enclosing dashed bracket border for Loop / Conditional containers.
     void DrawLoopBracket(const D2D1_RECT_F& r, const wchar_t* label, UINT32 rgb) noexcept;
 
-    /// Draws an `NxM` XRGB/BGRA pixel buffer using a cached `ID2D1Bitmap1` and nearest-neighbor sampling.
+    /// Draws an NxM XRGB/BGRA pixel buffer using a cached ID2D1Bitmap1 and nearest-neighbor sampling.
     void DrawPixelGridBitmap(const D2D1_RECT_F& r, const uint32_t* pixelsXrgb,
                              int texW, int texH, float cornerRadius = 4.0f,
                              float alpha = 1.0f) noexcept;
 
-    /// Renders a sharp `15x15` (or arbitrary `loupeSize`) Screen ROI thumbnail or color swatch
-    /// using nearest-neighbor `ID2D1Bitmap1`, optional match mask shading, grid lines, and reticle.
+    /// Renders a sharp loupeSize x loupeSize screen ROI thumbnail or color swatch with nearest-neighbor sampling.
     void DrawColorSwatchAndLoupe(const D2D1_RECT_F& r, UINT32 targetRgb,
                                  const uint32_t* loupePixels = nullptr,
                                  const uint8_t* loupeMatchMask = nullptr,
                                  int loupeSize = 15, int sampleRadius = 2,
-                                 UINT32 accentRgb = 0x38BDF8U, bool matched = false,
+                                 UINT32 accentRgb = 0xFFFFFFU, bool matched = false,
                                  bool showGridAndReticle = true) noexcept;
 
-    /// Multi-pass glowing vector segment (oscilloscope traces, active rails, trigger waveforms).
     void DrawGlowSegment(float x0, float y0, float x1, float y1,
                          UINT32 color, float coreWidth = 1.8f,
                          float glowWidth = 7.0f, float alpha = 1.0f) noexcept;
 
-    /// Dark sapphire pill toggle switch that illuminates with gradient, bloom halo, and floating icy thumb.
     void DrawToggleSwitch(const D2D1_RECT_F& r, float slideT, float glowT,
                           UINT32 accentRgb, UINT32 accentHiRgb,
                           bool hovered = false, float alpha = 1.0f) noexcept;
 
-    /// Expanding cosmic wavefront rings from recent clicks.
-    void DrawClickRipples(const std::array<ClickRipple, UiAnimator::kRippleCount>& ripples) noexcept;
-    void DrawClickRipples(const ClickRipple* ripples, size_t count) noexcept;
-
     // ---------------------------------------------------------------------------------
-    //  Monochrome v3 API (owner: UI-foundation specialist, src/ui/gpu_canvas_mono.cpp)
+    //  Monochrome v3 API (src/ui/gpu_canvas_mono.cpp)
     // ---------------------------------------------------------------------------------
 
     enum class UiFont : uint8_t {
@@ -279,7 +289,7 @@ public:
 
     /// Monochrome text format (never null after Initialize; falls back to an existing format).
     [[nodiscard]] IDWriteTextFormat* Font(UiFont font) const noexcept;
-    /// Text with optional letter spacing (em) and tabular numerals; supports trimming.
+    /// Text with optional letter spacing (em) and tabular numerals; supports ellipsis trimming.
     void TextEx(const wchar_t* text, UiFont font, const D2D1_RECT_F& r, UINT32 rgb,
                 DWRITE_TEXT_ALIGNMENT h = DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT v = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -294,11 +304,12 @@ public:
     /// Dashed 1px rect stroke (marquee selection, bypassed nodes).
     void StrokeDashedRect(const D2D1_RECT_F& r, float radius, UINT32 rgb, float width = 1.0f,
                           float alpha = 1.0f) noexcept;
-    /// Orthogonal polyline with rounded elbows (wires). `pts` are interleaved x,y DIPs.
+    /// Orthogonal polyline with rounded elbows (wires). pts are interleaved x,y DIPs.
     void StrokeOrthoPath(const float* pts, int pointCount, float elbowRadius, UINT32 rgb, float width,
                          float alpha = 1.0f, bool dashed = false, float dashOffset = 0.0f) noexcept;
-    /// Plain clear of the whole target (replaces the cosmic background pass).
+    /// Plain clear of the whole target.
     void Clear(UINT32 rgb) noexcept;
+
 private:
     std::array<IDWriteTextFormat**, 11> AllFormats() noexcept;
 
@@ -310,13 +321,14 @@ private:
     IDWriteTextFormat* MakeFormat(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
                                   DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL) noexcept;
     void CreateTextFormats() noexcept;
-    void CompileShadersOnce() noexcept;
+    void CreateMonoTextFormats() noexcept;
+    void ReleaseMonoTextFormats() noexcept;
     bool EnsureDeviceAndSwapChain(HWND hwnd, UINT pixelW, UINT pixelH) noexcept;
     bool CreateDeviceResources() noexcept;
     bool CreateSwapChainForWindow(HWND hwnd, UINT pixelW, UINT pixelH) noexcept;
     bool CreateBackBufferTargets() noexcept;
     bool ResizeSwapChainInternal(UINT pixelW, UINT pixelH) noexcept;
-    void DrawFallbackBackground(float logicalW, float logicalH, UINT32 accentRgb) noexcept;
+    bool PrepareFrameTarget(HWND hwnd, UINT pixelW, UINT pixelH, float dpi, UINT32 clearRgb) noexcept;
     void DiscardSwapChainResources() noexcept;
     void DiscardDeviceResources() noexcept;
 
@@ -327,14 +339,6 @@ private:
     UINT    widthPx_{0U};
     UINT    heightPx_{0U};
     bool    inFrame_{false};
-    bool    shaderReady_{false};
-
-    bool   frameFocused_{true};
-    float  frameCursorX_{0.0f};
-    float  frameCursorY_{0.0f};
-    bool   frameCursorIn_{false};
-    UINT32 frameAccentRgb_{0x38BDF8U};
-    UINT32 frameAccentHiRgb_{0x7DD3FCU};
 
     std::array<D2D1_RECT_F, 8> clipStack_{};
     size_t                     clipDepth_{0U};
@@ -345,27 +349,21 @@ private:
     detail::ComPtr<ID2D1StrokeStyle>  roundStrokeStyle_{};
     detail::ComPtr<ID2D1StrokeStyle>  dashedStrokeStyle_{};
     detail::ComPtr<IDWriteTypography> tabularTypography_{};
-    detail::ComPtr<ID3DBlob>          vsBlob_{};
-    detail::ComPtr<ID3DBlob>          psBlob_{};
+    std::array<IDWriteTextFormat*, static_cast<size_t>(UiFont::Count)> monoFormats_{};
 
     // Device-dependent resources
-    detail::ComPtr<ID3D11Device>           d3dDevice_{};
-    detail::ComPtr<ID3D11DeviceContext>    d3dContext_{};
-    detail::ComPtr<IDXGIDevice3>           dxgiDevice3_{};
-    detail::ComPtr<ID3D11VertexShader>     vs_{};
-    detail::ComPtr<ID3D11PixelShader>      ps_{};
-    detail::ComPtr<ID3D11Buffer>           cb_{};
-    detail::ComPtr<ID3D11RasterizerState>  rasterState_{};
-    detail::ComPtr<IDXGISwapChain1>        swapChain_{};
-    detail::ComPtr<ID3D11RenderTargetView> d3dRtv_{};
-    detail::ComPtr<ID2D1Device>            d2dDevice_{};
-    detail::ComPtr<ID2D1DeviceContext>     d2dContext_{};
-    detail::ComPtr<ID2D1Bitmap1>           d2dTargetBitmap_{};
-    detail::ComPtr<ID2D1SolidColorBrush>   solidBrush_{};
-    detail::ComPtr<ID2D1Bitmap1>           pixelGridBitmap_{};
-    UINT                                   pixelGridW_{0U};
-    UINT                                   pixelGridH_{0U};
-    std::vector<uint32_t>                  pixelStaging_{};
+    detail::ComPtr<ID3D11Device>         d3dDevice_{};
+    detail::ComPtr<ID3D11DeviceContext>  d3dContext_{};
+    detail::ComPtr<IDXGIDevice3>         dxgiDevice3_{};
+    detail::ComPtr<IDXGISwapChain1>      swapChain_{};
+    detail::ComPtr<ID2D1Device>          d2dDevice_{};
+    detail::ComPtr<ID2D1DeviceContext>   d2dContext_{};
+    detail::ComPtr<ID2D1Bitmap1>         d2dTargetBitmap_{};
+    detail::ComPtr<ID2D1SolidColorBrush> solidBrush_{};
+    detail::ComPtr<ID2D1Bitmap1>         pixelGridBitmap_{};
+    UINT                                 pixelGridW_{0U};
+    UINT                                 pixelGridH_{0U};
+    std::vector<uint32_t>                pixelStaging_{};
 };
 
 } // namespace mask::ui

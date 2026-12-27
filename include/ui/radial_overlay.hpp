@@ -5,7 +5,6 @@
 // for true per-pixel alpha transparency over games & desktop with 0% idle CPU when hidden.
 
 #include "engine/rule_model.hpp"
-#include "ui/ui_anim.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,7 +25,7 @@ namespace mask::ui {
 struct RadialSliceView {
     std::wstring label;
     std::wstring iconHint;
-    UINT32       colorRgb{kCosmicCyanRgb};
+    UINT32       colorRgb{0xFFFFFFU};
     bool         enabled{true};
 };
 

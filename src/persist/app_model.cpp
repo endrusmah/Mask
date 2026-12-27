@@ -1382,22 +1382,18 @@ void AppModel::ApplySettings() noexcept {
 //  Toast Helpers
 // =====================================================================================
 
-void AppModel::SetToast(const wchar_t* message, UiAction action, const wchar_t* actionLabel) noexcept {
+void AppModel::SetToast(const wchar_t* message) noexcept {
     if (message == nullptr || message[0] == L'\0') {
         ClearToast();
         return;
     }
     CopyWcSafe(toast, std::size(toast), message);
-    toastTick   = GetTickCount64();
-    toastAction = action;
-    CopyWcSafe(toastActionLabel, std::size(toastActionLabel), actionLabel);
+    toastTick = GetTickCount64();
 }
 
 void AppModel::ClearToast() noexcept {
-    toast[0]            = L'\0';
-    toastTick           = 0;
-    toastAction         = UiAction{};
-    toastActionLabel[0] = L'\0';
+    toast[0]  = L'\0';
+    toastTick = 0;
 }
 
 // =====================================================================================

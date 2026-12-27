@@ -35,3 +35,6 @@ remaps*.bin
 settings.bin
 src/provisioner/bin/
 src/provisioner/obj/
+
+# Local agent worktrees
+.claude/worktrees/

@@ -4,6 +4,8 @@
 #include "graph/graph_document.hpp"
 #include "graph/graph_store.hpp"
 #include "graph/graph_compiler.hpp"
+#include "ui/canvas_view.hpp"
+#include "ui/inspector_view.hpp"
 
 #include <algorithm>
 #include <array>
@@ -597,6 +599,14 @@ int App::RunSelfTest() noexcept {
 
     RunCheck("GraphCompiler (Flows, Loops, Branches, Link Settings, Telemetry Slots)",
              []() noexcept { return mask::graph::RunGraphCompilerSelfTest(); },
+             passed, total, logOut);
+
+    RunCheck("Inspector (Commands, Clamping, Undo Groups, Titles)",
+             []() noexcept { return mask::ui::RunInspectorSelfTest(); },
+             passed, total, logOut);
+
+    RunCheck("Canvas (Pan/Zoom, Ports, Ortho Wires, Hit Corridors)",
+             []() noexcept { return mask::ui::RunCanvasSelfTest(); },
              passed, total, logOut);
 
     std::printf("--------------------------------\n");

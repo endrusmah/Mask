@@ -1,0 +1,564 @@
+// Top-level renderer, camera sync/fit, live telemetry tracking, infinite dot grid,
+// port drop ripple rings, and headless self-test for the Mask v3 node-graph canvas.
+
+#include "canvas_internal.hpp"
+#include "core/graph_telemetry.hpp"
+#include "graph/graph_compiler.hpp"
+#include "ui/ui_gpu_renderer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace mask::ui {
+namespace {
+
+using namespace canvas_detail;
+
+void StepCameraGlide(CanvasState& state, MotionSystem& motion) noexcept {
+    if (!state.cameraInitialized) {
+        state.camX = state.targetCamX;
+        state.camY = state.targetCamY;
+        state.zoom = state.targetZoom;
+        state.cameraInitialized = true;
+        return;
+    }
+    if (state.panning) {
+        return;
+    }
+    if (motion.Quality() == MotionQuality::Off) {
+        state.camX = state.targetCamX;
+        state.camY = state.targetCamY;
+        state.zoom = state.targetZoom;
+        return;
+    }
+    const float alpha = ExpDecayAlpha(kCamGlideRate, motion.Dt());
+    state.camX = Lerp(state.camX, state.targetCamX, alpha);
+    state.camY = Lerp(state.camY, state.targetCamY, alpha);
+    state.zoom = Lerp(state.zoom, state.targetZoom, alpha);
+
+    const bool settled = std::fabs(state.camX - state.targetCamX) < 0.08f
+                      && std::fabs(state.camY - state.targetCamY) < 0.08f
+                      && std::fabs(state.zoom - state.targetZoom) < 0.0008f;
+    if (settled) {
+        state.camX = state.targetCamX;
+        state.camY = state.targetCamY;
+        state.zoom = state.targetZoom;
+    } else {
+        motion.RequestFrames(0.05f);
+    }
+}
+
+void UpdateCanvasTelemetry(CanvasState& state, const UiFrame& frame, MotionSystem& motion) noexcept {
+    if (frame.doc == nullptr) {
+        return;
+    }
+    const mask::graph::GraphDocument& doc = *frame.doc;
+    const uint64_t rev = doc.Revision();
+    if (rev != state.lastTelemetryDocRev) {
+        // Prune stale node/link tracker entries on structural changes.
+        for (auto it = state.nodeTelemetry.begin(); it != state.nodeTelemetry.end();) {
+            if (doc.FindNode(it->first) == nullptr) {
+                it = state.nodeTelemetry.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = state.linkTelemetry.begin(); it != state.linkTelemetry.end();) {
+            if (doc.FindLink(it->first) == nullptr) {
+                it = state.linkTelemetry.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        state.lastTelemetryDocRev = rev;
+    }
+
+    const float nowSec = frame.timeSec;
+    const float dtSec = std::clamp(frame.dtSec, 0.001f, 0.1f);
+
+    if (frame.telemetry != nullptr && frame.compile != nullptr) {
+        const mask::core::GraphTelemetry& tel = *frame.telemetry;
+
+        for (const mask::graph::GraphNode& node : doc.Data().nodes) {
+            const uint16_t slot = frame.compile->SlotFor(node.id);
+            if (slot == mask::core::kNoTelemetrySlot || slot >= mask::core::kGraphTelemetrySlots) {
+                continue;
+            }
+            const uint32_t count = tel.execCount[slot].load(std::memory_order_relaxed);
+            const uint64_t tsc   = tel.lastExecTsc[slot].load(std::memory_order_relaxed);
+
+            CanvasNodeTelemetryTracker& tr = state.nodeTelemetry[node.id];
+            if (!tr.initialized) {
+                tr.lastExecCount = count;
+                tr.lastExecTsc = tsc;
+                tr.initialized = true;
+                continue;
+            }
+
+            const uint32_t delta = count - tr.lastExecCount; // Wrap-safe unsigned delta
+            tr.lastExecCount = count;
+            tr.lastExecTsc = tsc;
+
+            if (delta > 0U) {
+                const float elapsed = std::max(nowSec - tr.lastExecTimeSec, 0.004f);
+                const float instHz = static_cast<float>(delta) / elapsed;
+                tr.rateHz = (tr.rateHz <= 0.0f) ? instHz : Lerp(tr.rateHz, instHz, 0.45f);
+                tr.lastExecTimeSec = nowSec;
+                tr.flashStartSec = nowSec;
+                motion.RequestFrames(kFlashDurationSec);
+
+                // Propagate signal pulse to outgoing links.
+                for (const mask::graph::GraphLink& link : doc.Data().links) {
+                    if (link.fromNode != node.id || link.muted) {
+                        continue;
+                    }
+                    CanvasLinkTelemetryTracker& ltr = state.linkTelemetry[link.id];
+                    ltr.rateHz = (ltr.rateHz <= 0.0f) ? instHz : Lerp(ltr.rateHz, instHz, 0.45f);
+                    ltr.lastFireSec = nowSec;
+                    ltr.pulses[ltr.nextPulse % CanvasLinkTelemetryTracker::kMaxPulses].startSec = nowSec;
+                    ltr.nextPulse = static_cast<uint8_t>((ltr.nextPulse + 1U) % CanvasLinkTelemetryTracker::kMaxPulses);
+                    motion.RequestFrames(kPulseDurationSec);
+                }
+            } else {
+                // Smoothly decay rate estimates when idle.
+                const float idleAge = nowSec - tr.lastExecTimeSec;
+                if (idleAge > 0.12f) {
+                    tr.rateHz *= 0.72f;
+                    if (tr.rateHz < 0.5f) {
+                        tr.rateHz = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    // Advance marching-ant offset and decay link rates.
+    for (auto& [id, ltr] : state.linkTelemetry) {
+        (void)id;
+        const float idleAge = nowSec - ltr.lastFireSec;
+        if (idleAge > 0.12f) {
+            ltr.rateHz *= 0.75f;
+            if (ltr.rateHz < 0.5f) {
+                ltr.rateHz = 0.0f;
+            }
+        }
+        if (ltr.rateHz > kHighRateHz) {
+            ltr.dashOffset = std::fmod(ltr.dashOffset - dtSec * 48.0f, 16.0f);
+            motion.RequestFrames(0.08f);
+        }
+    }
+}
+
+void RenderDotGrid(GpuCanvas& canvas, const CanvasState& state, const MonoPalette& pal,
+                   const D2D1_RECT_F& rect) noexcept {
+    const float z = state.zoom;
+    const float minorStepPx = metrics::kGridMinor * z;
+    const float majorStepPx = metrics::kGridMajor * z;
+
+    const float minWx = ScreenToWorldX(state, rect, rect.left);
+    const float minWy = ScreenToWorldY(state, rect, rect.top);
+    const float maxWx = ScreenToWorldX(state, rect, rect.right);
+    const float maxWy = ScreenToWorldY(state, rect, rect.bottom);
+
+    // 20px minor dots (skip when zoomed far out so they never collapse into noise).
+    if (minorStepPx >= 9.0f) {
+        const int gx0 = static_cast<int>(std::floor(minWx / metrics::kGridMinor));
+        const int gx1 = static_cast<int>(std::ceil(maxWx / metrics::kGridMinor));
+        const int gy0 = static_cast<int>(std::floor(minWy / metrics::kGridMinor));
+        const int gy1 = static_cast<int>(std::ceil(maxWy / metrics::kGridMinor));
+
+        const float dotHalf = std::max(0.55f, 0.75f * std::min(z, 1.25f));
+        for (int gy = gy0; gy <= gy1; ++gy) {
+            const bool majorY = (gy % 5) == 0;
+            const float sy = WorldToScreenY(state, rect, static_cast<float>(gy) * metrics::kGridMinor);
+            for (int gx = gx0; gx <= gx1; ++gx) {
+                if (majorY && (gx % 5) == 0) {
+                    continue; // Drawn in major crosshair pass below.
+                }
+                const float sx = WorldToScreenX(state, rect, static_cast<float>(gx) * metrics::kGridMinor);
+                canvas.FillRoundRect(D2D1::RectF(sx - dotHalf, sy - dotHalf, sx + dotHalf, sy + dotHalf),
+                                     0.0f, pal.gridMinor, 1.0f);
+            }
+        }
+    }
+
+    // 100px major crosshair dots.
+    if (majorStepPx >= 18.0f) {
+        const int mx0 = static_cast<int>(std::floor(minWx / metrics::kGridMajor));
+        const int mx1 = static_cast<int>(std::ceil(maxWx / metrics::kGridMajor));
+        const int my0 = static_cast<int>(std::floor(minWy / metrics::kGridMajor));
+        const int my1 = static_cast<int>(std::ceil(maxWy / metrics::kGridMajor));
+        const float arm = std::max(2.0f, 3.0f * std::min(z, 1.25f));
+
+        for (int my = my0; my <= my1; ++my) {
+            const float sy = canvas.SnapCoord(WorldToScreenY(state, rect, static_cast<float>(my) * metrics::kGridMajor));
+            for (int mx = mx0; mx <= mx1; ++mx) {
+                const float sx = canvas.SnapCoord(WorldToScreenX(state, rect, static_cast<float>(mx) * metrics::kGridMajor));
+                canvas.Line(sx - arm, sy, sx + arm + 0.5f, sy, pal.gridMajor, 1.0f, 1.0f);
+                canvas.Line(sx, sy - arm, sx, sy + arm + 0.5f, pal.gridMajor, 1.0f, 1.0f);
+            }
+        }
+    }
+}
+
+void RenderRipples(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& rect) noexcept {
+    const float nowSec = ctx.frame.timeSec;
+    for (CanvasRipple& r : state.ripples) {
+        if (!r.active) {
+            continue;
+        }
+        const float age = nowSec - r.startSec;
+        if (age < 0.0f || age >= kRippleDurationSec) {
+            if (age >= kRippleDurationSec) {
+                r.active = false;
+            }
+            continue;
+        }
+        const float t = EaseOutCubic(age / kRippleDurationSec);
+        const float radius = Lerp(kRippleStartRadius, kRippleEndRadius, t) * state.zoom;
+        const float alpha = 1.0f - t;
+        const float sx = WorldToScreenX(state, rect, r.worldX);
+        const float sy = WorldToScreenY(state, rect, r.worldY);
+        ctx.canvas.StrokeCircle(sx, sy, radius, ctx.pal.borderActive, 1.25f, alpha);
+        ctx.motion.RequestFrames(0.05f);
+    }
+}
+
+void RenderEmptyHint(ViewCtx& ctx, const D2D1_RECT_F& rect) noexcept {
+    const D2D1_RECT_F center = D2D1::RectF(rect.left + 20.0f, rect.top + 20.0f, rect.right - 20.0f, rect.bottom - 20.0f);
+    ctx.canvas.TextEx(L"Right-click or press Shift+A to add a node", GpuCanvas::UiFont::Mono,
+                      center, ctx.pal.inkMuted,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
+}
+
+} // namespace
+
+void SyncCanvasFromViewState(CanvasState& state, const mask::graph::GraphViewState& view) noexcept {
+    const float z = std::clamp(view.zoom, metrics::kZoomMin, metrics::kZoomMax);
+    state.camX = view.camX;
+    state.camY = view.camY;
+    state.zoom = z;
+    state.targetCamX = view.camX;
+    state.targetCamY = view.camY;
+    state.targetZoom = z;
+    state.gridSnap = view.gridSnap;
+    state.cameraInitialized = true;
+}
+
+void SyncViewStateFromCanvas(const CanvasState& state, mask::graph::GraphViewState& view) noexcept {
+    view.camX = state.targetCamX;
+    view.camY = state.targetCamY;
+    view.zoom = std::clamp(state.targetZoom, metrics::kZoomMin, metrics::kZoomMax);
+    view.gridSnap = state.gridSnap;
+}
+
+void FitCanvasToView(CanvasState& state, const mask::graph::GraphDocument& doc,
+                     const D2D1_RECT_F& rect, bool selectedOnly,
+                     const std::vector<mask::graph::NodeId>& selected) noexcept {
+    const float vw = std::max(100.0f, rect.right - rect.left);
+    const float vh = std::max(100.0f, rect.bottom - rect.top);
+    const auto& nodes = doc.Data().nodes;
+
+    bool any = false;
+    float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
+
+    for (const mask::graph::GraphNode& n : nodes) {
+        if (selectedOnly && !selected.empty() && !IsNodeSelected(selected, n.id)) {
+            continue;
+        }
+        const D2D1_RECT_F r = NodeWorldRect(n);
+        if (!any) {
+            minX = r.left;
+            minY = r.top;
+            maxX = r.right;
+            maxY = r.bottom;
+            any = true;
+        } else {
+            minX = std::min(minX, r.left);
+            minY = std::min(minY, r.top);
+            maxX = std::max(maxX, r.right);
+            maxY = std::max(maxY, r.bottom);
+        }
+    }
+
+    if (!any) {
+        state.targetZoom = 1.0f;
+        state.targetCamX = -vw * 0.5f;
+        state.targetCamY = -vh * 0.5f;
+        return;
+    }
+
+    const float pad = 64.0f;
+    const float bw = std::max(metrics::kNodeWidth, maxX - minX);
+    const float bh = std::max(80.0f, maxY - minY);
+    const float zx = (vw - pad * 2.0f) / bw;
+    const float zy = (vh - pad * 2.0f) / bh;
+    const float newZoom = std::clamp(std::min(zx, zy), metrics::kZoomMin, 1.25f);
+
+    const float cx = (minX + maxX) * 0.5f;
+    const float cy = (minY + maxY) * 0.5f;
+    state.targetZoom = newZoom;
+    state.targetCamX = cx - (vw * 0.5f) / newZoom;
+    state.targetCamY = cy - (vh * 0.5f) / newZoom;
+}
+
+void RenderCanvas(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& rect) noexcept {
+    state.lastRect = rect;
+    state.lastTimeSec = ctx.frame.timeSec;
+
+    StepCameraGlide(state, ctx.motion);
+    UpdateCanvasTelemetry(state, ctx.frame, ctx.motion);
+
+    // Passive background hit pushed before Quick-Add popover hits so popover sits on top.
+    ctx.hits.PushPassive(rect);
+
+    ctx.canvas.PushClip(rect);
+    ctx.canvas.FillRoundRect(rect, 0.0f, ctx.pal.canvasBg, 1.0f);
+
+    RenderDotGrid(ctx.canvas, state, ctx.pal, rect);
+
+    if (ctx.frame.doc != nullptr && ctx.frame.doc->Data().nodes.empty()) {
+        RenderEmptyHint(ctx, rect);
+    }
+
+    RenderCanvasWires(ctx, state, rect);
+    RenderCanvasDragWire(ctx, state, rect);
+    RenderCanvasNodes(ctx, state, rect);
+    RenderRipples(ctx, state, rect);
+
+    // Marquee selection rectangle.
+    if (state.marqueeActive) {
+        const D2D1_RECT_F mr = D2D1::RectF(
+            std::min(state.marqueeStartX, state.marqueeEndX),
+            std::min(state.marqueeStartY, state.marqueeEndY),
+            std::max(state.marqueeStartX, state.marqueeEndX),
+            std::max(state.marqueeStartY, state.marqueeEndY));
+        ctx.canvas.FillRoundRect(mr, 0.0f, ctx.pal.borderActive, 0.06f);
+        ctx.canvas.StrokeDashedRect(ctx.canvas.SnapRectForStroke(mr), 0.0f, ctx.pal.borderActive, 1.0f, 0.85f);
+    }
+
+    ctx.canvas.PopClip();
+
+    // Quick-Add node search popover rendered on top of canvas.
+    RenderQuickAddPopover(ctx, state, rect);
+}
+
+bool RunCanvasSelfTest() noexcept {
+    const D2D1_RECT_F viewRect = D2D1::RectF(240.0f, 44.0f, 1240.0f, 744.0f);
+
+    // 1. World <-> screen pan/zoom roundtrip across multiple zooms and camera offsets.
+    constexpr float kZooms[] = {0.25f, 0.50f, 1.0f, 1.75f, 2.50f};
+    constexpr float kWorldPts[][2] = {{-520.5f, -310.25f}, {0.0f, 0.0f}, {320.0f, 180.0f}, {1840.75f, 990.5f}};
+    for (float z : kZooms) {
+        CanvasState s{};
+        s.camX = -135.5f;
+        s.camY = 42.25f;
+        s.zoom = z;
+        for (const auto& pt : kWorldPts) {
+            const float sx = WorldToScreenX(s, viewRect, pt[0]);
+            const float sy = WorldToScreenY(s, viewRect, pt[1]);
+            const float rx = ScreenToWorldX(s, viewRect, sx);
+            const float ry = ScreenToWorldY(s, viewRect, sy);
+            if (std::fabs(rx - pt[0]) > 0.05f || std::fabs(ry - pt[1]) > 0.05f) {
+                return false;
+            }
+        }
+    }
+
+    // 2. Port layout strictly left (inputs) / right (outputs) and non-overlapping for every node kind.
+    for (const mask::graph::NodeDesc& desc : mask::graph::AllNodeDescs()) {
+        for (int col = 0; col < 2; ++col) {
+            mask::graph::GraphNode node{};
+            node.id = 1U;
+            node.kind = desc.kind;
+            node.x = 120.0f;
+            node.y = 80.0f;
+            node.collapsed = (col == 1);
+            node.params = mask::graph::DefaultParams(desc.kind);
+
+            const D2D1_RECT_F nr = NodeWorldRect(node);
+            std::vector<WirePoint> inPts;
+            std::vector<WirePoint> outPts;
+
+            for (uint8_t i = 0; i < desc.inputCount; ++i) {
+                float px = 0.0f, py = 0.0f;
+                PortPosWorld(node, false, i, px, py);
+                if (std::fabs(px - nr.left) > 0.001f) {
+                    return false;
+                }
+                if (py <= nr.top + metrics::kNodeHeaderH || py >= nr.bottom) {
+                    return false;
+                }
+                for (const WirePoint& prev : inPts) {
+                    if (std::fabs(py - prev.y) < metrics::kNodePortRowH - 0.5f) {
+                        return false;
+                    }
+                }
+                inPts.push_back({px, py});
+            }
+
+            for (uint8_t i = 0; i < desc.outputCount; ++i) {
+                float px = 0.0f, py = 0.0f;
+                PortPosWorld(node, true, i, px, py);
+                if (std::fabs(px - nr.right) > 0.001f) {
+                    return false;
+                }
+                if (py <= nr.top + metrics::kNodeHeaderH || py >= nr.bottom) {
+                    return false;
+                }
+                for (const WirePoint& prev : outPts) {
+                    if (std::fabs(py - prev.y) < metrics::kNodePortRowH - 0.5f) {
+                        return false;
+                    }
+                }
+                outPts.push_back({px, py});
+            }
+
+            // Inputs and outputs must remain separated by full card width.
+            if (!inPts.empty() && !outPts.empty()) {
+                if (outPts[0].x - inPts[0].x < metrics::kNodeWidth - 0.5f) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 3. Orthogonal wire routing: zero diagonal segments; backward loop clears node bodies.
+    auto checkOrtho = [](const WirePolyline& pts, int count) noexcept -> bool {
+        if (count < 2) {
+            return false;
+        }
+        for (int i = 0; i + 1 < count; ++i) {
+            const float dx = std::fabs(pts[static_cast<size_t>(i + 1)].x - pts[static_cast<size_t>(i)].x);
+            const float dy = std::fabs(pts[static_cast<size_t>(i + 1)].y - pts[static_cast<size_t>(i)].y);
+            if (dx > 0.01f && dy > 0.01f) {
+                return false; // Diagonal segment forbidden
+            }
+        }
+        return true;
+    };
+
+    auto segIntersectsRectInterior = [](WirePoint a, WirePoint b, const D2D1_RECT_F& r) noexcept -> bool {
+        const float eps = 0.5f;
+        const float il = r.left + eps;
+        const float ir = r.right - eps;
+        const float it = r.top + eps;
+        const float ib = r.bottom - eps;
+        if (std::fabs(a.y - b.y) < 0.01f) {
+            const float minX = std::min(a.x, b.x);
+            const float maxX = std::max(a.x, b.x);
+            return a.y > it && a.y < ib && maxX > il && minX < ir;
+        }
+        const float minY = std::min(a.y, b.y);
+        const float maxY = std::max(a.y, b.y);
+        return a.x > il && a.x < ir && maxY > it && minY < ib;
+    };
+
+    // Forward bent wire
+    {
+        const D2D1_RECT_F src = D2D1::RectF(0.0f, 0.0f, 200.0f, 100.0f);
+        const D2D1_RECT_F dst = D2D1::RectF(360.0f, 140.0f, 560.0f, 240.0f);
+        WirePolyline pts{};
+        const int n = RouteWireOrtho(src.right, 36.0f, dst.left, 176.0f, src, dst, pts);
+        if (!checkOrtho(pts, n)) {
+            return false;
+        }
+    }
+
+    // Narrow positive-gap forward wire (must not pierce either node body)
+    {
+        const D2D1_RECT_F src = D2D1::RectF(0.0f, 0.0f, 200.0f, 100.0f);
+        const D2D1_RECT_F dst = D2D1::RectF(220.0f, 10.0f, 420.0f, 110.0f);
+        WirePolyline pts{};
+        const int n = RouteWireOrtho(src.right, 36.0f, dst.left, 60.0f, src, dst, pts);
+        if (!checkOrtho(pts, n)) {
+            return false;
+        }
+        for (int i = 0; i + 1 < n; ++i) {
+            const WirePoint a = pts[static_cast<size_t>(i)];
+            const WirePoint b = pts[static_cast<size_t>(i + 1)];
+            if (segIntersectsRectInterior(a, b, src) || segIntersectsRectInterior(a, b, dst)) {
+                return false;
+            }
+        }
+    }
+
+    // Backward loop wire (separated and horizontally overlapping)
+    {
+        const D2D1_RECT_F src = D2D1::RectF(400.0f, 100.0f, 600.0f, 200.0f);
+        const D2D1_RECT_F dst = D2D1::RectF(80.0f, 120.0f, 280.0f, 220.0f);
+        WirePolyline pts{};
+        const int n = RouteWireOrtho(src.right, 136.0f, dst.left, 156.0f, src, dst, pts);
+        if (!checkOrtho(pts, n)) {
+            return false;
+        }
+        for (int i = 0; i + 1 < n; ++i) {
+            const WirePoint a = pts[static_cast<size_t>(i)];
+            const WirePoint b = pts[static_cast<size_t>(i + 1)];
+            if (segIntersectsRectInterior(a, b, src) || segIntersectsRectInterior(a, b, dst)) {
+                return false;
+            }
+        }
+    }
+    {
+        const D2D1_RECT_F src = D2D1::RectF(100.0f, 100.0f, 300.0f, 200.0f);
+        const D2D1_RECT_F dst = D2D1::RectF(200.0f, 260.0f, 400.0f, 360.0f);
+        WirePolyline pts{};
+        const int n = RouteWireOrtho(src.right, 136.0f, dst.left, 296.0f, src, dst, pts);
+        if (!checkOrtho(pts, n)) {
+            return false;
+        }
+        for (int i = 0; i + 1 < n; ++i) {
+            const WirePoint a = pts[static_cast<size_t>(i)];
+            const WirePoint b = pts[static_cast<size_t>(i + 1)];
+            if (segIntersectsRectInterior(a, b, src) || segIntersectsRectInterior(a, b, dst)) {
+                return false;
+            }
+        }
+    }
+
+    // 4. Wire hit-corridor detection (10px corridor => 5px half-width).
+    {
+        const D2D1_RECT_F src = D2D1::RectF(0.0f, 0.0f, 200.0f, 100.0f);
+        const D2D1_RECT_F dst = D2D1::RectF(320.0f, 0.0f, 520.0f, 100.0f);
+        WirePolyline pts{};
+        const int n = RouteWireOrtho(src.right, 36.0f, dst.left, 36.0f, src, dst, pts);
+        if (!checkOrtho(pts, n)) {
+            return false;
+        }
+        const float half = metrics::kWireHitCorridor * 0.5f;
+        if (DistanceToOrthoPath(260.0f, 36.0f, pts, n) > 0.01f) {
+            return false;
+        }
+        if (DistanceToOrthoPath(260.0f, 40.5f, pts, n) > half) {
+            return false;
+        }
+        if (DistanceToOrthoPath(260.0f, 43.0f, pts, n) <= half) {
+            return false;
+        }
+    }
+
+    // 5. Quick-Add filter & FitCanvasToView sanity.
+    {
+        const auto all = FilterQuickAddNodes(L"");
+        if (all.size() != mask::graph::AllNodeDescs().size()) {
+            return false;
+        }
+        const auto clicks = FilterQuickAddNodes(L"click");
+        if (clicks.empty()) {
+            return false;
+        }
+        mask::graph::GraphDocument doc;
+        doc.Reset(mask::graph::MakeStarterGraph(0));
+        CanvasState s{};
+        FitCanvasToView(s, doc, viewRect, false, {});
+        if (s.targetZoom < metrics::kZoomMin || s.targetZoom > metrics::kZoomMax) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace mask::ui

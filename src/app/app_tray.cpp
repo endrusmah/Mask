@@ -12,16 +12,17 @@ void App::ApplyWin11Chrome(HWND hwnd) noexcept {
     if (hwnd == nullptr) {
         return;
     }
-    const BOOL darkMode = TRUE;
+    const bool paper = (model_.settings.accentPreset == 1U);
+    const BOOL darkMode = paper ? FALSE : TRUE;
     (void)DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
 
     const DWORD cornerPref = 2U; /* DWMWCP_ROUND */
     (void)DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
 
-    const COLORREF borderClr = RGB(0x28, 0x31, 0x45);
+    const COLORREF borderClr = paper ? RGB(0xD4, 0xD4, 0xD4) : RGB(0x26, 0x26, 0x26);
     (void)DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &borderClr, sizeof(borderClr));
 
-    const COLORREF captionClr = RGB(0x09, 0x0C, 0x14);
+    const COLORREF captionClr = paper ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x0A, 0x0A, 0x0A);
     (void)DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionClr, sizeof(captionClr));
 
     // Extend 1px at top so Win11 DWM keeps borderless drop-shadow & crisp frame
@@ -93,22 +94,16 @@ void App::UpdateTrayTooltip(HWND hwnd) noexcept {
     nid.uID              = kTrayIconId;
     nid.uFlags           = NIF_TIP;
 
-    const std::wstring profName = mask::rules::Utf8ToWide(model_.EditableTargetProfile().name);
+    const std::wstring profName = mask::rules::Utf8ToWide(ActiveDoc().Data().bank.name);
     const bool paused = sharedState_.automationPaused.load(std::memory_order_acquire);
-    const bool sim    = sharedState_.simulateOnly.load(std::memory_order_acquire);
 
-    const wchar_t* stateLabel = paused ? L"Paused" : L"Active";
-    if (sim && paused) {
-        stateLabel = L"SIM | Paused";
-    } else if (sim) {
-        stateLabel = L"SIM | Active";
-    }
+    const wchar_t* stateLabel = runActive_ ? (paused ? L"Paused" : L"Running") : L"Ready";
 
     swprintf_s(
         nid.szTip,
         L"Mask \u2014 %.*ls [%ls]",
         48,
-        profName.empty() ? L"Default" : profName.c_str(),
+        profName.empty() ? L"Bank 01" : profName.c_str(),
         stateLabel
     );
     (void)Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -173,11 +168,10 @@ void App::HideToTray(HWND hwnd) noexcept {
         KillTimer(hwnd, kAnimTimerId);
         animTimerActive_ = false;
     }
-    renderer_.TrimGpu();
+    canvas_.TrimGpu();
     ShowWindow(hwnd, SW_HIDE);
     StartTrimTimerIfEnabled(hwnd);
     UpdateUiTimerCadence(hwnd);
-    UpdateTriggerPreviewState(hwnd);
 }
 
 void App::RestoreFromTray(HWND hwnd) noexcept {
@@ -236,10 +230,10 @@ void App::ShowTrayContextMenu(HWND hwnd) noexcept {
             RestoreFromTray(hwnd);
             break;
         case kTrayCmdPause:
-            CmdTogglePause(hwnd, UiAction{}, false, false);
+            DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::PauseToggle}, nullptr);
             break;
         case kTrayCmdStopAll:
-            CmdStopAll(hwnd, UiAction{}, false, false);
+            DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::Panic}, nullptr);
             break;
         case kTrayCmdExit:
             DestroyWindow(hwnd);
