@@ -147,11 +147,16 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
         } else {
             // This driver never says a frame arrived. Give it time, and wait for Windows if it reports.
             delivered = slot.lastWriteTsc == 0ULL || now - slot.lastWriteTsc >= kNoAckSpacingUs * us;
-            if (delivered && slot.ledger.Heard() && slot.ledger.Outstanding() != 0U) {
-                delivered = slot.ledger.Silent(now, kSilentAfterUs * us);
-                // One frame at a time here, so what is still open now was missed. Left open, it would
-                // be confirmed by the next tap of the same button and hold up every frame after it.
-                if (delivered) slot.ledger.Expire(now, 0ULL);
+            if (delivered && slot.ledger.Outstanding() != 0U) {
+                if (slot.ledger.Heard()) {
+                    delivered = slot.ledger.Silent(now, kSilentAfterUs * us);
+                    // One frame at a time here, so what is still open now was missed. Left open, it would
+                    // be confirmed by the next tap of the same button and hold up every frame after it.
+                    if (delivered) slot.ledger.Expire(now, 0ULL);
+                } else {
+                    // The first report may still be coming; the driver may not even have started reading.
+                    delivered = now - slot.firstEdgeTsc >= kSilentAfterUs * us;
+                }
             }
         }
         if (!delivered) return false;
