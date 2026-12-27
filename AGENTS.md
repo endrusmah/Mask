@@ -26,6 +26,13 @@ Start-Process build\Release\MaskEngine.exe -ArgumentList '--self-test' -Redirect
 Every check must pass. The build is `/W4 /WX /permissive-`: warnings are errors.
 `src/**/*.cpp` is globbed, so new or split files need no CMake edit (keep basenames unique).
 
+Look at the UI without touching real data: `--data-dir <path>` keeps settings and profiles in that folder, and
+`--ui-state <tokens>` opens a screen (tokens are listed in `src/app/app_dev_state.cpp`):
+
+```powershell
+build\Release\MaskEngine.exe --data-dir C:\temp\mask --ui-state "dpi:96,size:1600x900,demo,node:0,paper"
+```
+
 ## Rules that must never break
 
 1. **Native HID output only.** Synthetic input goes through `hid/native_hid_transport` via the output
@@ -57,8 +64,10 @@ Every check must pass. The build is `/W4 /WX /permissive-`: warnings are errors.
 - UI copy is plain English. No engineering jargon in the workspace (no "AVX2", "MMCSS", "HIDMaestro",
   "UMDF2", latency numbers...). Diagnostics live only in the collapsed Settings -> Diagnostics section
   and in the `--self-test` / `--bench` CLI flags.
+- Sentence case everywhere. UI font for text, mono (`UiFont::Mono*`) only for values and key names. Real text uses
+  `inkPrimary`/`inkSecondary`/`inkMuted`; `inkDisabled` is for disabled controls only.
 - Everything is grayscale except live screen-color previews (the "single color island").
-- 1px strokes are pixel-snapped (`GpuCanvas::SnapCoord`), radii 2px controls / 6px nodes / 0px panes,
+- 1px strokes are pixel-snapped (`GpuCanvas::SnapCoord`), radii 4px controls / 8px nodes / 0px panes,
   no shadows or glows.
 - One file = one responsibility; keep files under ~60 KB by splitting into `<module>_<part>.cpp` with a
   private `<module>_internal.hpp` next to them.

@@ -40,12 +40,10 @@ Each wire frame carries the existing 32-bit sequence. Mask pairs it with a local
   - All mouse (`logitech-g502-hero`, `razer-deathadder-v3-pro`, `zowie-ec2-cw`, `logitech-g-pro-x-superlight`), keyboard (`keychron-q6`, `wooting-60he`, `razer-huntsman-v3-pro`, `corsair-k70-rgb-pro`), and gamepad (`xbox-360-wired`, `xbox-series-xs`, `dualsense`) output reports write directly in native C++23 through `Global\HIDMaestroInput<N>` lock-free seqlocks + `SetEvent` handoffs using 64-byte `OutputBatchItem` frames on an MMCSS `"Pro Audio"` output thread.
   - When running as Administrator, cold-path hardware provisioning is delegated out-of-process to `MaskHidProvisioner.exe` bound to the parent via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 
-- **Full-Width Horizontal Rule Chain UI (D3D11 + D2D1.1 + HLSL)**
-  - `4-band` borderless **Cosmic Nebula & Starfield** D3D11 Flip-Model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) + Direct2D 1.1 + DirectWrite interface over deep `#040712` space (`50 px` top bar, `44 px` filter strip, flex Rule Chain canvas / Keymap Grid, `36 px` footer + sliding `200 px` Inspector Drawer).
-  - **Expanded & Collapsed Rule Cards:** Glowing `#38BDF8 -> #A855F7` expanded Rule Cards (`TRIGGER -> CONDITION -> ACTIONS` pipeline), `48 px` collapsed cards, **Quick-Start Templates** (`TemplatePicker` with 5 templates + Paste JSON), inline `15x15` ROI loupe, **Pulse Waveform Oscilloscope**, **Pointer Offset Curve** graph, and **Bottom Progressive-Disclosure Modifier Strip** (`Custom Override` indicators & `Reset to Chain Default`).
-  - **Keymap Grid & Pop-Out Sequence Studio:** Toggle between Rule Chains and the **Keymap Grid** (visual 104-key ANSI Keyboard + Virtual Mouse diagram with per-layer badges and safety-key lock icons), plus **Wrap Rows** and the `780 x 520` **Pop-Out Sequence Studio** for deep multi-step chains.
-  - **`Simulate Only` & Live Event Inspector:** Non-destructive **`Simulate Only`** dry-run toggle paired with the sliding `200 px` **Live Event Inspector Drawer**, plus a centered `760 x 540` 5-tab Settings Modal (`Engine & HID Hardware`, `Devices & Layers`, `Safety & Hotkeys`, `Appearance & Shader`, `Profiles, Import & Security`).
-  - **Zero-Idle Resource Discipline:** Focus-gated GPU shader/spring animations (`0%` background CPU when unfocused or minimized), `TrimGpu()` (`IDXGIDevice3::Trim()`), and working-set trim.
+- **Node-graph editor (D3D11 + Direct2D)**
+  - Connect a trigger to logic and actions, left to right. Dark and light grayscale themes.
+  - Ready-made flows, searchable node list, context menus, keyboard shortcuts (`F1`), undo/redo, tidy layout.
+  - The status bar shows how many clicks and key presses were registered, and warns if any were lost.
 
 - **Universal Remapping & QMK / Kanata Logic**
   - Dynamic compiled rule tables across up to **32 named layers** (`0..31`, 16+ in the Keymap Grid selector) and **unlimited named profiles** with **`Global Base` inheritance** (`RuleWorkspace`).

@@ -14,6 +14,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `main.cpp` -- `wWinMain` entry point; parses CLI flags (`--self-test`, `--bench`, `--relaunched`, `--minimized`), attaches UTF-8 console when needed, and launches `App::Run`.
 - `app_window.cpp` -- Win32 window creation, DWM chrome, session-lock notifications, idle-gated animation timer, paint loop, and minimize/tray GPU trimming.
 - `app_window_input.cpp` -- Window mouse/wheel/keyboard/drag/DPI message handlers forwarding input into the shell, canvas, widgets, and shortcut dispatcher.
+- `app_dev_state.cpp` -- Hidden `--ui-state` option that opens a given screen for screenshots (see the header comment for tokens).
 - `app_commands.cpp` -- Top-level UI command dispatcher (`CmdKind`), `EditorServices` adapter, Settings/Inspector command routing, file dialogs, and trust-gate confirmations.
 - `app_graph_ops.cpp` -- Node-graph bank load/save/import/export, legacy migration, undo/redo/clipboard edits, eyedropper apply, and `CompileGraph -> PublishSnapshot`.
 - `app_engine_threads.cpp` -- Engine coordinator thread (`Games` MMCSS), `ParallelOutputHub`/`ParallelRuleScheduler` wiring, monitor bounds refresh, and startup pacing self-test.
@@ -86,13 +87,14 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `graph_document.hpp` -- Editable `GraphDocument` wrapping `GraphData` with snapshot-based undo/redo, merge coalescing, clipboard fragments, groups, and sanitization.
 - `graph_compiler.hpp` -- Public entry point converting `GraphDocument` / `GraphData` into `RuleProfile` plus diagnostics and `nodeTelemetrySlot` map.
 - `graph_layout.hpp` -- Layered left-to-right auto-layout entry point shared by `GraphDocument::AutoLayout` and legacy rule-profile migration.
+- `graph_templates.hpp` -- Ready-made example flows (`FlowTemplates`, `MakeTemplateGraph`).
 - `graph_json.hpp` -- Shared `"mask.graph"` v3 JSON schema serializer/parser for nodes, links, and bank settings (files and clipboard).
 - `graph_store.hpp` -- Crash-safe binary bank persistence (`bank_01.bin`..`bank_03.bin`, `.tmp -> ReplaceFileW -> .bak`), JSON import/export with trust gate, and legacy import.
 - `json_lite.hpp` -- Minimal, dependency-free UTF-8 JSON DOM, bounds-checked reader, and writer used by graph persistence and clipboard.
 
 ### `src/graph/`
 - `node_catalog.cpp` -- Append-only node descriptor table defining ports, parameter metadata, defaults, and preview types for all node kinds.
-- `node_format.cpp` -- Plain-English uppercase card titles, summaries, and formatted parameter text (no engineering jargon).
+- `node_format.cpp` -- Plain-English card titles, summaries, and formatted parameter text in sentence case.
 - `graph_document.cpp` -- Implements `GraphDocument` edits, connection rules, cascading deletes, snapshot undo/redo, clipboard, auto-layout hook, and sanitization.
 - `graph_document_selftest.cpp` -- Headless self-test for edits, port rules, undo/redo, merge coalescing, groups, view-state isolation, clipboard trust, and sanitization.
 - `graph_compiler.cpp` -- Graph compiler entry point: turns each enabled trigger node (and parallel trigger wires) into a `RuleChain` in the output `RuleProfile`.
@@ -100,6 +102,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `graph_compiler_emit.cpp` -- Flow body linearizer: walks triggers into `RuleChain` actions, turning branches into `IfCheck`/`ElseBranch`/`EndIf` with join continuations.
 - `graph_compiler_selftest.cpp` -- Headless self-test building representative graphs, verifying emitted `RuleChain`s, diagnostics, telemetry slots, and `RuleCompiler` output.
 - `graph_layout.cpp` -- Layered flow auto-layout algorithm placing triggers and reachable nodes cleanly left-to-right.
+- `graph_templates.cpp` -- Builds the ready-made flows: autoclicker, key remap, click on a color, repeat a key.
 - `graph_json.cpp` -- JSON mapping of graph nodes, links, and bank settings for `"mask.graph"` v3 files and clipboard fragments.
 - `graph_store.cpp` -- Atomic binary bank save/load (`.tmp` + flush + `ReplaceFileW` + `.bak`) and JSON import/export enforcing the untrusted-command flag.
 - `graph_store_legacy.cpp` -- One-way migration converting a legacy rule-chain `RuleProfile` into a laid-out node graph.
@@ -192,31 +195,33 @@ One-line ownership map for every source and header file under `include/` and `sr
 ## `ui/` -- Monochrome Swiss Instrument Renderer, Shell, Node Canvas, Inspector, Widgets
 
 ### `include/ui/`
-- `theme_monochrome.hpp` -- Obsidian (dark) and Paper (light) grayscale design tokens, Single Color Island contract, geometry metrics, and hazard thresholds.
+- `theme_monochrome.hpp` -- Dark and light grayscale design tokens, Single Color Island contract, geometry metrics, and hazard thresholds.
 - `ui_motion.hpp` -- Deterministic `Spring` (fixed 1/480 s substeps) and `MotionSystem` keyed springs/fades supporting Full/Reduced/Off quality and 0% idle `NeedsFrame()`.
 - `ui_kernel.hpp` -- UI kernel: `CmdKind`, `Hit` / `HitList`, `TextEditState`, `DropdownState`, `EditorServices`, and read-only per-frame `UiFrame` / `ViewCtx`.
 - `ui_gpu_renderer.hpp` -- `GpuCanvas` (Direct3D 11 + DXGI Flip-Model + Direct2D 1.1 + DirectWrite) monochrome rendering API, `UiFont` formats, and `TrimGpu()`.
-- `widgets.hpp` -- Reusable monochrome Direct2D widgets: 35 vector `Icon`s, tactile controls, `HazardBanner`, `ColorSwatch`, `ColorLoupe`, `PulseWave`, and `TimingBar`.
-- `shell_view.hpp` -- Three-pane collapsible shell state (`ShellState`), animated layout computation, top bar, palette, canvas header, inspector frame, and overlays.
+- `widgets.hpp` -- Reusable monochrome widgets: `Icon`s, `DrawNodeGlyph`, buttons, fields, segmented controls, sliders, `HazardBanner`, `ColorSwatch`, `ColorLoupe`, `PulseWave`, and `TimingBar`.
+- `shell_view.hpp` -- Three-pane shell state (`ShellState`, `Popover`), layout, chrome (top bar, palette, canvas toolbar, inspector pane, status bar), and overlays.
 - `canvas_view.hpp` -- Interactive node-graph canvas state (`CanvasState`), `CanvasAction`, camera sync/fit, Quick-Add popover, input handlers, and `RunCanvasSelfTest`.
 - `inspector_view.hpp` -- Context inspector entry points (Node / Link / Bank modes), Settings modal entry points, and `RunInspectorSelfTest`.
 - `radial_overlay.hpp` -- Lightweight Direct2D 1.1 layered radial menu overlay (`UpdateLayeredWindow`, non-activating topmost tool window).
 
 ### `src/ui/`
-- `ui_gpu_renderer.cpp` -- D3D11/DXGI Flip-Model swapchain (WARP fallback), `BeginFrameMono`, device-lost recovery, `TrimGpu()`, and nearest-neighbor pixel-grid bitmap helpers.
-- `gpu_canvas_mono.cpp` -- DirectWrite `UiFont` formats (sans + tabular mono), tracked `TextEx`/`MeasureTextEx`, pixel snapping, 45-degree `FillHatch`, dashed rects, and `StrokeOrthoPath`.
-- `widgets.cpp` -- Monochrome widget controls: `Button`, `IconButton`, spring `Segmented`, notched `Slider`, `NumberField`, `TextField`, `KeyCapture`, `Toggle`, `Dropdown`, `HazardBanner`, `LabeledRow`.
+- `ui_gpu_renderer.cpp` -- D3D11/DXGI flip-model swapchain (WARP fallback, one queued frame via the latency waitable), occlusion check, device-lost recovery, `TrimGpu()`.
+- `gpu_canvas_mono.cpp` -- DirectWrite `UiFont` type scale with cached layouts/widths, `TextEx`/`MeasureTextEx`, pixel snapping, dot grid, `FillHatch`, dashed rects, `StrokeOrthoPath`.
+- `widgets.cpp` -- Widget controls: `Button`, `IconButton`, `Segmented`, `Slider`, `NumberField`, `TextField`, `SearchField`, `KeyCapture`, `Toggle`, `Dropdown`, `HazardBanner`.
 - `widgets_internal.hpp` -- Private shared helpers for `widgets.cpp`, `widgets_icons.cpp`, and `widgets_visuals.cpp`.
-- `widgets_icons.cpp` -- Pixel-snapped 1px vector drawing for all 35 `Icon` enum glyphs.
+- `widgets_icons.cpp` -- `Icon` and node glyphs: Windows symbol font where a glyph exists, small vector drawings for the rest.
 - `widgets_visuals.cpp` -- Inline micro-visualizations and Single Color Island widgets: `ColorSwatch`, `ColorLoupe` (15x15 true RGB), `PulseWave`, and log-scale `TimingBar`.
-- `shell_internal.hpp` -- Private helpers shared across `shell_topbar.cpp`, `shell_palette.cpp`, `shell_inspector.cpp`, and `shell_overlays.cpp`.
-- `shell_topbar.cpp` -- 44px monochrome top bar, spring-animated three-pane layout computation, and `RenderShellChrome`.
-- `shell_palette.cpp` -- Collapsible left Node Palette (`240px <-> 32px` rail) driven by `AllNodeDescs()`, with live search, collapsible sections, and drag/double-click spawn tiles.
-- `shell_inspector.cpp` -- 28px center canvas header strip and collapsible right Inspector pane (`310px <-> 32px` rail) with pinned run-state footer.
-- `shell_overlays.cpp` -- File menu popover, bottom-center monochrome toast banner, Settings modal host, and top-most dropdown popover.
+- `shell_internal.hpp` -- Private helpers shared across `shell_*.cpp`: panel constants, top bar layout, status wording, scroll thumb.
+- `shell_layout.cpp` -- `ComputeShellLayout` (panes collapse to rails when the window is narrow) and `RenderShellChrome`.
+- `shell_topbar.cpp` -- Top bar: File menu button, profile tabs, status pill, Run / Pause / Stop, emergency stop, settings, window buttons.
+- `shell_statusbar.cpp` -- Bottom status bar: state sentence, registered/lost input counts, emergency stop keys, grid and zoom controls.
+- `shell_palette.cpp` -- Node list (icon + name, description as tooltip), search, collapsible groups, and the narrow icon rail.
+- `shell_inspector.cpp` -- Canvas toolbar (add, problems, undo/redo, tidy, fit, hide panels) and the settings pane on the right.
+- `shell_overlays.cpp` -- Menus, status details, shortcuts dialog, toast, drag preview, focus ring, tooltips, Settings modal host, and top-most dropdown.
 - `canvas_internal.hpp` -- Private camera, port-layout, routing, and drawing helpers shared across `canvas_*.cpp`.
-- `canvas_view.cpp` -- Top-level `RenderCanvas`, camera pan/zoom sync/fit, live telemetry tracker, infinite dot grid, port drop ripple rings, and headless `RunCanvasSelfTest`.
-- `canvas_nodes.cpp` -- Node card renderer: 6px radius cards, inverted selection + 3px halo, live flash, hazard stripes, compile warnings, non-overlapping ports, inline previews, <50% LOD.
+- `canvas_view.cpp` -- `RenderCanvas`, camera sync/fit (never above 100%), telemetry tracker, dot grid, empty-canvas help with ready-made flows, `RunCanvasSelfTest`.
+- `canvas_nodes.cpp` -- Node card renderer: glyph tile + full name, selection, live flash, warnings, labelled ports, inline previews, simplified cards when zoomed out.
 - `canvas_wires.cpp` -- Orthogonal Manhattan wire routing (6px rounded elbows, loop clearance), 10px hit corridor, inline pill badges, traveling pulse, and >60Hz marching ants.
 - `canvas_input.cpp` -- Mouse/wheel/keyboard handlers, node/port/link hit testing, 18px magnetic wire snap, palette spawning, marquee selection, and Quick-Add node popover.
 - `inspector_internal.hpp` -- Private layout/command helpers shared across `inspector_*.cpp` and `settings_modal.cpp`.
@@ -226,5 +231,5 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `inspector_link.cpp` -- Connection/wire inspector mode and `Link*` command handler.
 - `inspector_profile.cpp` -- Profile/bank inspector mode (empty selection) and `Bank*` command handler.
 - `inspector_selftest.cpp` -- Headless self-test for inspector/settings command handlers and `InspectorTitle`.
-- `settings_modal.cpp` -- Centered `760x540` Settings modal (General, Appearance, Performance, Safety & Hotkeys, Hardware); engineering diagnostics live inside the collapsed Diagnostics section.
+- `settings_modal.cpp` -- Settings modal (General, Appearance, Performance, Safety and hotkeys, Devices) with scrolling; engineering details only in the collapsed Diagnostics section.
 - `radial_overlay.cpp` -- Implements the Direct2D/DirectWrite layered radial menu overlay (`DIBSection` + `UpdateLayeredWindow`).

@@ -16,11 +16,11 @@ shared-memory transport (never `SendInput`, `mouse_event`, or `keybd_event`).
    - **Single Color Island**: everything in the application is strictly grayscale except live
      screen-color previews (`ColorSwatch`, `15x15` `ColorLoupe`, ROI thumbnails), which render true
      RGB framed by a `1px` `inkPrimary` border.
-   - Crisp geometry: `1px` pixel-snapped strokes (`+0.5` DIP), `2px` control radii, `6px` node card
+   - Crisp geometry: `1px` pixel-snapped strokes (`+0.5` DIP), `4px` control radii, `8px` node card
      radii, `0px` pane edges, zero drop shadows, zero glows, zero legacy Cosmic shaders.
-   - **Collapsible three-pane shell**: 44px top bar, left Node Palette (`240px <-> 32px` icon rail),
-     center infinite dot-grid Canvas (`28px` header strip), and right Context Inspector
-     (`310px <-> 32px` icon rail), plus Zen Mode (`Tab`).
+   - **Collapsible three-pane shell**: 48px top bar, left node list (`240px <-> 40px` rail),
+     center infinite dot-grid canvas with a toolbar, right settings pane (`310px <-> 40px` rail) and a
+     28px status bar. Panes collapse by themselves in narrow windows; `F11` hides both.
    - **Deterministic Motion & 0% Idle CPU**: `ui::MotionSystem` steps damped springs with fixed
      `1/480 s` substeps (`Full` springs, `Reduced` 100ms linear, `Off` snap). The Win32 animation
      timer runs only while the window is focused, not minimized, and `MotionSystem::NeedsFrame()` or
