@@ -194,6 +194,12 @@ bool GpuCanvas::PrepareFrameTarget(HWND hwnd, UINT pixelW, UINT pixelH, float dp
         return false;
     }
 
+    // Wait until the display is ready for another frame, so the input read right after this call
+    // is as fresh as possible (one queued frame at most).
+    if (frameWaitable_ != nullptr) {
+        (void)WaitForSingleObjectEx(frameWaitable_, 50U, FALSE);
+    }
+    TrimTextCaches();
     clipDepth_ = 0U;
     d2dContext_->SetTarget(d2dTargetBitmap_.Get());
     ApplyEffectiveDpi();
@@ -242,7 +248,8 @@ bool GpuCanvas::EndFrame(bool vsync) noexcept {
     }
 
     const HRESULT presHr = swapChain_->Present(vsync ? 1U : 0U, 0U);
-    if (presHr == DXGI_STATUS_OCCLUDED) {
+    occluded_ = presHr == DXGI_STATUS_OCCLUDED;
+    if (occluded_) {
         return true;
     }
     if (presHr == DXGI_ERROR_DEVICE_REMOVED || presHr == DXGI_ERROR_DEVICE_RESET) {
@@ -250,6 +257,13 @@ bool GpuCanvas::EndFrame(bool vsync) noexcept {
         return false;
     }
     return SUCCEEDED(presHr);
+}
+
+bool GpuCanvas::IsOccluded() noexcept {
+    if (occluded_ && swapChain_) {
+        occluded_ = swapChain_->Present(0U, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED;
+    }
+    return occluded_;
 }
 
 bool GpuCanvas::CurrentClip(D2D1_RECT_F& out) const noexcept {
@@ -1036,11 +1050,16 @@ bool GpuCanvas::CreateSwapChainForWindow(HWND hwnd, UINT pixelW, UINT pixelH) no
     scDesc.Scaling     = DXGI_SCALING_STRETCH;
     scDesc.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.AlphaMode   = DXGI_ALPHA_MODE_IGNORE;
-    scDesc.Flags       = 0U;
+    scDesc.Flags       = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     if (FAILED(factory->CreateSwapChainForHwnd(
             d3dDevice_.Get(), hwnd, &scDesc, nullptr, nullptr, swapChain_.Put())) || !swapChain_) {
         return false;
+    }
+    detail::ComPtr<IDXGISwapChain2> sc2;
+    if (SUCCEEDED(swapChain_->QueryInterface(__uuidof(IDXGISwapChain2), sc2.PutVoid())) && sc2) {
+        (void)sc2->SetMaximumFrameLatency(1U);
+        frameWaitable_ = sc2->GetFrameLatencyWaitableObject();
     }
     widthPx_  = scDesc.Width;
     heightPx_ = scDesc.Height;
@@ -1082,7 +1101,8 @@ bool GpuCanvas::ResizeSwapChainInternal(UINT pixelW, UINT pixelH) noexcept {
         d3dContext_->Flush();
     }
 
-    const HRESULT hr = swapChain_->ResizeBuffers(0U, pixelW, pixelH, DXGI_FORMAT_UNKNOWN, 0U);
+    const HRESULT hr = swapChain_->ResizeBuffers(0U, pixelW, pixelH, DXGI_FORMAT_UNKNOWN,
+                                                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         DiscardDeviceResources();
         return EnsureDeviceAndSwapChain(hwnd_, pixelW, pixelH);
@@ -1100,6 +1120,11 @@ void GpuCanvas::DiscardSwapChainResources() noexcept {
         d2dContext_->SetTarget(nullptr);
     }
     d2dTargetBitmap_.Reset();
+    if (frameWaitable_ != nullptr) {
+        CloseHandle(frameWaitable_);
+        frameWaitable_ = nullptr;
+    }
+    occluded_ = false;
     swapChain_.Reset();
     widthPx_ = 0U;
     heightPx_ = 0U;

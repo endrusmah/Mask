@@ -57,7 +57,7 @@ namespace {
 
 [[nodiscard]] std::string DefaultBankName(size_t idx) {
     char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "Bank %02zu", idx + 1U);
+    std::snprintf(buf, sizeof(buf), "Profile %zu", idx + 1U);
     return std::string(buf);
 }
 
@@ -210,6 +210,7 @@ int App::LoadGraphBanksFromDisk() noexcept {
             }
         }
         if (status == 0) {
+            fitPending_ = true; // First run: show the example flow centered
             for (size_t i = 0U; i < mask::graph::kBankCount; ++i) {
                 banks_[i].Reset(mask::graph::MakeStarterGraph(i));
             }
@@ -369,8 +370,8 @@ void App::HandleCanvasAction(HWND hwnd, const mask::ui::CanvasAction& act) noexc
             MarkGraphDirty();
             break;
         case CanvasActionKind::OpenInspector:
-            if (shellState_.rightCollapsed) {
-                shellState_.rightCollapsed = false;
+            if (shellState_.rightRail) {
+                shellState_.ToggleRight();
                 motion_.RequestFrames(0.30f);
                 EnsureAnimTimer(hwnd);
             }
@@ -422,6 +423,14 @@ void App::HandleCanvasAction(HWND hwnd, const mask::ui::CanvasAction& act) noexc
                           canvasState_.quickAdd.filter, false);
             break;
         case CanvasActionKind::SpawnNodeFromPalette:
+            break;
+        case CanvasActionKind::OpenContextMenu:
+            PruneSelectionToDoc();
+            inspectorScroll_ = 0.0f;
+            shellState_.popover = act.nodeId != mask::graph::kInvalidNode ? mask::ui::Popover::NodeMenu
+                                                                         : mask::ui::Popover::LinkMenu;
+            shellState_.menuX = cursorDipX_;
+            shellState_.menuY = cursorDipY_;
             break;
     }
 

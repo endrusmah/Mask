@@ -1,8 +1,7 @@
-// Monochrome Swiss-instrument widget controls and layout primitives.
-// Owner: UI-foundation specialist.
+// Monochrome widget controls and layout primitives.
 //
 // Zero shadows or glows, strictly grayscale (except ColorSwatch/ColorLoupe in widgets_visuals.cpp),
-// 2px control radii, pixel-snapped 1px strokes, deterministic MotionSystem animations.
+// metrics::kRadiusControl corners, pixel-snapped 1px strokes, deterministic MotionSystem animations.
 
 #include "widgets_internal.hpp"
 
@@ -59,10 +58,7 @@ void SectionHeader(ViewCtx& ctx, const D2D1_RECT_F& r, const wchar_t* text) noex
     if (text == nullptr || !widgets_detail::IsValidRect(r)) {
         return;
     }
-    const std::wstring upper = widgets_detail::ToUpperAscii(text);
-    ctx.canvas.TextEx(upper.c_str(), GpuCanvas::UiFont::Header, r, ctx.pal.inkSecondary,
-                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                      1.0f, metrics::kHeaderLetterSpacingEm);
+    ctx.canvas.TextEx(text, GpuCanvas::UiFont::Header, r, ctx.pal.inkPrimary);
 }
 
 void Divider(ViewCtx& ctx, const D2D1_RECT_F& r) noexcept {
@@ -85,109 +81,75 @@ void Divider(ViewCtx& ctx, const D2D1_RECT_F& r) noexcept {
 // =====================================================================================
 
 void Button(ViewCtx& ctx, const D2D1_RECT_F& r, const wchar_t* label, const Cmd& cmd,
-            ButtonStyle style, bool active, Icon icon) noexcept {
+            ButtonStyle style, bool active, Icon icon, const wchar_t* tip) noexcept {
     if (!widgets_detail::IsValidRect(r)) {
         return;
     }
-    const bool hovered = ctx.frame.IsHovered(cmd);
+    const MonoPalette& pal = ctx.pal;
     const bool pressed = ctx.frame.IsPressed(cmd);
-    const float hovT = ctx.motion.Fade(widgets_detail::CmdMotionKey("btnH", cmd), hovered, 0.08f);
+    const float hovT = ctx.motion.Fade(widgets_detail::CmdMotionKey("btnH", cmd), ctx.frame.IsHovered(cmd), 0.08f);
     const float rad = metrics::kRadiusControl;
 
-    uint32_t fg = ctx.pal.inkPrimary;
-
-    if (style == ButtonStyle::Hazard) {
-        ctx.canvas.FillHatch(r, rad, ctx.pal.hazardA, ctx.pal.hazardB, 5.0f, pressed ? 0.85f : 1.0f);
-        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, ctx.pal.inkPrimary, 1.0f);
-
-        // Inverted center plate keeps label crisp and legible above 45-degree stripes.
-        const bool hasText = (label != nullptr && label[0] != L'\0');
-        const bool hasIcon = (icon != Icon::None);
-        const float textW = hasText ? ctx.canvas.MeasureTextEx(label, GpuCanvas::UiFont::MonoBold) : 0.0f;
-        const float iconW = hasIcon ? 14.0f : 0.0f;
-        const float gap = (hasText && hasIcon) ? 5.0f : 0.0f;
-        const float plateW = std::min(r.right - r.left - 6.0f, textW + iconW + gap + 12.0f);
-        const float plateH = std::min(r.bottom - r.top - 6.0f, 18.0f);
-        if (plateW > 8.0f && plateH > 8.0f) {
-            const float cx = (r.left + r.right) * 0.5f;
-            const float cy = (r.top + r.bottom) * 0.5f;
-            const D2D1_RECT_F plate = D2D1::RectF(cx - plateW * 0.5f, cy - plateH * 0.5f,
-                                                  cx + plateW * 0.5f, cy + plateH * 0.5f);
-            const uint32_t plateBg = (hovered || active) ? ctx.pal.accentFill : ctx.pal.accentInk;
-            fg = (hovered || active) ? ctx.pal.accentInk : ctx.pal.inkPrimary;
-            ctx.canvas.FillRoundRect(plate, 1.0f, plateBg, 1.0f);
-            if (!hovered && !active) {
-                widgets_detail::DrawCrispRectStroke(ctx.canvas, plate, 1.0f, ctx.pal.inkPrimary, 1.0f);
-            }
-        }
-    } else if (style == ButtonStyle::Primary || active) {
-        const uint32_t fill = pressed ? LerpRgb(ctx.pal.accentFill, ctx.pal.accentInk, 0.16f) : ctx.pal.accentFill;
-        ctx.canvas.FillRoundRect(r, rad, fill, 1.0f);
-        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, ctx.pal.accentFill, 1.0f);
-        fg = ctx.pal.accentInk;
+    uint32_t fg = pal.inkPrimary;
+    if (style == ButtonStyle::Primary) {
+        ctx.canvas.FillRoundRect(r, rad, LerpRgb(pal.accentFill, pal.accentInk, pressed ? 0.24f : hovT * 0.10f));
+        fg = pal.accentInk;
+    } else if (active) {
+        ctx.canvas.FillRoundRect(r, rad, pal.selectFill);
+        fg = pal.selectInk;
     } else if (style == ButtonStyle::Ghost) {
         if (hovT > 0.01f || pressed) {
-            ctx.canvas.FillRoundRect(r, rad, ctx.pal.surfaceElevated, pressed ? 1.0f : hovT);
+            ctx.canvas.FillRoundRect(r, rad, pressed ? pal.selectFill : pal.surfaceElevated, pressed ? 1.0f : hovT);
         }
-        fg = LerpRgb(ctx.pal.inkSecondary, ctx.pal.inkPrimary, std::max(hovT, pressed ? 1.0f : 0.0f));
+        fg = LerpRgb(pal.inkSecondary, pal.inkPrimary, pressed ? 1.0f : hovT);
+    } else if (style == ButtonStyle::Hazard) {
+        ctx.canvas.FillRoundRect(r, rad, LerpRgb(pal.panelBg, pal.accentFill, pressed ? 0.85f : hovT));
+        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, pal.inkSecondary);
+        fg = LerpRgb(pal.inkPrimary, pal.accentInk, pressed ? 1.0f : hovT);
     } else {
-        // Outline
-        const uint32_t bg = pressed
-            ? LerpRgb(ctx.pal.surfaceElevated, ctx.pal.inkPrimary, 0.12f)
-            : LerpRgb(ctx.pal.panelBg, ctx.pal.surfaceElevated, hovT);
-        const uint32_t border = hovered ? ctx.pal.borderActive : ctx.pal.borderHover;
-        ctx.canvas.FillRoundRect(r, rad, bg, 1.0f);
-        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, border, 1.0f);
-        fg = ctx.pal.inkPrimary;
+        ctx.canvas.FillRoundRect(r, rad, pressed ? pal.selectFill : LerpRgb(pal.panelBg, pal.surfaceElevated, hovT));
+        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, LerpRgb(pal.borderHover, pal.inkSecondary, hovT));
     }
 
-    const bool hasText = (label != nullptr && label[0] != L'\0');
-    const bool hasIcon = (icon != Icon::None);
-    if (hasIcon && hasText) {
-        const float textW = ctx.canvas.MeasureTextEx(label, GpuCanvas::UiFont::MonoBold);
-        const float iconSz = 12.0f;
-        const float gap = 5.0f;
-        const float total = iconSz + gap + textW;
-        const float startX = std::max(r.left + 6.0f, (r.left + r.right - total) * 0.5f);
-        const float cy = (r.top + r.bottom) * 0.5f;
-        DrawIcon(ctx.canvas, icon, D2D1::RectF(startX, cy - iconSz * 0.5f, startX + iconSz, cy + iconSz * 0.5f), fg, 1.0f);
-        ctx.canvas.TextEx(label, GpuCanvas::UiFont::MonoBold,
-                          D2D1::RectF(startX + iconSz + gap, r.top, r.right - 6.0f, r.bottom), fg,
-                          DWRITE_TEXT_ALIGNMENT_LEADING);
-    } else if (hasIcon) {
-        const float pad = std::min(6.0f, (r.bottom - r.top) * 0.22f);
-        DrawIcon(ctx.canvas, icon, widgets_detail::PadRect(r, pad, pad), fg, 1.0f);
+    constexpr auto kFont = GpuCanvas::UiFont::BodyStrong;
+    const bool hasText = label != nullptr && label[0] != L'\0';
+    const float cy = (r.top + r.bottom) * 0.5f;
+    if (icon != Icon::None && hasText) {
+        constexpr float kIcon = 14.0f;
+        constexpr float kGap = 7.0f;
+        const float total = kIcon + kGap + ctx.canvas.MeasureTextEx(label, kFont);
+        const float x = std::max(r.left + 8.0f, (r.left + r.right - total) * 0.5f);
+        DrawIcon(ctx.canvas, icon, D2D1::RectF(x, cy - kIcon * 0.5f, x + kIcon, cy + kIcon * 0.5f), fg);
+        ctx.canvas.TextEx(label, kFont, D2D1::RectF(x + kIcon + kGap, r.top, r.right - 4.0f, r.bottom), fg);
+    } else if (icon != Icon::None) {
+        const float cx = (r.left + r.right) * 0.5f;
+        DrawIcon(ctx.canvas, icon, D2D1::RectF(cx - 8.0f, cy - 8.0f, cx + 8.0f, cy + 8.0f), fg);
     } else if (hasText) {
-        ctx.canvas.TextEx(label, GpuCanvas::UiFont::MonoBold, widgets_detail::PadRect(r, 4.0f, 0.0f), fg,
-                          DWRITE_TEXT_ALIGNMENT_CENTER);
+        ctx.canvas.TextEx(label, kFont, widgets_detail::PadRect(r, 6.0f, 0.0f), fg, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-
-    ctx.hits.PushClick(r, cmd);
+    ctx.hits.PushClick(r, cmd, HitCursor::Hand, tip);
 }
 
 void IconButton(ViewCtx& ctx, const D2D1_RECT_F& r, Icon icon, const Cmd& cmd,
-                bool active, const wchar_t*) noexcept {
+                bool active, const wchar_t* tooltip) noexcept {
     if (!widgets_detail::IsValidRect(r)) {
         return;
     }
-    const bool hovered = ctx.frame.IsHovered(cmd);
+    const MonoPalette& pal = ctx.pal;
     const bool pressed = ctx.frame.IsPressed(cmd);
-    const float hovT = ctx.motion.Fade(widgets_detail::CmdMotionKey("ibH", cmd), hovered, 0.08f);
-    const float rad = metrics::kRadiusControl;
-
-    uint32_t fg = ctx.pal.inkSecondary;
-    if (active) {
-        ctx.canvas.FillRoundRect(r, rad, ctx.pal.accentFill, 1.0f);
-        fg = ctx.pal.accentInk;
-    } else if (hovT > 0.01f || pressed) {
-        ctx.canvas.FillRoundRect(r, rad, ctx.pal.surfaceElevated, pressed ? 1.0f : hovT);
-        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, pressed ? ctx.pal.borderActive : ctx.pal.borderHover, hovT);
-        fg = ctx.pal.inkPrimary;
+    const float hovT = ctx.motion.Fade(widgets_detail::CmdMotionKey("ibH", cmd), ctx.frame.IsHovered(cmd), 0.08f);
+    uint32_t fg = LerpRgb(pal.inkSecondary, pal.inkPrimary, hovT);
+    if (active || pressed) {
+        ctx.canvas.FillRoundRect(r, metrics::kRadiusControl, pal.selectFill);
+        fg = pal.selectInk;
+    } else if (hovT > 0.01f) {
+        ctx.canvas.FillRoundRect(r, metrics::kRadiusControl, pal.surfaceElevated, hovT);
     }
-
-    const float pad = std::min(5.0f, std::min(r.right - r.left, r.bottom - r.top) * 0.22f);
-    DrawIcon(ctx.canvas, icon, widgets_detail::PadRect(r, pad, pad), fg, 1.0f);
-    ctx.hits.PushClick(r, cmd);
+    const float half = std::min(8.0f, std::min(r.right - r.left, r.bottom - r.top) * 0.29f);
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    DrawIcon(ctx.canvas, icon, D2D1::RectF(cx - half, cy - half, cx + half, cy + half), fg);
+    ctx.hits.PushClick(r, cmd, HitCursor::Hand, tooltip);
 }
 
 void Segmented(ViewCtx& ctx, const D2D1_RECT_F& r, const wchar_t* const* labels,
@@ -219,7 +181,8 @@ void Segmented(ViewCtx& ctx, const D2D1_RECT_F& r, const wchar_t* const* labels,
         r.top + 1.0f,
         r.left + (animIdx + 1.0f) * segW - 1.0f,
         r.bottom - 1.0f);
-    ctx.canvas.FillRoundRect(pillR, 1.5f, ctx.pal.accentFill, 1.0f);
+    ctx.canvas.FillRoundRect(pillR, rad - 1.0f, ctx.pal.selectFill, 1.0f);
+    widgets_detail::DrawCrispRectStroke(ctx.canvas, pillR, rad - 1.0f, ctx.pal.borderHover, 1.0f);
 
     for (int i = 0; i < count; ++i) {
         const D2D1_RECT_F s = D2D1::RectF(r.left + segW * static_cast<float>(i), r.top,
@@ -231,17 +194,18 @@ void Segmented(ViewCtx& ctx, const D2D1_RECT_F& r, const wchar_t* const* labels,
 
         Cmd c = cmd;
         c.value = (values != nullptr) ? values[i] : static_cast<double>(i);
-        const bool hov = ctx.frame.IsHovered(c);
+        // Segments share one target, so the hovered one is found by position.
+        const bool hov = ctx.frame.IsHovered(c) && ctx.frame.cursorX >= s.left && ctx.frame.cursorX < s.right;
         const bool isActive = (i == activeIdx);
 
-        uint32_t fg = isActive ? ctx.pal.accentInk : (hov ? ctx.pal.inkPrimary : ctx.pal.inkSecondary);
+        uint32_t fg = isActive ? ctx.pal.selectInk : (hov ? ctx.pal.inkPrimary : ctx.pal.inkSecondary);
         // Smooth ink crossfade as the pill slides across segments.
         const float dist = std::fabs(animIdx - static_cast<float>(i));
         if (dist < 1.0f) {
-            fg = LerpRgb(ctx.pal.accentInk, hov ? ctx.pal.inkPrimary : ctx.pal.inkSecondary, dist);
+            fg = LerpRgb(ctx.pal.selectInk, hov ? ctx.pal.inkPrimary : ctx.pal.inkSecondary, dist);
         }
 
-        ctx.canvas.TextEx(labels[i], GpuCanvas::UiFont::MonoBold, widgets_detail::PadRect(s, 3.0f, 0.0f), fg,
+        ctx.canvas.TextEx(labels[i], isActive ? GpuCanvas::UiFont::BodyStrong : GpuCanvas::UiFont::Body, widgets_detail::PadRect(s, 3.0f, 0.0f), fg,
                           DWRITE_TEXT_ALIGNMENT_CENTER);
         ctx.hits.PushClick(s, c);
     }
@@ -259,15 +223,8 @@ void Slider(ViewCtx& ctx, const D2D1_RECT_F& r, double value, double min, double
     const float trackW = std::max(1.0f, trackR - trackL);
     const float cy = ctx.canvas.SnapCoord((r.top + r.bottom) * 0.5f);
 
-    // Subtle mechanical notch marks (5 divisions)
-    for (int i = 0; i <= 4; ++i) {
-        const float tx = ctx.canvas.SnapCoord(trackL + trackW * (static_cast<float>(i) * 0.25f));
-        const float tickH = (i == 0 || i == 4) ? 5.0f : 3.0f;
-        ctx.canvas.Line(tx, cy - tickH, tx, cy + tickH, ctx.pal.borderSubtle, 1.0f, 1.0f);
-    }
-
     // Track line
-    ctx.canvas.Line(trackL, cy, trackR, cy, ctx.pal.borderSubtle, 2.0f, 1.0f);
+    ctx.canvas.Line(trackL, cy, trackR, cy, ctx.pal.borderHover, 2.0f, 1.0f);
 
     const double norm = widgets_detail::ValueToNorm(value, min, max, logScale);
     const float thumbX = trackL + static_cast<float>(norm) * trackW;
@@ -277,8 +234,8 @@ void Slider(ViewCtx& ctx, const D2D1_RECT_F& r, double value, double min, double
         ctx.canvas.Line(trackL, cy, thumbX, cy, ctx.pal.inkPrimary, 2.0f, 1.0f);
     }
 
-    // Mechanical rectangular thumb that widens on hover/drag
-    const float targetW = pressed ? 11.0f : (hovered ? 9.0f : 6.0f);
+    // Upright thumb that widens on hover and drag
+    const float targetW = pressed ? 10.0f : (hovered ? 8.0f : 6.0f);
     const float thumbW = ctx.motion.Animate(widgets_detail::CmdMotionKey("sldW", cmd), targetW, kSpringPill);
     const float thumbH = std::max(12.0f, std::min(16.0f, (r.bottom - r.top) + 4.0f));
     const D2D1_RECT_F thumbR = D2D1::RectF(
@@ -287,12 +244,7 @@ void Slider(ViewCtx& ctx, const D2D1_RECT_F& r, double value, double min, double
         thumbX + thumbW * 0.5f,
         cy + thumbH * 0.5f);
 
-    ctx.canvas.FillRoundRect(thumbR, 1.0f, ctx.pal.accentFill, 1.0f);
-    if (thumbW >= 7.0f) {
-        const float scX = ctx.canvas.SnapCoord(thumbX);
-        ctx.canvas.Line(scX, thumbR.top + 3.0f, scX, thumbR.bottom - 3.0f, ctx.pal.accentInk, 1.0f, 0.85f);
-    }
-
+    ctx.canvas.FillRoundRect(thumbR, std::min(3.0f, thumbW * 0.5f), ctx.pal.accentFill, 1.0f);
     Hit h{};
     h.rect = D2D1::RectF(r.left - 4.0f, std::min(r.top, cy - 9.0f), r.right + 4.0f, std::max(r.bottom, cy + 9.0f));
     h.cmd = cmd;
@@ -314,11 +266,11 @@ void NumberField(ViewCtx& ctx, const D2D1_RECT_F& r, double value, int decimals,
     const bool hovered = ctx.frame.IsHovered(cmd);
     const float rad = metrics::kRadiusControl;
 
-    ctx.canvas.FillRoundRect(r, rad, ctx.pal.surfaceElevated, 1.0f);
-    const uint32_t border = editing ? ctx.pal.borderActive : (hovered ? ctx.pal.borderHover : ctx.pal.borderSubtle);
+    ctx.canvas.FillRoundRect(r, rad, ctx.pal.recessBg, 1.0f);
+    const uint32_t border = editing ? ctx.pal.borderActive : (hovered ? ctx.pal.inkMuted : ctx.pal.borderHover);
     widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, border, 1.0f);
 
-    const D2D1_RECT_F inner = widgets_detail::PadRect(r, 6.0f, 0.0f);
+    const D2D1_RECT_F inner = widgets_detail::PadRect(r, 8.0f, 0.0f);
     if (editing) {
         DrawCaretAndEditText(ctx, inner, GpuCanvas::UiFont::Mono, ctx.frame.textEdit, ctx.pal.inkPrimary);
     } else {
@@ -326,11 +278,11 @@ void NumberField(ViewCtx& ctx, const D2D1_RECT_F& r, double value, int decimals,
         std::swprintf(numBuf, 64, L"%.*f", std::max(0, decimals), value);
         const bool hasUnit = (unit != nullptr && unit[0] != L'\0');
         if (hasUnit) {
-            const float unitW = ctx.canvas.MeasureTextEx(unit, GpuCanvas::UiFont::MonoSmall) + 3.0f;
+            const float unitW = ctx.canvas.MeasureTextEx(unit, GpuCanvas::UiFont::Small) + 4.0f;
             ctx.canvas.TextEx(numBuf, GpuCanvas::UiFont::Mono,
                               D2D1::RectF(inner.left, inner.top, std::max(inner.left, inner.right - unitW), inner.bottom),
                               ctx.pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
-            ctx.canvas.TextEx(unit, GpuCanvas::UiFont::MonoSmall, inner,
+            ctx.canvas.TextEx(unit, GpuCanvas::UiFont::Small, inner,
                               ctx.pal.inkMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else {
             ctx.canvas.TextEx(numBuf, GpuCanvas::UiFont::Mono, inner, ctx.pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -357,19 +309,19 @@ void TextField(ViewCtx& ctx, const D2D1_RECT_F& r, std::wstring_view value, cons
     const bool hovered = ctx.frame.IsHovered(cmd);
     const float rad = metrics::kRadiusControl;
 
-    ctx.canvas.FillRoundRect(r, rad, ctx.pal.surfaceElevated, 1.0f);
-    const uint32_t border = editing ? ctx.pal.borderActive : (hovered ? ctx.pal.borderHover : ctx.pal.borderSubtle);
+    ctx.canvas.FillRoundRect(r, rad, ctx.pal.recessBg, 1.0f);
+    const uint32_t border = editing ? ctx.pal.borderActive : (hovered ? ctx.pal.inkMuted : ctx.pal.borderHover);
     widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, border, 1.0f);
 
-    const D2D1_RECT_F inner = widgets_detail::PadRect(r, 6.0f, 0.0f);
+    const D2D1_RECT_F inner = widgets_detail::PadRect(r, 8.0f, 0.0f);
     if (editing) {
-        DrawCaretAndEditText(ctx, inner, GpuCanvas::UiFont::Mono, ctx.frame.textEdit, ctx.pal.inkPrimary);
+        DrawCaretAndEditText(ctx, inner, GpuCanvas::UiFont::Body, ctx.frame.textEdit, ctx.pal.inkPrimary);
     } else if (value.empty()) {
-        ctx.canvas.TextEx(placeholder != nullptr ? placeholder : L"", GpuCanvas::UiFont::Mono,
+        ctx.canvas.TextEx(placeholder != nullptr ? placeholder : L"", GpuCanvas::UiFont::Body,
                           inner, ctx.pal.inkMuted, DWRITE_TEXT_ALIGNMENT_LEADING);
     } else {
         const std::wstring shown(value);
-        ctx.canvas.TextEx(shown.c_str(), GpuCanvas::UiFont::Mono, inner, ctx.pal.inkPrimary,
+        ctx.canvas.TextEx(shown.c_str(), GpuCanvas::UiFont::Body, inner, ctx.pal.inkPrimary,
                           DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
@@ -379,6 +331,43 @@ void TextField(ViewCtx& ctx, const D2D1_RECT_F& r, std::wstring_view value, cons
     h.kind = HitKind::TextField;
     h.cursor = HitCursor::IBeam;
     ctx.hits.Push(h);
+}
+
+void SearchField(ViewCtx& ctx, const D2D1_RECT_F& r, std::wstring_view value, const wchar_t* placeholder,
+                 const Cmd& cmd) noexcept {
+    if (!widgets_detail::IsValidRect(r)) {
+        return;
+    }
+    const bool editing = ctx.frame.IsEditing(cmd);
+    const float rad = metrics::kRadiusControl;
+    ctx.canvas.FillRoundRect(r, rad, ctx.pal.recessBg, 1.0f);
+    widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad,
+                                        editing ? ctx.pal.borderActive : (ctx.frame.IsHovered(cmd) ? ctx.pal.inkMuted : ctx.pal.borderHover));
+    const float cy = (r.top + r.bottom) * 0.5f;
+    DrawIcon(ctx.canvas, Icon::Search, D2D1::RectF(r.left + 8.0f, cy - 6.5f, r.left + 21.0f, cy + 6.5f), ctx.pal.inkSecondary);
+    const bool filled = !value.empty();
+    const D2D1_RECT_F inner = D2D1::RectF(r.left + 28.0f, r.top, r.right - (filled ? 28.0f : 8.0f), r.bottom);
+
+    Hit h{};
+    h.rect = r;
+    h.cmd = cmd;
+    h.kind = HitKind::TextField;
+    h.cursor = HitCursor::IBeam;
+    ctx.hits.Push(h);
+
+    if (editing) {
+        DrawCaretAndEditText(ctx, inner, GpuCanvas::UiFont::Body, ctx.frame.textEdit, ctx.pal.inkPrimary);
+    } else if (filled) {
+        const std::wstring shown(value);
+        ctx.canvas.TextEx(shown.c_str(), GpuCanvas::UiFont::Body, inner, ctx.pal.inkPrimary);
+    }
+    if (!filled && (!editing || ctx.frame.textEdit.buffer.empty())) {
+        ctx.canvas.TextEx(placeholder != nullptr ? placeholder : L"", GpuCanvas::UiFont::Body, inner, ctx.pal.inkMuted);
+    }
+    if (filled) {
+        IconButton(ctx, D2D1::RectF(r.right - 25.0f, cy - 11.0f, r.right - 3.0f, cy + 11.0f), Icon::Close,
+                   Cmd{cmd.kind, 1, cmd.b, 0.0}, false, L"Clear");
+    }
 }
 
 void KeyCapture(ViewCtx& ctx, const D2D1_RECT_F& r, uint16_t vk, std::wstring_view label, const Cmd& cmd) noexcept {
@@ -394,24 +383,22 @@ void KeyCapture(ViewCtx& ctx, const D2D1_RECT_F& r, uint16_t vk, std::wstring_vi
         ctx.motion.RequestFrames(0.15f);
         ctx.canvas.FillRoundRect(r, rad, ctx.pal.accentFill, 1.0f);
         widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, ctx.pal.borderActive, 1.0f);
-        ctx.canvas.TextEx(L"PRESS A KEY...", GpuCanvas::UiFont::MonoBold, widgets_detail::PadRect(r, 4.0f, 0.0f),
+        ctx.canvas.TextEx(L"Press a key\u2026", GpuCanvas::UiFont::BodyStrong, widgets_detail::PadRect(r, 4.0f, 0.0f),
                           ctx.pal.accentInk, DWRITE_TEXT_ALIGNMENT_CENTER);
-    } else if (safety) {
-        ctx.canvas.FillHatch(r, rad, ctx.pal.hazardA, ctx.pal.hazardB, 4.0f, 1.0f);
-        const D2D1_RECT_F plate = widgets_detail::PadRect(r, 3.0f, 3.0f);
-        ctx.canvas.FillRoundRect(plate, 1.0f, ctx.pal.surfaceElevated, 1.0f);
-        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, ctx.pal.inkPrimary, 1.0f);
-        const std::wstring text(label);
-        ctx.canvas.TextEx(text.empty() ? L"UNBOUND" : text.c_str(), GpuCanvas::UiFont::MonoBold,
-                          widgets_detail::PadRect(plate, 3.0f, 0.0f), ctx.pal.inkPrimary,
-                          DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
+        // Looks like a keycap: raised fill, key name in the value font.
         ctx.canvas.FillRoundRect(r, rad, ctx.pal.surfaceElevated, 1.0f);
-        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, hovered ? ctx.pal.borderHover : ctx.pal.borderSubtle, 1.0f);
+        widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, hovered ? ctx.pal.inkSecondary : ctx.pal.borderHover, 1.0f);
+        if (safety) { // Pause and Esc are protected keys
+            const float cy = (r.top + r.bottom) * 0.5f;
+            DrawIcon(ctx.canvas, Icon::Lock, D2D1::RectF(r.right - 20.0f, cy - 6.0f, r.right - 8.0f, cy + 6.0f), ctx.pal.inkSecondary);
+        }
         const std::wstring text(label);
-        ctx.canvas.TextEx(text.empty() ? L"CLICK TO BIND" : text.c_str(), GpuCanvas::UiFont::MonoBold,
-                          widgets_detail::PadRect(r, 4.0f, 0.0f),
-                          text.empty() ? ctx.pal.inkMuted : ctx.pal.inkPrimary,
+        const bool unset = text.empty() || vk == 0U;
+        ctx.canvas.TextEx(text.empty() ? L"Click to set" : text.c_str(),
+                          unset ? GpuCanvas::UiFont::Body : GpuCanvas::UiFont::MonoBold,
+                          widgets_detail::PadRect(r, safety ? 22.0f : 4.0f, 0.0f),
+                          unset ? ctx.pal.inkSecondary : ctx.pal.inkPrimary,
                           DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
@@ -431,9 +418,9 @@ void Toggle(ViewCtx& ctx, const D2D1_RECT_F& r, bool on, const Cmd& cmd) noexcep
     const float slideT = ctx.motion.Animate(widgets_detail::CmdMotionKey("tgl", cmd), on ? 1.0f : 0.0f, kSpringPill);
     const float clampedT = std::clamp(slideT, 0.0f, 1.0f);
 
-    const float rad = metrics::kRadiusControl;
-    const uint32_t bg = LerpRgb(ctx.pal.surfaceElevated, ctx.pal.accentFill, clampedT);
-    const uint32_t border = hovered ? ctx.pal.borderActive : (on ? ctx.pal.accentFill : ctx.pal.borderHover);
+    const float rad = (r.bottom - r.top) * 0.5f;
+    const uint32_t bg = LerpRgb(ctx.pal.recessBg, ctx.pal.accentFill, clampedT);
+    const uint32_t border = hovered ? ctx.pal.borderActive : (on ? ctx.pal.accentFill : ctx.pal.inkMuted);
 
     ctx.canvas.FillRoundRect(r, rad, bg, 1.0f);
     widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad, border, 1.0f);
@@ -446,7 +433,7 @@ void Toggle(ViewCtx& ctx, const D2D1_RECT_F& r, bool on, const Cmd& cmd) noexcep
     const float kx = r.left + pad + clampedT * travel;
     const D2D1_RECT_F knobR = D2D1::RectF(kx, r.top + pad, kx + knobW, r.bottom - pad);
     const uint32_t knobCol = LerpRgb(hovered ? ctx.pal.inkPrimary : ctx.pal.inkSecondary, ctx.pal.accentInk, clampedT);
-    ctx.canvas.FillRoundRect(knobR, 1.0f, knobCol, 1.0f);
+    ctx.canvas.FillRoundRect(knobR, knobW * 0.5f, knobCol, 1.0f);
 
     ctx.hits.PushClick(r, cmd);
 }
@@ -470,12 +457,12 @@ void Dropdown(ViewCtx& ctx, const D2D1_RECT_F& r, const DropdownOption* options,
         }
     }
 
-    ctx.canvas.FillRoundRect(r, rad, ctx.pal.surfaceElevated, 1.0f);
+    ctx.canvas.FillRoundRect(r, rad, ctx.pal.recessBg, 1.0f);
     widgets_detail::DrawCrispRectStroke(ctx.canvas, r, rad,
-                                        open ? ctx.pal.borderActive : (hovered ? ctx.pal.borderHover : ctx.pal.borderSubtle),
+                                        open ? ctx.pal.borderActive : (hovered ? ctx.pal.inkMuted : ctx.pal.borderHover),
                                         1.0f);
-    ctx.canvas.TextEx(label, GpuCanvas::UiFont::Mono,
-                      D2D1::RectF(r.left + 6.0f, r.top, std::max(r.left + 6.0f, r.right - 22.0f), r.bottom),
+    ctx.canvas.TextEx(label, GpuCanvas::UiFont::Body,
+                      D2D1::RectF(r.left + 8.0f, r.top, std::max(r.left + 8.0f, r.right - 22.0f), r.bottom),
                       ctx.pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
 
     const float cy = (r.top + r.bottom) * 0.5f;
@@ -498,43 +485,47 @@ void DropdownPopover(ViewCtx& ctx) noexcept {
     if (!d.open || d.options == nullptr || d.optionCount == 0U) {
         return;
     }
-    constexpr float kRowH = 24.0f;
-    const float totalH = kRowH * static_cast<float>(d.optionCount) + 2.0f;
+    constexpr float kRowH = 28.0f;
+    const float totalH = kRowH * static_cast<float>(d.optionCount) + 8.0f;
     float top = d.anchor.bottom + 2.0f;
     if (top + totalH > ctx.frame.windowH - 6.0f && d.anchor.top - 2.0f - totalH >= 6.0f) {
         top = d.anchor.top - 2.0f - totalH;
     }
-    const D2D1_RECT_F box = D2D1::RectF(d.anchor.left, top, d.anchor.right, top + totalH);
+    // Wide enough for the longest option, kept inside the window.
+    float w = d.anchor.right - d.anchor.left;
+    for (uint16_t i = 0U; i < d.optionCount; ++i) {
+        if (d.options[i].label != nullptr) {
+            w = std::max(w, ctx.canvas.MeasureTextEx(d.options[i].label, GpuCanvas::UiFont::BodyStrong) + 48.0f);
+        }
+    }
+    const float right = std::min(ctx.frame.windowW - 6.0f, d.anchor.left + w);
+    const D2D1_RECT_F box = D2D1::RectF(std::max(6.0f, right - w), top, right, top + totalH);
     const float rad = metrics::kRadiusControl;
 
     ctx.hits.PushPassive(box);
-    ctx.canvas.FillRoundRect(box, rad, ctx.pal.panelBg, 1.0f);
-    widgets_detail::DrawCrispRectStroke(ctx.canvas, box, rad, ctx.pal.borderActive, 1.0f);
+    ctx.canvas.FillRoundRect(box, 6.0f, ctx.pal.surfaceElevated, 1.0f);
+    widgets_detail::DrawCrispRectStroke(ctx.canvas, box, 6.0f, ctx.pal.borderHover, 1.0f);
 
     for (uint16_t i = 0U; i < d.optionCount; ++i) {
         const D2D1_RECT_F row = D2D1::RectF(
-            box.left + 1.0f,
-            box.top + 1.0f + kRowH * static_cast<float>(i),
-            box.right - 1.0f,
-            box.top + 1.0f + kRowH * static_cast<float>(i + 1));
+            box.left + 4.0f,
+            box.top + 4.0f + kRowH * static_cast<float>(i),
+            box.right - 4.0f,
+            box.top + 4.0f + kRowH * static_cast<float>(i + 1));
         Cmd c{ CmdKind::DropdownSelect, static_cast<int32_t>(i), -1, d.options[i].value };
         const bool hov = ctx.frame.IsHovered(c);
         const bool selected = std::fabs(d.options[i].value - d.current) < 1e-9;
 
         if (hov) {
-            ctx.canvas.FillRoundRect(row, 0.0f, ctx.pal.accentFill, 1.0f);
-        } else if (selected) {
-            ctx.canvas.FillRoundRect(row, 0.0f, ctx.pal.surfaceElevated, 1.0f);
+            ctx.canvas.FillRoundRect(row, rad, ctx.pal.selectFill, 1.0f);
         }
-
-        const uint32_t fg = hov ? ctx.pal.accentInk : (selected ? ctx.pal.inkPrimary : ctx.pal.inkSecondary);
+        const uint32_t fg = (hov || selected) ? ctx.pal.inkPrimary : ctx.pal.inkSecondary;
         if (selected) {
-            const float cy = (row.top + row.bottom) * 0.5f;
-            ctx.canvas.FillRoundRect(D2D1::RectF(row.left + 5.0f, cy - 2.0f, row.left + 9.0f, cy + 2.0f), 0.0f, fg, 1.0f);
+            ctx.canvas.FillCircle(row.left + 11.0f, (row.top + row.bottom) * 0.5f, 2.5f, ctx.pal.inkPrimary);
         }
         const wchar_t* text = d.options[i].label != nullptr ? d.options[i].label : L"";
-        ctx.canvas.TextEx(text, GpuCanvas::UiFont::Mono,
-                          D2D1::RectF(row.left + 14.0f, row.top, row.right - 6.0f, row.bottom), fg);
+        ctx.canvas.TextEx(text, selected ? GpuCanvas::UiFont::BodyStrong : GpuCanvas::UiFont::Body,
+                          D2D1::RectF(row.left + 22.0f, row.top, row.right - 6.0f, row.bottom), fg);
         ctx.hits.PushClick(row, c);
     }
 }
@@ -543,36 +534,13 @@ void HazardBanner(ViewCtx& ctx, const D2D1_RECT_F& r, const wchar_t* text) noexc
     if (!widgets_detail::IsValidRect(r)) {
         return;
     }
-    ctx.canvas.FillHatch(r, 0.0f, ctx.pal.hazardA, ctx.pal.hazardB, 5.0f, 1.0f);
-    widgets_detail::DrawCrispRectStroke(ctx.canvas, r, 0.0f, ctx.pal.inkPrimary, 1.0f);
-
-    if (text == nullptr || text[0] == L'\0') {
-        return;
-    }
-    const std::wstring upper = widgets_detail::ToUpperAscii(text);
-    const float iconSz = 11.0f;
-    const float gap = 5.0f;
-    const float tw = ctx.canvas.MeasureTextEx(upper.c_str(), GpuCanvas::UiFont::MonoBold);
-    const float plateW = std::min(r.right - r.left - 8.0f, iconSz + gap + tw + 14.0f);
-    const float plateH = std::min(r.bottom - r.top - 4.0f, 18.0f);
-    if (plateW <= 8.0f || plateH <= 4.0f) {
-        return;
-    }
-    const float cx = (r.left + r.right) * 0.5f;
+    ctx.canvas.FillRoundRect(r, metrics::kRadiusControl, ctx.pal.surfaceElevated, 1.0f);
+    ctx.canvas.FillHatch(D2D1::RectF(r.left, r.top, r.left + 8.0f, r.bottom), 0.0f, ctx.pal.hazardA, ctx.pal.hazardB, 3.0f, 1.0f);
+    widgets_detail::DrawCrispRectStroke(ctx.canvas, r, metrics::kRadiusControl, ctx.pal.inkSecondary, 1.0f);
     const float cy = (r.top + r.bottom) * 0.5f;
-    const D2D1_RECT_F plate = D2D1::RectF(cx - plateW * 0.5f, cy - plateH * 0.5f,
-                                          cx + plateW * 0.5f, cy + plateH * 0.5f);
-
-    ctx.canvas.FillRoundRect(plate, 1.0f, ctx.pal.accentInk, 1.0f);
-    widgets_detail::DrawCrispRectStroke(ctx.canvas, plate, 1.0f, ctx.pal.inkPrimary, 1.0f);
-
-    const float contentL = plate.left + 7.0f;
-    DrawIcon(ctx.canvas, Icon::Warning,
-             D2D1::RectF(contentL, cy - iconSz * 0.5f, contentL + iconSz, cy + iconSz * 0.5f),
-             ctx.pal.inkPrimary, 1.0f);
-    ctx.canvas.TextEx(upper.c_str(), GpuCanvas::UiFont::MonoBold,
-                      D2D1::RectF(contentL + iconSz + gap, plate.top, plate.right - 6.0f, plate.bottom),
-                      ctx.pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
+    DrawIcon(ctx.canvas, Icon::Warning, D2D1::RectF(r.left + 16.0f, cy - 7.0f, r.left + 30.0f, cy + 7.0f), ctx.pal.inkPrimary, 1.0f);
+    ctx.canvas.TextEx(text != nullptr ? text : L"", GpuCanvas::UiFont::BodyStrong,
+                      D2D1::RectF(r.left + 38.0f, r.top, r.right - 6.0f, r.bottom), ctx.pal.inkPrimary);
 }
 
 D2D1_RECT_F LabeledRow(ViewCtx& ctx, const D2D1_RECT_F& row, const wchar_t* label, float labelWidth) noexcept {

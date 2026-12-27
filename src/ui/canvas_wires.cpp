@@ -55,13 +55,6 @@ std::wstring WidenAsciiOrUtf8(const std::string& s) {
     return out;
 }
 
-std::wstring ToUpper(std::wstring s) {
-    for (wchar_t& c : s) {
-        c = static_cast<wchar_t>(std::towupper(c));
-    }
-    return s;
-}
-
 void PushPoint(WirePolyline& pts, int& count, float x, float y) noexcept {
     if (count > 0) {
         const WirePoint& prev = pts[static_cast<size_t>(count - 1)];
@@ -106,9 +99,9 @@ std::wstring FormatDelayPill(double ms) {
     return buf;
 }
 
-std::wstring LinkPillText(const mask::graph::GraphDocument& doc, const mask::graph::GraphLink& link) {
+std::wstring LinkPillText(const mask::graph::GraphLink& link) {
     if (!link.label.empty()) {
-        return ToUpper(WidenAsciiOrUtf8(link.label));
+        return WidenAsciiOrUtf8(link.label);
     }
     if (link.delayMs > 0.0) {
         return FormatDelayPill(link.delayMs);
@@ -120,17 +113,11 @@ std::wstring LinkPillText(const mask::graph::GraphDocument& doc, const mask::gra
     }
     if (link.condition == mask::graph::EdgeCondition::LayerIs) {
         wchar_t buf[32]{};
-        std::swprintf(buf, 32, L"L%d", link.condArg);
+        std::swprintf(buf, 32, L"Layer %d", link.condArg);
         return buf;
     }
     if (link.condition == mask::graph::EdgeCondition::KeyHeld && link.condArg > 0) {
         return mask::graph::KeyDisplayName(static_cast<uint16_t>(link.condArg));
-    }
-    if (const mask::graph::GraphNode* src = doc.FindNode(link.fromNode)) {
-        const mask::graph::NodeDesc& desc = mask::graph::Describe(src->kind);
-        if (desc.outputCount > 1U && link.fromPort < desc.outputCount && desc.outputs != nullptr) {
-            return ToUpper(WidenAsciiOrUtf8(desc.outputs[link.fromPort]));
-        }
     }
     return {};
 }
@@ -389,20 +376,28 @@ void RenderCanvasWires(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& rect
 
         // Inline pill badge at midpoint.
         if (showPills) {
-            const std::wstring pillText = LinkPillText(doc, link);
+            const std::wstring pillText = LinkPillText(link);
             if (!pillText.empty()) {
-                const WirePoint mid = PointOnOrthoPath(pts, count, 0.5f);
-                const float textW = ctx.canvas.MeasureTextEx(pillText.c_str(), GpuCanvas::UiFont::MonoSmall);
-                const float pillW = std::max(28.0f, textW + 10.0f);
-                const float pillH = 16.0f;
-                const D2D1_RECT_F pr = D2D1::RectF(
-                    mid.x - pillW * 0.5f, mid.y - pillH * 0.5f,
-                    mid.x + pillW * 0.5f, mid.y + pillH * 0.5f);
-                ctx.canvas.FillRoundRect(pr, metrics::kRadiusControl, pal.nodeBody, link.muted ? 0.65f : 0.96f);
-                const D2D1_RECT_F spr = ctx.canvas.SnapRectForStroke(pr);
-                ctx.canvas.StrokeRoundRect(spr, metrics::kRadiusControl, color, 1.0f, alpha);
-                ctx.canvas.TextEx(pillText.c_str(), GpuCanvas::UiFont::MonoSmall, pr,
-                                  selected ? pal.inkPrimary : pal.inkSecondary,
+                // Sits above the longest horizontal run so it never hides the wire.
+                int best = 0;
+                float bestLen = -1.0f;
+                for (int i = 0; i + 1 < count; ++i) {
+                    const float len = std::fabs(pts[static_cast<size_t>(i) + 1U].x - pts[static_cast<size_t>(i)].x);
+                    if (len > bestLen) {
+                        bestLen = len;
+                        best = i;
+                    }
+                }
+                const WirePoint& p0 = pts[static_cast<size_t>(best)];
+                const WirePoint& p1 = pts[static_cast<size_t>(best) + 1U];
+                const float cx = (p0.x + p1.x) * 0.5f;
+                const float textW = ctx.canvas.MeasureTextEx(pillText.c_str(), GpuCanvas::UiFont::Small);
+                const float pillW = textW + 14.0f;
+                const float bottom = p0.y - 5.0f;
+                const D2D1_RECT_F pr = D2D1::RectF(cx - pillW * 0.5f, bottom - 18.0f, cx + pillW * 0.5f, bottom);
+                ctx.canvas.FillRoundRect(pr, 9.0f, pal.surfaceElevated, 1.0f);
+                ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(pr), 9.0f, selected ? pal.borderActive : pal.nodeBorder, 1.0f, alpha);
+                ctx.canvas.TextEx(pillText.c_str(), GpuCanvas::UiFont::Small, pr, pal.inkPrimary,
                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
             }
         }

@@ -324,7 +324,7 @@ bool TestAutoLayout() {
     const auto* T2 = doc.FindNode(t2);
     const auto* C2 = doc.FindNode(c2);
     const auto* LN = doc.FindNode(lone);
-    GD_CHECK(BR->x - T1->x == 280.0f && C1->x == K1->x && C1->x - BR->x == 280.0f);
+    GD_CHECK(BR->x - T1->x == 320.0f && C1->x == K1->x && C1->x - BR->x == 320.0f);
     GD_CHECK(LP->x > C1->x && DL->x > LP->x);     // Back edge ignored for depth
     GD_CHECK(T1->y == BR->y && C1->y < K1->y);    // true above false
     GD_CHECK(K1->y - C1->y >= NodeCardHeight(*C1) + 40.0f - 0.5f);
@@ -410,31 +410,31 @@ bool TestFormatting() {
     GraphNode mt{};
     mt.kind = NodeKind::MouseTrigger;
     mt.params = DefaultParams(mt.kind);
-    GD_CHECK(NodeTitle(mt) == L"TRIGGER: MOUSE X1");
+    GD_CHECK(NodeTitle(mt) == L"Mouse X1");
     GraphNode br{};
     br.kind = NodeKind::IfElse;
     br.params = DefaultParams(br.kind);
-    GD_CHECK(NodeTitle(br) == L"BRANCH: IF KEY HELD");
-    GD_CHECK(NodeSummary(br) == L"L-SHIFT");
+    GD_CHECK(NodeTitle(br) == L"If key held");
+    GD_CHECK(NodeSummary(br) == L"Left Shift");
     GraphNode click{};
     click.kind = NodeKind::MouseClick;
     click.params = DefaultParams(click.kind);
-    GD_CHECK(NodeTitle(click) == L"ACTION: CLICK LMB");
+    GD_CHECK(NodeTitle(click) == L"Left click");
     click.params[p::MouseClick::Times].num = 128.0;
-    GD_CHECK(NodeSummary(click) == L"128 TIMES");
+    GD_CHECK(NodeSummary(click) == L"128 times");
     GD_CHECK(FormatParamValue(Describe(click.kind), p::MouseClick::HoldMs, click.params[p::MouseClick::HoldMs]) == L"18.0 ms");
     GraphNode chance{};
     chance.kind = NodeKind::RandomChance;
     chance.params = DefaultParams(chance.kind);
     GD_CHECK(NodeSummary(chance) == L"50%");
     GD_CHECK(KeyDisplayName(0xBA) == L";" && KeyDisplayName(0x77) == L"F8" && NodeDisplayId(1) == L"01");
-    // Every kind produces a non-empty, uppercase title.
+    // Every kind produces a non-empty title without a category prefix.
     for (const NodeDesc& d : AllNodeDescs()) {
         GraphNode n{};
         n.kind = d.kind;
         n.params = DefaultParams(d.kind);
         const std::wstring t = NodeTitle(n);
-        GD_CHECK(t.find(L": ") != std::wstring::npos && t.find(L'?') == std::wstring::npos);
+        GD_CHECK(!t.empty() && t.find(L'?') == std::wstring::npos && t.find(L"TRIGGER") == std::wstring::npos);
         (void)NodeSummary(n);
     }
     return true;

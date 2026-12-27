@@ -2,6 +2,8 @@
 // port drop ripple rings, and headless self-test for the Mask v3 node-graph canvas.
 
 #include "canvas_internal.hpp"
+#include "inspector_internal.hpp"
+#include "graph/graph_templates.hpp"
 #include "core/graph_telemetry.hpp"
 #include "graph/graph_compiler.hpp"
 #include "ui/ui_gpu_renderer.hpp"
@@ -152,54 +154,31 @@ void UpdateCanvasTelemetry(CanvasState& state, const UiFrame& frame, MotionSyste
 
 void RenderDotGrid(GpuCanvas& canvas, const CanvasState& state, const MonoPalette& pal,
                    const D2D1_RECT_F& rect) noexcept {
-    const float z = state.zoom;
-    const float minorStepPx = metrics::kGridMinor * z;
-    const float majorStepPx = metrics::kGridMajor * z;
+    // One dot per snap step; the step grows when zoomed out so dots stay at least 14 px apart.
+    int step = 1;
+    while (metrics::kGridMinor * static_cast<float>(step) * state.zoom < 14.0f) {
+        step *= (step == 1) ? 5 : 2;
+    }
+    const float world = metrics::kGridMinor * static_cast<float>(step);
+    const int gx0 = static_cast<int>(std::floor(ScreenToWorldX(state, rect, rect.left) / world));
+    const int gx1 = static_cast<int>(std::ceil(ScreenToWorldX(state, rect, rect.right) / world));
+    const int gy0 = static_cast<int>(std::floor(ScreenToWorldY(state, rect, rect.top) / world));
+    const int gy1 = static_cast<int>(std::ceil(ScreenToWorldY(state, rect, rect.bottom) / world));
 
-    const float minWx = ScreenToWorldX(state, rect, rect.left);
-    const float minWy = ScreenToWorldY(state, rect, rect.top);
-    const float maxWx = ScreenToWorldX(state, rect, rect.right);
-    const float maxWy = ScreenToWorldY(state, rect, rect.bottom);
-
-    // 20px minor dots (skip when zoomed far out so they never collapse into noise).
-    if (minorStepPx >= 9.0f) {
-        const int gx0 = static_cast<int>(std::floor(minWx / metrics::kGridMinor));
-        const int gx1 = static_cast<int>(std::ceil(maxWx / metrics::kGridMinor));
-        const int gy0 = static_cast<int>(std::floor(minWy / metrics::kGridMinor));
-        const int gy1 = static_cast<int>(std::ceil(maxWy / metrics::kGridMinor));
-
-        const float dotHalf = std::max(0.55f, 0.75f * std::min(z, 1.25f));
-        for (int gy = gy0; gy <= gy1; ++gy) {
-            const bool majorY = (gy % 5) == 0;
-            const float sy = WorldToScreenY(state, rect, static_cast<float>(gy) * metrics::kGridMinor);
-            for (int gx = gx0; gx <= gx1; ++gx) {
-                if (majorY && (gx % 5) == 0) {
-                    continue; // Drawn in major crosshair pass below.
-                }
-                const float sx = WorldToScreenX(state, rect, static_cast<float>(gx) * metrics::kGridMinor);
-                canvas.FillRoundRect(D2D1::RectF(sx - dotHalf, sy - dotHalf, sx + dotHalf, sy + dotHalf),
-                                     0.0f, pal.gridMinor, 1.0f);
-            }
+    static std::vector<float> minor; // UI thread only; keeps its capacity between frames
+    static std::vector<float> major;
+    minor.clear();
+    major.clear();
+    for (int gy = gy0; gy <= gy1; ++gy) {
+        const float sy = canvas.SnapCoord(WorldToScreenY(state, rect, static_cast<float>(gy) * world));
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            std::vector<float>& out = (gx % 5 == 0 && gy % 5 == 0) ? major : minor;
+            out.push_back(canvas.SnapCoord(WorldToScreenX(state, rect, static_cast<float>(gx) * world)));
+            out.push_back(sy);
         }
     }
-
-    // 100px major crosshair dots.
-    if (majorStepPx >= 18.0f) {
-        const int mx0 = static_cast<int>(std::floor(minWx / metrics::kGridMajor));
-        const int mx1 = static_cast<int>(std::ceil(maxWx / metrics::kGridMajor));
-        const int my0 = static_cast<int>(std::floor(minWy / metrics::kGridMajor));
-        const int my1 = static_cast<int>(std::ceil(maxWy / metrics::kGridMajor));
-        const float arm = std::max(2.0f, 3.0f * std::min(z, 1.25f));
-
-        for (int my = my0; my <= my1; ++my) {
-            const float sy = canvas.SnapCoord(WorldToScreenY(state, rect, static_cast<float>(my) * metrics::kGridMajor));
-            for (int mx = mx0; mx <= mx1; ++mx) {
-                const float sx = canvas.SnapCoord(WorldToScreenX(state, rect, static_cast<float>(mx) * metrics::kGridMajor));
-                canvas.Line(sx - arm, sy, sx + arm + 0.5f, sy, pal.gridMajor, 1.0f, 1.0f);
-                canvas.Line(sx, sy - arm, sx, sy + arm + 0.5f, pal.gridMajor, 1.0f, 1.0f);
-            }
-        }
-    }
+    canvas.FillDots(minor.data(), minor.size() / 2U, 0.6f, pal.gridMajor);
+    canvas.FillDots(major.data(), major.size() / 2U, 1.1f, pal.gridMajor);
 }
 
 void RenderRipples(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& rect) noexcept {
@@ -225,11 +204,59 @@ void RenderRipples(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& rect) no
     }
 }
 
+/// First-run help: a short explanation and one card per ready-made flow.
 void RenderEmptyHint(ViewCtx& ctx, const D2D1_RECT_F& rect) noexcept {
-    const D2D1_RECT_F center = D2D1::RectF(rect.left + 20.0f, rect.top + 20.0f, rect.right - 20.0f, rect.bottom - 20.0f);
-    ctx.canvas.TextEx(L"Right-click or press Shift+A to add a node", GpuCanvas::UiFont::Mono,
-                      center, ctx.pal.inkMuted,
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
+    using F = GpuCanvas::UiFont;
+    const MonoPalette& pal = ctx.pal;
+    const auto templates = mask::graph::FlowTemplates();
+    const float availW = rect.right - rect.left - 48.0f;
+    const float availH = rect.bottom - rect.top - 32.0f;
+    if (availW < 240.0f || availH < 80.0f) {
+        return;
+    }
+    constexpr float kGap = 12.0f;
+    constexpr float kCardH = 76.0f;
+    const int cols = availW >= 560.0f ? 2 : 1;
+    const float w = std::min(availW, cols == 2 ? 620.0f : 320.0f);
+    const float cardW = std::floor((w - kGap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
+    const int rows = (static_cast<int>(templates.size()) + cols - 1) / cols;
+    const float gridH = static_cast<float>(rows) * (kCardH + kGap) - kGap;
+    const bool showCards = availH >= gridH + 130.0f;
+    const float h = 60.0f + (showCards ? 24.0f + gridH + 46.0f : 30.0f);
+    const float x = std::floor((rect.left + rect.right - w) * 0.5f);
+    float y = std::floor((rect.top + rect.bottom - h) * 0.5f);
+
+    ctx.canvas.TextEx(L"Build your first flow", F::Title, D2D1::RectF(x, y, x + w, y + 28.0f), pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    ctx.canvas.TextEx(cols == 2 ? L"A trigger starts it. Actions such as clicks and key presses follow, from left to right."
+                                : L"A trigger starts it, actions follow.",
+                      F::Body, D2D1::RectF(x, y + 32.0f, x + w, y + 52.0f), pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    y += 60.0f;
+    if (showCards) {
+        y += 24.0f;
+        for (size_t i = 0; i < templates.size(); ++i) {
+            const auto col = static_cast<float>(static_cast<int>(i) % cols);
+            const auto row = static_cast<float>(static_cast<int>(i) / cols);
+            const float cx = x + col * (cardW + kGap);
+            const float cy = y + row * (kCardH + kGap);
+            const D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cardW, cy + kCardH);
+            const Cmd cmd{CmdKind::LoadTemplate, static_cast<int32_t>(i)};
+            const bool hover = ctx.frame.IsHovered(cmd);
+            ctx.canvas.FillRoundRect(card, metrics::kRadiusNode, hover ? pal.surfaceElevated : pal.nodeBody);
+            ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(card), metrics::kRadiusNode, hover ? pal.borderActive : pal.borderHover);
+            DrawNodeGlyph(ctx.canvas, templates[i].icon, D2D1::RectF(cx + 16.0f, cy + 14.0f, cx + 34.0f, cy + 32.0f), pal.inkPrimary);
+            ctx.canvas.TextEx(templates[i].name, F::BodyStrong, D2D1::RectF(cx + 46.0f, cy + 13.0f, card.right - 12.0f, cy + 33.0f), pal.inkPrimary);
+            const auto lines = insp::WrapText(ctx.canvas, templates[i].blurb, F::Small, cardW - 58.0f);
+            float ly = cy + 34.0f;
+            for (const std::wstring& line : lines) {
+                ctx.canvas.TextEx(line.c_str(), F::Small, D2D1::RectF(cx + 46.0f, ly, card.right - 8.0f, ly + 16.0f), pal.inkSecondary);
+                ly += 16.0f;
+            }
+            ctx.hits.PushClick(card, cmd);
+        }
+        y += gridH + 20.0f;
+    }
+    ctx.canvas.TextEx(L"Or right-click anywhere to add a node yourself", F::Small, D2D1::RectF(x, y, x + w, y + 20.0f), pal.inkMuted,
+                      DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
 } // namespace
@@ -289,12 +316,12 @@ void FitCanvasToView(CanvasState& state, const mask::graph::GraphDocument& doc,
         return;
     }
 
-    const float pad = 64.0f;
+    const float pad = std::min(48.0f, std::min(vw, vh) * 0.08f);
     const float bw = std::max(metrics::kNodeWidth, maxX - minX);
     const float bh = std::max(80.0f, maxY - minY);
     const float zx = (vw - pad * 2.0f) / bw;
     const float zy = (vh - pad * 2.0f) / bh;
-    const float newZoom = std::clamp(std::min(zx, zy), metrics::kZoomMin, 1.25f);
+    const float newZoom = std::clamp(std::min(zx, zy), metrics::kZoomMin, 1.0f);
 
     const float cx = (minX + maxX) * 0.5f;
     const float cy = (minY + maxY) * 0.5f;

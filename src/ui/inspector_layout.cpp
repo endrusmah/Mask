@@ -32,14 +32,21 @@ D2D1_RECT_F CenterCtl(const D2D1_RECT_F& area, float h) noexcept {
 }
 
 void Section(Flow& f, const wchar_t* title) {
-    f.Space(f.firstSection ? 6.0f : 14.0f);
+    if (!f.firstSection) {
+        f.Space(10.0f);
+        const D2D1_RECT_F d = f.Take(1.0f, 0.0f);
+        if (f.Visible(d)) {
+            Divider(f.ctx, D2D1::RectF(f.left - kSidePad, d.top, f.right + kSidePad, d.bottom));
+        }
+        f.Space(10.0f);
+    } else {
+        f.Space(8.0f);
+    }
     f.firstSection = false;
-    const D2D1_RECT_F r = f.Take(18.0f, 0.0f);
+    const D2D1_RECT_F r = f.Take(20.0f, 4.0f);
     if (f.Visible(r)) {
         SectionHeader(f.ctx, r, title);
-        Divider(f.ctx, D2D1::RectF(r.left, r.bottom + 2.0f, r.right, r.bottom + 3.0f));
     }
-    f.Space(8.0f);
 }
 
 RowArea Row(Flow& f, const wchar_t* label) {
@@ -138,7 +145,7 @@ void ValueRow(Flow& f, const wchar_t* label, std::wstring_view value) {
     }
     const D2D1_RECT_F area = LabeledRow(f.ctx, r, label, f.labelW);
     const std::wstring v(value);
-    f.ctx.canvas.TextEx(v.c_str(), GpuCanvas::UiFont::MonoBold, area, f.ctx.pal.inkPrimary,
+    f.ctx.canvas.TextEx(v.c_str(), GpuCanvas::UiFont::Mono, area, f.ctx.pal.inkPrimary,
                         DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 
@@ -194,7 +201,7 @@ bool SegmentsFit(GpuCanvas& canvas, const wchar_t* const* labels, int count, flo
     }
     const float seg = width / static_cast<float>(count);
     for (int i = 0; i < count; ++i) {
-        if (canvas.MeasureTextEx(labels[i], GpuCanvas::UiFont::MonoBold) + kSegPad > seg) {
+        if (canvas.MeasureTextEx(labels[i], GpuCanvas::UiFont::BodyStrong) + kSegPad > seg) {
             return false;
         }
     }
@@ -292,14 +299,6 @@ SharedUiState& Shared() noexcept {
 std::wstring Widen(std::string_view utf8) { return mask::rules::Utf8ToWide(utf8); }
 std::string Narrow(std::wstring_view wide) { return mask::rules::WideToUtf8(wide); }
 
-std::wstring UpperCopy(std::wstring_view s) {
-    std::wstring out(s);
-    for (wchar_t& c : out) {
-        c = static_cast<wchar_t>(std::towupper(c));
-    }
-    return out;
-}
-
 std::wstring Thousands(double v, int decimals) {
     wchar_t buf[64];
     std::swprintf(buf, 64, L"%.*f", std::clamp(decimals, 0, 6), std::fabs(v));
@@ -385,13 +384,8 @@ std::wstring HexColor(uint32_t rgb) {
 
 std::wstring LayerCaption(const mask::graph::BankSettings& bank, int layer) {
     const int l = std::clamp(layer, 0, static_cast<int>(mask::graph::kLayerCount) - 1);
-    wchar_t buf[16];
-    std::swprintf(buf, 16, L"L%d", l);
     const std::string& name = bank.layerNames[static_cast<size_t>(l)];
-    if (name.empty()) {
-        return buf;
-    }
-    return std::wstring(buf) + L" \u00B7 " + Widen(name);
+    return name.empty() ? L"Layer " + std::to_wstring(l) : Widen(name);
 }
 
 } // namespace mask::ui::insp

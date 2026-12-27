@@ -1,6 +1,6 @@
 // Node card rendering for the Mask v3 monochrome node-graph canvas:
-// headers, inverted selection + 3px outer halo, live flash, hazard stripes, compile warnings,
-// non-overlapping left/right port layout, inline micro-visualizations (PulseWave, TimingBar,
+// symbol tile + full name, selection border, live flash, hazard stripes, compile warnings,
+// port rows, one-line readout, inline micro-visualizations (PulseWave, TimingBar,
 // Single Color Island ROI thumbnail), LOD simplification below 50% zoom, and spring ports.
 
 #include "canvas_internal.hpp"
@@ -59,23 +59,11 @@ std::wstring WidenName(const std::string& s) {
     return out;
 }
 
-std::wstring UpperText(std::wstring s) {
-    for (wchar_t& c : s) {
-        c = static_cast<wchar_t>(std::towupper(c));
-    }
-    return s;
-}
-
-std::wstring ShortPortLabel(const char* raw) {
-    if (raw == nullptr) {
-        return {};
-    }
-    std::wstring s = UpperText(WidenName(raw));
-    if (s == L"MATCHED") {
-        return L"MATCH";
-    }
-    if (s == L"TIMEOUT") {
-        return L"TOUT";
+/// Port names are stored lowercase ("true", "body"); cards show them in sentence case.
+std::wstring PortLabel(const char* raw) {
+    std::wstring s = raw != nullptr ? WidenName(raw) : std::wstring();
+    if (!s.empty()) {
+        s[0] = static_cast<wchar_t>(std::towupper(s[0]));
     }
     return s;
 }
@@ -161,13 +149,18 @@ void RenderNodePreview(ViewCtx& ctx, const mask::graph::GraphNode& node,
         ctx.canvas.StrokeRoundRect(st, 0.0f, pal.inkPrimary, 1.0f, alpha);
 
         wchar_t hexBuf[32]{};
-        std::swprintf(hexBuf, 32, L"#%06X", targetRgb);
+        const bool live = selected && ctx.frame.loupe.valid;
+        uint32_t shownRgb = targetRgb;
+        if (live) { // The swatch shows the screen now, so the text names that color too
+            shownRgb = ctx.frame.loupe.centerRgb & 0xFFFFFFU;
+        }
+        std::swprintf(hexBuf, 32, L"#%06X", shownRgb);
         const D2D1_RECT_F txtRect = D2D1::RectF(thumb.right + 8.0f, prevRect.top, prevRect.right - 6.0f, prevRect.bottom);
         ctx.canvas.TextEx(hexBuf, GpuCanvas::UiFont::MonoSmall, txtRect, pal.inkPrimary,
                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
 
         if (selected && ctx.frame.loupe.valid) {
-            const wchar_t* tag = ctx.frame.loupe.matched ? L"MATCH" : L"LIVE";
+            const wchar_t* tag = ctx.frame.loupe.matched ? L"Match" : L"On screen";
             ctx.canvas.TextEx(tag, GpuCanvas::UiFont::MonoSmall, txtRect,
                               ctx.frame.loupe.matched ? pal.inkPrimary : pal.inkSecondary,
                               DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
@@ -268,171 +261,106 @@ void RenderNodeCard(ViewCtx& ctx, const CanvasState& state, const D2D1_RECT_F& r
         flash = ctx.motion.Flash(ctx.frame.timeSec, it->second.flashStartSec, kFlashDurationSec);
     }
 
-    // Selected 3px outer double-line halo.
-    if (selected) {
-        const float haloOff = std::max(2.0f, metrics::kNodeSelectHalo * z);
-        const D2D1_RECT_F halo = D2D1::RectF(sr.left - haloOff, sr.top - haloOff, sr.right + haloOff, sr.bottom + haloOff);
-        ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(halo), radius + haloOff, pal.borderActive, 1.0f, 0.92f);
-    }
-
-    // Card body fill.
-    ctx.canvas.FillRoundRect(sr, radius, pal.nodeBody, alpha);
-
-    // Header band (clipped inside top of card).
-    const D2D1_RECT_F headerRect = D2D1::RectF(sr.left, sr.top, sr.right, sr.top + headerH);
-    ctx.canvas.PushClip(headerRect);
-    ctx.canvas.FillRoundRect(sr, radius, selected ? pal.accentFill : pal.surfaceElevated, alpha);
+    ctx.canvas.FillRoundRect(sr, radius, pal.nodeBody, 1.0f);
     if (flash > 0.001f) {
-        const float flashAlpha = selected ? (flash * 0.28f) : (flash * 0.72f);
-        ctx.canvas.FillRoundRect(sr, radius, pal.inkPrimary, flashAlpha);
-    }
-    ctx.canvas.PopClip();
-
-    // Header divider line.
-    const float divY = ctx.canvas.SnapCoord(sr.top + headerH);
-    ctx.canvas.Line(sr.left, divY, sr.right, divY, selected ? pal.accentFill : pal.nodeDivider, 1.0f, alpha);
-
-    // Hazard stripe strip along the bottom edge of header for untrusted or timing-hazard nodes.
-    if (node.untrusted || timingHazard) {
-        const float stripH = std::max(2.0f, 3.0f * z);
-        const D2D1_RECT_F strip = D2D1::RectF(sr.left + 1.0f, sr.top + headerH - stripH, sr.right - 1.0f, sr.top + headerH);
-        FillHazard(ctx.canvas, strip, pal.hazardA, pal.hazardB, std::max(3.0f, 5.0f * z), 0.0f);
+        ctx.canvas.PushClip(D2D1::RectF(sr.left, sr.top, sr.right, sr.top + headerH));
+        ctx.canvas.FillRoundRect(sr, radius, pal.inkPrimary, flash * 0.45f);
+        ctx.canvas.PopClip();
     }
 
-    const uint32_t hdrInk = selected ? pal.accentInk : pal.inkPrimary;
-    const uint32_t hdrSub = selected ? pal.accentInk : pal.inkSecondary;
+    const std::wstring generic = mask::graph::NodeTitle(node);
+    const std::wstring title = node.name.empty() ? generic : WidenName(node.name);
+    const bool isTrigger = (desc.flags & mask::graph::kNodeIsTrigger) != 0U;
 
-    // Header contents.
-    const std::wstring idStr = mask::graph::NodeDisplayId(node.id);
     if (lowLod) {
-        // Simplified LOD below 50% zoom: crisp ID + tiny category/warning marker.
-        if (hasWarning) {
-            const float ws = std::max(5.0f, 9.0f * z);
-            ctx.canvas.FillRoundRect(D2D1::RectF(sr.right - ws - 4.0f, sr.top + (headerH - ws) * 0.5f,
-                                                 sr.right - 4.0f, sr.top + (headerH + ws) * 0.5f),
-                                     1.0f, pal.hazardA, alpha);
-        }
-        ctx.canvas.TextEx(idStr.c_str(), GpuCanvas::UiFont::MonoSmall,
-                          D2D1::RectF(sr.left + 4.0f, sr.top, sr.right - 4.0f, sr.top + headerH),
-                          hdrInk, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+        // Zoomed far out: only the name, never smaller than about 10 px.
+        ctx.canvas.SetTextScale(std::max(z, 0.8f));
+        ctx.canvas.TextEx(title.c_str(), GpuCanvas::UiFont::BodyStrong,
+                          D2D1::RectF(sr.left + 8.0f, sr.top, sr.right - 6.0f, sr.bottom),
+                          pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+        ctx.canvas.SetTextScale(1.0f);
     } else {
-        const float padX = 7.0f * z;
-        float cursorX = sr.left + padX;
+        ctx.canvas.SetTextScale(z);
+        const auto at = [&](float l, float t, float r, float b) {
+            return D2D1::RectF(sr.left + l * z, sr.top + t * z, sr.left + r * z, sr.top + b * z);
+        };
+        const float w = wr.right - wr.left;
 
-        // Zero-padded ID (01..99).
-        const float idW = 19.0f * z;
-        ctx.canvas.TextEx(idStr.c_str(), GpuCanvas::UiFont::MonoSmall,
-                          D2D1::RectF(cursorX, sr.top, cursorX + idW, sr.top + headerH),
-                          hdrSub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-        cursorX += idW;
+        // Symbol tile: flows start at the solid tiles.
+        const D2D1_RECT_F tile = at(8.0f, 7.0f, 30.0f, 29.0f);
+        ctx.canvas.FillRoundRect(tile, 5.0f * z, isTrigger ? pal.accentFill : pal.selectFill, alpha);
+        if (!isTrigger) {
+            ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(tile), 5.0f * z, pal.nodeBorder, 1.0f, alpha);
+        }
+        DrawNodeGlyph(ctx.canvas, node.kind, at(12.0f, 11.0f, 26.0f, 25.0f), isTrigger ? pal.accentInk : pal.selectInk, alpha);
 
-        // Category micro-glyph.
-        const float iconSize = 11.0f * z;
-        const float iconY = sr.top + (headerH - iconSize) * 0.5f;
-        DrawIcon(ctx.canvas, CategoryIcon(desc.category),
-                 D2D1::RectF(cursorX, iconY, cursorX + iconSize, iconY + iconSize), hdrInk, alpha);
-        cursorX += iconSize + 5.0f * z;
-
-        // Right-side warning / status slot.
-        float rightEdge = sr.right - padX;
+        float right = w - 10.0f;
         if (hasWarning) {
-            const float ws = 11.0f * z;
-            const float wy = sr.top + (headerH - ws) * 0.5f;
-            DrawIcon(ctx.canvas, Icon::Warning, D2D1::RectF(rightEdge - ws, wy, rightEdge, wy + ws), hdrInk, alpha);
-            rightEdge -= ws + 4.0f * z;
-        } else if (node.collapsed) {
-            const float cs = 10.0f * z;
-            const float cy = sr.top + (headerH - cs) * 0.5f;
-            DrawIcon(ctx.canvas, Icon::ChevronRight, D2D1::RectF(rightEdge - cs, cy, rightEdge, cy + cs), hdrSub, alpha);
-            rightEdge -= cs + 3.0f * z;
+            DrawIcon(ctx.canvas, Icon::Warning, at(right - 14.0f, 11.0f, right, 25.0f), pal.inkPrimary, alpha);
+            right -= 20.0f;
+        }
+        if (node.collapsed) {
+            DrawIcon(ctx.canvas, Icon::ChevronDown, at(right - 10.0f, 13.0f, right, 23.0f), pal.inkSecondary, alpha);
+            right -= 16.0f;
+        }
+        ctx.canvas.TextEx(title.c_str(), GpuCanvas::UiFont::BodyStrong, at(38.0f, 0.0f, right, metrics::kNodeHeaderH),
+                          pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+
+        const float divY = ctx.canvas.SnapCoord(sr.top + headerH);
+        ctx.canvas.Line(sr.left, divY, sr.right, divY, pal.nodeDivider, 1.0f, alpha);
+        if (node.untrusted || timingHazard) {
+            FillHazard(ctx.canvas, at(1.0f, metrics::kNodeHeaderH - 3.0f, w - 1.0f, metrics::kNodeHeaderH),
+                       pal.hazardA, pal.hazardB, std::max(3.0f, 5.0f * z), 0.0f);
         }
 
-        // Title: custom name (uppercased) if present, else catalog NodeTitle.
-        const std::wstring title = !node.name.empty()
-                                 ? UpperText(WidenName(node.name))
-                                 : mask::graph::NodeTitle(node);
-        ctx.canvas.TextEx(title.c_str(), GpuCanvas::UiFont::MonoBold,
-                          D2D1::RectF(cursorX, sr.top, std::max(cursorX, rightEdge), sr.top + headerH),
-                          hdrInk, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-
-        // Full body (ports labels, summary, micro-preview) when expanded.
         if (!node.collapsed) {
-            const float w = wr.right - wr.left;
             const uint8_t maxPorts = std::max<uint8_t>(std::max(desc.inputCount, desc.outputCount), 1U);
-            const float portsBandH = static_cast<float>(maxPorts) * metrics::kNodePortRowH;
-            const float bodyBandH = std::max(portsBandH, metrics::kNodeTitleH + metrics::kNodeSummaryH);
+            const auto rowTop = [](uint8_t i) { return metrics::kNodeHeaderH + static_cast<float>(i) * metrics::kNodePortRowH; };
 
-            // Port labels with mathematically guaranteed kPortLabelColumnGap (24px) separation.
-            const float leftColRight = sr.left + (w - metrics::kPortLabelColumnGap) * 0.5f * z;
-            const float rightColLeft = sr.left + (w + metrics::kPortLabelColumnGap) * 0.5f * z;
-            const float labelInset   = metrics::kPortLabelInset * z;
-
-            for (uint8_t i = 0; i < desc.inputCount; ++i) {
-                const float rowTop = sr.top + (metrics::kNodeHeaderH + static_cast<float>(i) * metrics::kNodePortRowH) * z;
-                const float rowBot = rowTop + metrics::kNodePortRowH * z;
-                const std::wstring lbl = ShortPortLabel(desc.inputs != nullptr ? desc.inputs[i] : nullptr);
-                ctx.canvas.TextEx(lbl.c_str(), GpuCanvas::UiFont::MonoSmall,
-                                  D2D1::RectF(sr.left + labelInset, rowTop, leftColRight, rowBot),
-                                  pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-            }
-            for (uint8_t i = 0; i < desc.outputCount; ++i) {
-                const float rowTop = sr.top + (metrics::kNodeHeaderH + static_cast<float>(i) * metrics::kNodePortRowH) * z;
-                const float rowBot = rowTop + metrics::kNodePortRowH * z;
-                const std::wstring lbl = ShortPortLabel(desc.outputs != nullptr ? desc.outputs[i] : nullptr);
-                ctx.canvas.TextEx(lbl.c_str(), GpuCanvas::UiFont::MonoSmall,
-                                  D2D1::RectF(rightColLeft, rowTop, sr.right - labelInset, rowBot),
-                                  pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-            }
-
-            // Concise summary readout.
-            const std::wstring summary = node.untrusted ? std::wstring(L"APPROVAL REQUIRED")
-                                       : (timingHazard ? std::wstring(L"EXTREME RATE")
-                                                       : mask::graph::NodeSummary(node));
-            if (!summary.empty()) {
-                const uint32_t sumCol = (node.untrusted || timingHazard) ? pal.inkPrimary : pal.inkSecondary;
-                if (maxPorts <= 1U) {
-                    // Single-row node: dedicated summary strip strictly below the 24px port row.
-                    const float sumTop = sr.top + (metrics::kNodeHeaderH + metrics::kNodeTitleH) * z;
-                    const float sumBot = sumTop + metrics::kNodeSummaryH * z;
-                    ctx.canvas.TextEx(summary.c_str(), GpuCanvas::UiFont::MonoSmall,
-                                      D2D1::RectF(sr.left + labelInset, sumTop, sr.right - labelInset, sumBot),
-                                      sumCol, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-                } else {
-                    // Multi-row node: centered inside the guaranteed open gap between port label columns.
-                    const float midLeft  = sr.left + 44.0f * z;
-                    const float midRight = sr.right - 52.0f * z;
-                    if (midRight > midLeft + 24.0f) {
-                        const float sumTop = sr.top + metrics::kNodeHeaderH * z;
-                        const float sumBot = sumTop + portsBandH * z;
-                        ctx.canvas.TextEx(summary.c_str(), GpuCanvas::UiFont::MonoSmall,
-                                          D2D1::RectF(midLeft, sumTop, midRight, sumBot),
-                                          sumCol, DWRITE_TEXT_ALIGNMENT_CENTER,
-                                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-                    }
+            // Only ports that need telling apart are labelled: a single "in" / "next" is obvious.
+            float outLabelW = 0.0f;
+            if (desc.outputCount > 1U && desc.outputs != nullptr) {
+                for (uint8_t i = 0; i < desc.outputCount; ++i) {
+                    const std::wstring lbl = PortLabel(desc.outputs[i]);
+                    outLabelW = std::max(outLabelW, ctx.canvas.MeasureTextEx(lbl.c_str(), GpuCanvas::UiFont::Small) + 6.0f);
+                    ctx.canvas.TextEx(lbl.c_str(), GpuCanvas::UiFont::Small,
+                                      at(w * 0.5f, rowTop(i), w - metrics::kPortLabelInset, rowTop(i) + metrics::kNodePortRowH),
+                                      pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
                 }
             }
+            for (uint8_t i = 1; i < desc.inputCount && desc.inputs != nullptr; ++i) {
+                ctx.canvas.TextEx(PortLabel(desc.inputs[i]).c_str(), GpuCanvas::UiFont::Small,
+                                  at(metrics::kPortLabelInset, rowTop(i), w * 0.5f, rowTop(i) + metrics::kNodePortRowH),
+                                  pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+            }
 
-            // Inline micro-visualization well.
+            // One readout of the most important setting; a renamed node also says what it is.
+            std::wstring summary = node.untrusted ? std::wstring(L"Needs your approval")
+                                 : (timingHazard ? std::wstring(L"Extremely fast") : mask::graph::NodeSummary(node));
+            if (!node.name.empty() && !node.untrusted && !timingHazard) {
+                summary = summary.empty() ? generic : generic + L" \u00B7 " + summary;
+            }
+            ctx.canvas.TextEx(summary.c_str(), GpuCanvas::UiFont::Small,
+                              at(metrics::kPortLabelInset, rowTop(0), w - metrics::kPortLabelInset - outLabelW,
+                                 rowTop(0) + metrics::kNodePortRowH),
+                              (node.untrusted || timingHazard) ? pal.inkPrimary : pal.inkSecondary,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+
             if (desc.preview != mask::graph::NodePreview::None) {
-                const float prevTop = sr.top + (metrics::kNodeHeaderH + bodyBandH + 2.0f) * z;
-                const float prevBot = prevTop + metrics::kNodePreviewH * z;
-                const D2D1_RECT_F prevRect = D2D1::RectF(sr.left + 8.0f * z, prevTop, sr.right - 8.0f * z, prevBot);
-                RenderNodePreview(ctx, node, desc, prevRect, selected, alpha);
+                const float top = rowTop(maxPorts) + 2.0f;
+                RenderNodePreview(ctx, node, desc, at(10.0f, top, w - 10.0f, top + metrics::kNodePreviewH), selected, alpha);
             }
         }
+        ctx.canvas.SetTextScale(1.0f);
     }
 
-    // Card outer border.
+    // Card border: resting, hovered, selected.
     const D2D1_RECT_F snapped = ctx.canvas.SnapRectForStroke(sr);
     if (node.disabled) {
-        ctx.canvas.StrokeDashedRect(snapped, radius, selected ? pal.borderActive : pal.nodeBorder, 1.0f, 0.45f);
+        ctx.canvas.StrokeDashedRect(snapped, radius, selected ? pal.borderActive : pal.borderHover, 1.0f, 1.0f);
     } else {
-        const uint32_t borderCol = selected ? pal.borderActive : (hovered ? pal.borderHover : pal.nodeBorder);
-        const float borderW = selected ? 1.5f : 1.0f;
-        ctx.canvas.StrokeRoundRect(snapped, radius, borderCol, borderW, 1.0f);
+        ctx.canvas.StrokeRoundRect(snapped, radius, selected ? pal.borderActive : (hovered ? pal.borderHover : pal.nodeBorder),
+                                   selected ? 2.0f : 1.0f, 1.0f);
     }
 
     // Ports (always rendered on card edges, even when collapsed or at low LOD).
@@ -440,12 +368,12 @@ void RenderNodeCard(ViewCtx& ctx, const CanvasState& state, const D2D1_RECT_F& r
 
     // Subtle inline diagnostic line below hovered node with a warning.
     if (!lowLod && hovered && diag != nullptr && !diag->message.empty()) {
-        const float msgW = std::min(260.0f, ctx.canvas.MeasureTextEx(diag->message.c_str(), GpuCanvas::UiFont::MonoSmall) + 12.0f);
-        const D2D1_RECT_F tip = D2D1::RectF(sr.left, sr.bottom + 5.0f, sr.left + msgW, sr.bottom + 23.0f);
+        const float msgW = std::min(420.0f, ctx.canvas.MeasureTextEx(diag->message.c_str(), GpuCanvas::UiFont::Small) + 16.0f);
+        const D2D1_RECT_F tip = D2D1::RectF(sr.left, sr.bottom + 6.0f, sr.left + msgW, sr.bottom + 30.0f);
         ctx.canvas.FillRoundRect(tip, metrics::kRadiusControl, pal.panelBg, 0.96f);
         ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(tip), metrics::kRadiusControl, pal.borderHover, 1.0f, 1.0f);
-        ctx.canvas.TextEx(diag->message.c_str(), GpuCanvas::UiFont::MonoSmall,
-                          D2D1::RectF(tip.left + 6.0f, tip.top, tip.right - 6.0f, tip.bottom),
+        ctx.canvas.TextEx(diag->message.c_str(), GpuCanvas::UiFont::Small,
+                          D2D1::RectF(tip.left + 8.0f, tip.top, tip.right - 6.0f, tip.bottom),
                           pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
     }
 }

@@ -66,6 +66,8 @@ struct LaunchOptions {
     bool bench{false};
     bool relaunched{false};
     bool startMinimized{false};
+    std::wstring dataDir{};  // --data-dir <path>: isolated settings and profiles (development)
+    std::wstring uiState{};  // --ui-state <tokens>: opens a given screen (needs --data-dir)
 };
 
 struct PendingCommandApproval {
@@ -106,8 +108,8 @@ inline constexpr const wchar_t* kMutexName     = L"Local\\MaskMacroEngine.Single
 
 inline constexpr float kDefaultWidthDip  = 1280.0f;
 inline constexpr float kDefaultHeightDip = 820.0f;
-inline constexpr float kMinWidthDip      = 980.0f;
-inline constexpr float kMinHeightDip     = 640.0f;
+inline constexpr float kMinWidthDip      = 720.0f;
+inline constexpr float kMinHeightDip     = 480.0f;
 
 class App {
 public:
@@ -172,6 +174,7 @@ private:
     std::vector<mask::graph::NodeId> selectedNodes_{};
     mask::graph::LinkId              selectedLink_{mask::graph::kInvalidLink};
     float                            inspectorScroll_{0.0f};
+    float                            settingsScroll_{0.0f};
 
     // Generic slider drag state
     bool        sliderDragging_{false};
@@ -258,6 +261,12 @@ private:
     bool      lastObservedPaused_{false};
     uint64_t  lastObservedTriggers_{0ULL};
     uint32_t  lastObservedInstances_{0U};
+    bool      fitPending_{false}; // Fit the graph to the canvas on the next frame
+    bool      occludedSkip_{false};   // A frame was skipped while the window was covered
+    mask::ui::DeliveryLane clicks_{}; // Refreshed once per drawn frame
+    mask::ui::DeliveryLane keys_{};
+    uint8_t   devLook_{0};   // --ui-state look:N appearance only: 1 running, 2 paused, 3 lost inputs, 4 needs administrator
+    float     devDpi_{0.0f}; // --ui-state dpi:N render scale, 0 = the real one
     double    frameStartSec_{0.0};
     double    lastFrameSec_{0.0};
     int       autoReconnectAttempts_{0};
@@ -322,7 +331,10 @@ private:
 
     // ---- Window Lifecycle & Rendering (`src/app/app_window.cpp`) ------------------
     [[nodiscard]] int RunGuiLoop(const LaunchOptions& opts) noexcept;
+    void ApplyDevUiState(HWND hwnd, const std::wstring& tokens) noexcept;
     void RenderFrame(HWND hwnd) noexcept;
+    void RefreshDeliveryCounts() noexcept;
+    void ApplyDevLook(mask::ui::UiFrame& frame) const noexcept;
     [[nodiscard]] mask::ui::UiFrame BuildUiFrame(HWND hwnd, float nowSec, float dtSec) noexcept;
     void EnsureAnimTimer(HWND hwnd) noexcept;
     void UpdateUiTimerCadence(HWND hwnd) noexcept;
@@ -348,6 +360,8 @@ private:
     LRESULT HandleKeyDown(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept;
     LRESULT HandleKeyUp(HWND hwnd, WPARAM wParam) noexcept;
     LRESULT HandleChar(HWND hwnd, WPARAM wParam) noexcept;
+    void MoveFocus(HWND hwnd, int dir) noexcept;
+    void ActivateFocus(HWND hwnd) noexcept;
 
     // ---- Chrome & System Tray (`src/app/app_tray.cpp`) ----------------------------
     void ApplyWin11Chrome(HWND hwnd) noexcept;

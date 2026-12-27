@@ -386,7 +386,11 @@ void App::RestartAsAdministrator(HWND hwnd) noexcept {
     sei.hwnd         = hwnd;
     sei.lpVerb       = L"runas";
     sei.lpFile       = exePath;
-    sei.lpParameters = L"--relaunched";
+    std::wstring params = L"--relaunched";
+    if (const wchar_t* dir = AppModel::DataDirOverride(); dir[0] != L'\0') {
+        params += L" --data-dir \"" + std::wstring(dir) + L"\"";
+    }
+    sei.lpParameters = params.c_str();
     sei.nShow        = SW_SHOWNORMAL;
 
     if (ShellExecuteExW(&sei)) {

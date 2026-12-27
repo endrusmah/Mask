@@ -56,7 +56,7 @@ public:
     void CloseSettings() noexcept override { app_.CloseSettings(hwnd_); }
     void SetSettingsTab(int tab) noexcept override {
         app_.settingsTab_ = std::clamp(tab, 0, 4);
-        app_.inspectorScroll_ = 0.0f;
+        app_.settingsScroll_ = 0.0f;
     }
     void ToggleDiagnostics() noexcept override { app_.diagnosticsExpanded_ = !app_.diagnosticsExpanded_; }
     bool ConfirmTrustCommand(mask::graph::NodeId id) noexcept override {
@@ -103,10 +103,14 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
         return;
     }
 
-    // Close open file menu on any command other than toggling it.
-    if (cmd.kind != CmdKind::OpenFileMenu && shellState_.fileMenuOpen) {
-        shellState_.fileMenuOpen = false;
+    // Any command closes an open menu, except the ones that belong to it.
+    const mask::ui::Popover openBefore = shellState_.popover;
+    if (cmd.kind != CmdKind::SettingsRefreshHardware) {
+        shellState_.popover = mask::ui::Popover::None;
     }
+    const auto togglePopover = [&](mask::ui::Popover p) {
+        shellState_.popover = openBefore == p ? mask::ui::Popover::None : p;
+    };
 
     // First try inspector & settings specialists.
     {
@@ -116,6 +120,9 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
             if (ActiveDoc().Revision() != revBefore) {
                 PruneSelectionToDoc();
                 MarkGraphDirty();
+            }
+            if (cmd.kind == CmdKind::LoadTemplate || cmd.kind == CmdKind::BankResetStarter) {
+                fitPending_ = true;
             }
             if (hwnd != nullptr && IsWindow(hwnd)) {
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -134,9 +141,7 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
         case CmdKind::ModalBackdrop:
             if (dropdown_.open) {
                 dropdown_.open = false;
-            } else if (shellState_.fileMenuOpen) {
-                shellState_.fileMenuOpen = false;
-            } else if (settingsOpen_) {
+            } else if (openBefore == mask::ui::Popover::None && settingsOpen_) {
                 CloseSettings(hwnd);
             }
             break;
@@ -150,14 +155,18 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
             }
             break;
         case CmdKind::OpenFileMenu:
-            shellState_.fileMenuOpen = !shellState_.fileMenuOpen;
+            togglePopover(mask::ui::Popover::FileMenu);
+            break;
+        case CmdKind::StatusDetails:
+            togglePopover(mask::ui::Popover::Status);
+            break;
+        case CmdKind::OpenShortcuts:
+            togglePopover(mask::ui::Popover::Shortcuts);
             break;
         case CmdKind::ImportJson:
-            shellState_.fileMenuOpen = false;
             ImportGraphFromDialog(hwnd);
             break;
         case CmdKind::ExportJson:
-            shellState_.fileMenuOpen = false;
             ExportGraphFromDialog(hwnd);
             break;
         case CmdKind::SelectBank:
@@ -170,7 +179,7 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
                 sharedState_.safeStopReason.store(0U, std::memory_order_release);
                 CompileAndPublishActiveGraph();
                 ShowToast(hwnd, compileResult_.hasUntrustedCommands
-                    ? L"Running — unverified command nodes stay blocked until approved"
+                    ? L"Running. Imported commands stay blocked until you trust them"
                     : L"Running");
             } else {
                 StopEverythingRunning();
@@ -231,8 +240,8 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
             EnsureAnimTimer(hwnd);
             break;
         case CmdKind::PaletteFilterEdit:
-            if (text != nullptr) {
-                shellState_.paletteFilter = *text;
+            if (text != nullptr || cmd.a == 1) { // a = 1: the clear button
+                shellState_.paletteFilter = text != nullptr ? *text : std::wstring();
                 shellState_.paletteScroll = 0.0f;
             }
             break;
@@ -243,7 +252,11 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
         }
         case CmdKind::PaletteRailCategory: {
             const int idx = std::clamp(cmd.a, 0, 3);
-            shellState_.leftCollapsed = false;
+            if (shellState_.leftRail) {
+                shellState_.ToggleLeft();
+            }
+            shellState_.paletteFilter.clear();
+            shellState_.paletteJump = idx;
             shellState_.sectionOpen[idx] = true;
             ActiveDoc().MutableView().leftCollapsed = false;
             motion_.RequestFrames(0.35f);
@@ -267,7 +280,40 @@ void App::DispatchCmd(HWND hwnd, const mask::ui::Cmd& cmd, const std::wstring* t
             ActiveDoc().MutableView().gridSnap = canvasState_.gridSnap;
             break;
 
-        // ---- Canvas toolbar ----
+        // ---- Canvas toolbar, zoom and context menu ----
+        case CmdKind::ZoomIn:
+        case CmdKind::ZoomOut:
+        case CmdKind::ZoomReset: {
+            const D2D1_RECT_F& b = lastLayout_.canvasBody;
+            const float halfW = (b.right - b.left) * 0.5f;
+            const float halfH = (b.bottom - b.top) * 0.5f;
+            const float old = canvasState_.targetZoom;
+            const float zoom = std::clamp(cmd.kind == CmdKind::ZoomReset ? 1.0f : old * (cmd.kind == CmdKind::ZoomIn ? 1.2f : 1.0f / 1.2f),
+                                          mask::ui::metrics::kZoomMin, mask::ui::metrics::kZoomMax);
+            canvasState_.targetCamX += halfW / old - halfW / zoom;
+            canvasState_.targetCamY += halfH / old - halfH / zoom;
+            canvasState_.targetZoom = zoom;
+            motion_.RequestFrames(0.35f);
+            EnsureAnimTimer(hwnd);
+            break;
+        }
+        case CmdKind::QuickAddOpen: {
+            const D2D1_RECT_F& b = lastLayout_.canvasBody;
+            const float worldX = canvasState_.camX + (b.right - b.left) * 0.5f / canvasState_.zoom - mask::ui::metrics::kNodeWidth * 0.5f;
+            const float worldY = canvasState_.camY + (b.bottom - b.top) * 0.4f / canvasState_.zoom;
+            OpenQuickAdd(canvasState_, b.left + 8.0f, b.top + 8.0f, worldX, worldY);
+            BeginTextEdit(hwnd, mask::ui::Cmd{CmdKind::QuickAddFilterEdit}, {}, false);
+            break;
+        }
+        case CmdKind::EditCopy:
+            CopySelectedNodes(hwnd);
+            break;
+        case CmdKind::EditDuplicate:
+            DuplicateSelectedNodes(hwnd);
+            break;
+        case CmdKind::EditDelete:
+            DeleteSelection(hwnd);
+            break;
         case CmdKind::FitView:
             FitCanvasToView(canvasState_, ActiveDoc(), lastLayout_.canvasBody, false, selectedNodes_);
             motion_.RequestFrames(0.35f);
@@ -439,6 +485,12 @@ std::wstring App::InitialTextForCmd(const mask::ui::Cmd& cmd) const {
             if (static_cast<mask::ui::SettingsField>(cmd.a) == mask::ui::SettingsField::AutosaveDelayMs) {
                 return std::to_wstring(model_.settings.autosaveDelayMs);
             }
+            if (static_cast<mask::ui::SettingsField>(cmd.a) == mask::ui::SettingsField::FrameSafeHoldMs) {
+                return std::to_wstring(model_.settings.frameSafeHoldMs);
+            }
+            if (static_cast<mask::ui::SettingsField>(cmd.a) == mask::ui::SettingsField::FrameSafeGapMs) {
+                return std::to_wstring(model_.settings.frameSafeGapMs);
+            }
             return {};
         default:
             return {};
@@ -596,6 +648,8 @@ void App::OpenSettings(HWND hwnd, int tab) noexcept {
     dropdown_.open = false;
     settingsOpen_  = true;
     settingsTab_   = std::clamp(tab, 0, 4);
+    settingsScroll_ = 0.0f;
+    shellState_.popover = mask::ui::Popover::None;
     pendingResetSettingsConfirm_ = false;
     model_.RefreshDevicesAndMonitors(&remapEngine_);
     motion_.RequestFrames(0.15f);
@@ -616,7 +670,7 @@ void App::CloseSettings(HWND hwnd) noexcept {
 void App::ResetAllSettingsWithConfirm(HWND hwnd) noexcept {
     if (!pendingResetSettingsConfirm_) {
         pendingResetSettingsConfirm_ = true;
-        ShowToast(hwnd, L"Click Reset All Settings again to confirm");
+        ShowToast(hwnd, L"Click \u201CReset all settings\u201D again to confirm");
         return;
     }
     pendingResetSettingsConfirm_ = false;

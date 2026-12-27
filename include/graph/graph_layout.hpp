@@ -4,7 +4,7 @@
 //
 // Each flow (a trigger plus everything reachable from it that no earlier flow claimed) is laid
 // out left to right in columns by longest-path depth from the trigger (back edges of loops are
-// ignored), ~280 DIP apart. Nodes in a column are ordered by depth-first discovery from the
+// ignored), ~320 DIP apart. Nodes in a column are ordered by depth-first discovery from the
 // trigger (so `true` sits above `false`, `body` above `done`) and stacked by NodeCardHeight + 40.
 // Independent flows are stacked vertically with a gap; connected groups without a trigger come
 // next, then unattached nodes in a wrapped row. Every position is snapped to the 20 px grid.
@@ -13,7 +13,7 @@
 
 namespace mask::graph {
 
-inline constexpr float kLayoutColumnStep = 280.0f;
+inline constexpr float kLayoutColumnStep = 320.0f;
 inline constexpr float kLayoutRowGap     = 40.0f;
 inline constexpr float kLayoutFlowGap    = 80.0f;
 inline constexpr float kLayoutGrid       = 20.0f;

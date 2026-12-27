@@ -300,6 +300,9 @@ public:
 
     // ---- Persistence, Migration & JSON Import/Export ------------------------------
     void ResolveProfilePaths() noexcept;
+    /// Redirects every settings/profile path to one folder (`--data-dir`). Call before App starts.
+    static void SetDataDirOverride(const wchar_t* dir) noexcept;
+    [[nodiscard]] static const wchar_t* DataDirOverride() noexcept;
     void UpdateWorkspacePaths() noexcept;
     [[nodiscard]] bool SaveSettingsOnly() noexcept;
     bool LoadSettingsFromDisk() noexcept;

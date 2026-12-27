@@ -3,6 +3,8 @@
 #include "inspector_internal.hpp"
 
 #include "engine/rule_model.hpp"
+#include "graph/graph_compiler.hpp"
+#include "graph/graph_templates.hpp"
 #include "persist/app_model.hpp"
 #include "persist/app_settings.hpp"
 
@@ -186,6 +188,16 @@ bool RunChecks() {
     doc.Undo();
     if (doc.Data().nodes.size() != nodesBefore) return false;
 
+    // Ready-made flows: added below what is there, one undo step, and nothing left to fix.
+    for (size_t i = 0; i < FlowTemplates().size(); ++i) {
+        const GraphData t = MakeTemplateGraph(i);
+        if (!CompileGraph(t, "selftest").diagnostics.empty()) return false;
+        HandleInspectorCmd(svc, C(CmdKind::LoadTemplate, static_cast<int32_t>(i)), nullptr);
+        if (doc.Data().nodes.size() != nodesBefore + t.nodes.size()) return false;
+        doc.Undo();
+        if (doc.Data().nodes.size() != nodesBefore) return false;
+    }
+
     // Settings: clamping, snapping, protected hotkeys, presets.
     mask::settings::AppSettings& s = svc.settings;
     HandleSettingsCmd(svc, C(CmdKind::SettingsSetValue, static_cast<int32_t>(SettingsField::PollHz), -1, 600.0), nullptr);
@@ -208,21 +220,23 @@ bool RunChecks() {
     if (s.pauseHotkeyVk != mask::core::kVkDefaultPause) return false;
     HandleSettingsCmd(svc, C(CmdKind::SettingsSelectHardware, 2, -1, 1.0), nullptr);
     if (std::wcscmp(s.gamepadProfileId, mask::app::kGamepadProfiles[1].id) != 0) return false;
-    if (svc.settingsChanged < 7) return false;
+    HandleSettingsCmd(svc, C(CmdKind::SettingsSetValue, static_cast<int32_t>(SettingsField::RegistrationMode), -1, 1.0), nullptr);
+    HandleSettingsCmd(svc, C(CmdKind::SettingsSetValue, static_cast<int32_t>(SettingsField::FrameSafeHoldMs), -1, 900.0), nullptr);
+    if (s.registrationMode != 1U || s.frameSafeHoldMs != 100U) return false;
+    if (svc.settingsChanged < 9) return false;
 
     // Titles.
     UiFrame fr{};
     fr.doc = &doc;
     fr.bankIndex = 1;
-    if (InspectorTitle(fr) != L"PROFILE // BANK 02") return false;
+    if (InspectorTitle(fr) != L"Profile settings") return false;
     fr.inspectorMode = InspectorMode::Node;
     fr.selectedNodes = {4};
-    if (InspectorTitle(fr) != L"NODE CONFIGURATION // #04") return false;
+    if (InspectorTitle(fr) != L"Node settings") return false;
     const LinkId l2 = doc.Connect(trig, 0, click, 0);
     fr.inspectorMode = InspectorMode::Link;
     fr.selectedLink = l2;
-    const std::wstring want = L"CONNECTION // NODE #" + NodeDisplayId(trig) + L" -> #" + NodeDisplayId(click);
-    if (InspectorTitle(fr) != want) return false;
+    if (InspectorTitle(fr) != L"Connection settings") return false;
 
     // Formatting helpers.
     if (insp::Thousands(1250.0, 0) != L"1,250" || insp::Thousands(1234567.5, 1) != L"1,234,567.5") return false;

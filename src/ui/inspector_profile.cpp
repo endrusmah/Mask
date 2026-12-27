@@ -2,7 +2,7 @@
 
 #include "inspector_internal.hpp"
 
-#include "graph/graph_compiler.hpp"
+#include "graph/graph_templates.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,40 +20,46 @@ void RenderProfileMode(Flow& f, const GraphDocument* doc) {
     const BankSettings& bank = doc != nullptr ? doc->Data().bank : kEmptyBank;
 
     // ---- Profile ----
-    Section(f, L"PROFILE");
+    Section(f, L"Profile");
     {
-        const RowArea a = Row(f, L"Profile name");
+        const RowArea a = Row(f, L"Name");
         if (a.visible) {
-            TextField(ctx, a.ctl, Widen(bank.name), L"Bank name", Cmd{CmdKind::BankRename, -1, -1, 0.0});
+            TextField(ctx, a.ctl, Widen(bank.name), L"Profile name", Cmd{CmdKind::BankRename, -1, -1, 0.0});
+        }
+    }
+    ToggleRow(f, L"Switch to it when an app is in front", bank.autoSwitch, Cmd{CmdKind::BankToggleAutoSwitch, -1, -1, 0.0});
+    if (bank.autoSwitch) {
+        const RowArea a = Row(f, L"App");
+        if (a.visible) {
+            TextField(ctx, a.ctl, Widen(bank.autoSwitchExe), L"game.exe", Cmd{CmdKind::BankSetAutoSwitchExe, -1, -1, 0.0});
         }
     }
 
-    // ---- Layers ----
-    Section(f, L"LAYERS");
-    for (int i = 0; i < static_cast<int>(kLayerCount); ++i) {
-        wchar_t label[16];
-        std::swprintf(label, 16, L"Layer L%d", i);
-        const RowArea a = Row(f, label);
-        if (a.visible) {
-            TextField(ctx, a.ctl, Widen(bank.layerNames[static_cast<size_t>(i)]), L"Layer name",
-                      Cmd{CmdKind::BankSetLayerName, i, -1, 0.0});
-        }
-    }
+    // ---- Ready-made flows ----
+    Section(f, L"Add a ready-made flow");
     {
-        static const wchar_t* const kL[] = {L"L0", L"L1", L"L2", L"L3"};
-        static const double kV[] = {0.0, 1.0, 2.0, 3.0};
-        const RowArea a = Row(f, L"Start on layer");
-        if (a.visible) {
-            Segmented(ctx, a.ctl, kL, kV, 4, static_cast<double>(bank.startLayer), Cmd{CmdKind::BankSetStartLayer, -1, -1, 0.0});
+        const auto templates = FlowTemplates();
+        for (size_t i = 0; i < templates.size(); i += 2) {
+            const D2D1_RECT_F r = f.Take(32.0f, 6.0f);
+            if (!f.Visible(r)) {
+                continue;
+            }
+            const float half = std::floor((r.right - r.left - 6.0f) * 0.5f);
+            for (size_t k = i; k < std::min(i + 2, templates.size()); ++k) {
+                const float x = k == i ? r.left : r.right - half;
+                Button(ctx, D2D1::RectF(x, r.top, x + half, r.bottom), templates[k].name,
+                       Cmd{CmdKind::LoadTemplate, static_cast<int32_t>(k)}, ButtonStyle::Outline, false, Icon::None,
+                       templates[k].blurb);
+            }
         }
     }
 
     // ---- Behavior ----
-    Section(f, L"BEHAVIOR");
+    Section(f, L"When a flow runs");
     {
-        static const wchar_t* const kFull[] = {L"FINISH RUN", L"STOP IMMEDIATELY"};
-        static const wchar_t* const kShort[] = {L"FINISH RUN", L"STOP NOW"};
-        static const DropdownOption kOpts[] = {{L"Finish run", 0.0}, {L"Stop immediately", 1.0}};
+        static const wchar_t* const kFull[] = {L"Finish the run", L"Stop right away"};
+        static const wchar_t* const kShort[] = {L"Finish", L"Stop"};
+        static const DropdownOption kOpts[] = {{L"Finish the run", 0.0}, {L"Stop right away", 1.0}};
         ChoiceSpec s{};
         s.labels = kFull;
         s.shortLabels = kShort;
@@ -62,7 +68,7 @@ void RenderProfileMode(Flow& f, const GraphDocument* doc) {
         s.options = kOpts;
         s.optionCount = 2;
         // The plain-English question is too long for the label column: give it its own line.
-        LabelLine(f, L"When the trigger is released");
+        LabelLine(f, L"When you let go of the trigger");
         const RowArea a = FullRow(f);
         if (a.visible) {
             const bool full = SegmentsFit(ctx.canvas, kFull, 2, f.Width());
@@ -70,7 +76,7 @@ void RenderProfileMode(Flow& f, const GraphDocument* doc) {
         }
     }
     {
-        static const wchar_t* const kL[] = {L"IGNORE", L"RESTART", L"QUEUE", L"PARALLEL"};
+        static const wchar_t* const kL[] = {L"Ignore", L"Restart", L"Queue", L"Overlap"};
         static const DropdownOption kOpts[] = {
             {L"Ignore new triggers", 0.0}, {L"Restart the flow", 1.0}, {L"Queue another run", 2.0}, {L"Run in parallel", 3.0}};
         ChoiceSpec s{};
@@ -79,11 +85,11 @@ void RenderProfileMode(Flow& f, const GraphDocument* doc) {
         s.current = static_cast<double>(bank.concurrency);
         s.options = kOpts;
         s.optionCount = 4;
-        ChoiceRow(f, L"If re-triggered", s, Cmd{CmdKind::BankSetConcurrency, -1, -1, 0.0});
+        ChoiceRow(f, L"Triggered again", s, Cmd{CmdKind::BankSetConcurrency, -1, -1, 0.0});
     }
     {
-        static const wchar_t* const kL[] = {L"LOW", L"NORMAL", L"HIGH", L"REALTIME"};
-        static const DropdownOption kOpts[] = {{L"Low", 0.0}, {L"Normal", 1.0}, {L"High", 2.0}, {L"Realtime", 3.0}};
+        static const wchar_t* const kL[] = {L"Low", L"Normal", L"High", L"Highest"};
+        static const DropdownOption kOpts[] = {{L"Low", 0.0}, {L"Normal", 1.0}, {L"High", 2.0}, {L"Highest", 3.0}};
         ChoiceSpec s{};
         s.labels = kL;
         s.count = 4;
@@ -93,50 +99,40 @@ void RenderProfileMode(Flow& f, const GraphDocument* doc) {
         ChoiceRow(f, L"Priority", s, Cmd{CmdKind::BankSetPriority, -1, -1, 0.0});
     }
 
-    // ---- Auto-activate ----
-    Section(f, L"AUTO-ACTIVATE");
-    ToggleRow(f, L"Activate when an app is focused", bank.autoSwitch, Cmd{CmdKind::BankToggleAutoSwitch, -1, -1, 0.0});
-    if (bank.autoSwitch) {
-        const RowArea a = Row(f, L"App");
-        if (a.visible) {
-            TextField(ctx, a.ctl, Widen(bank.autoSwitchExe), L"game.exe", Cmd{CmdKind::BankSetAutoSwitchExe, -1, -1, 0.0});
+    // ---- Layers (most people never need them: closed by default) ----
+    f.Space(10.0f);
+    {
+        const D2D1_RECT_F r = f.Take(30.0f, 2.0f);
+        if (f.Visible(r)) {
+            Divider(ctx, D2D1::RectF(f.left - kSidePad, r.top, f.right + kSidePad, r.top + 1.0f));
+            const D2D1_RECT_F head = D2D1::RectF(r.left, r.top + 4.0f, r.right, r.bottom);
+            const Cmd cmd{CmdKind::InspectorSectionToggle};
+            const uint32_t ink = ctx.frame.IsHovered(cmd) ? pal.inkPrimary : pal.inkSecondary;
+            ctx.canvas.TextEx(L"Layers", GpuCanvas::UiFont::Header, head, pal.inkPrimary);
+            const float cy = (head.top + head.bottom) * 0.5f;
+            DrawIcon(ctx.canvas, Shared().layersOpen ? Icon::ChevronDown : Icon::ChevronRight,
+                     D2D1::RectF(head.right - 12.0f, cy - 5.0f, head.right - 2.0f, cy + 5.0f), ink);
+            ctx.hits.PushClick(head, cmd, HitCursor::Hand, L"Layers let the same trigger do different things.\nSwitch between them with a Switch layer node.");
         }
     }
-
-    // ---- Graph stats ----
-    Section(f, L"GRAPH");
-    size_t nodes = 0;
-    size_t links = 0;
-    size_t triggers = 0;
-    size_t untrusted = 0;
-    if (doc != nullptr) {
-        nodes = doc->Data().nodes.size();
-        links = doc->Data().links.size();
-        for (const GraphNode& n : doc->Data().nodes) {
-            if ((Describe(n.kind).flags & kNodeIsTrigger) != 0U) {
-                ++triggers;
+    if (Shared().layersOpen) {
+        for (int i = 0; i < static_cast<int>(kLayerCount); ++i) {
+            wchar_t label[16];
+            std::swprintf(label, 16, L"Layer %d", i);
+            const RowArea a = Row(f, label);
+            if (a.visible) {
+                TextField(ctx, a.ctl, Widen(bank.layerNames[static_cast<size_t>(i)]), L"Layer name",
+                          Cmd{CmdKind::BankSetLayerName, i, -1, 0.0});
             }
-            if (n.untrusted) {
-                ++untrusted;
+        }
+        {
+            static const wchar_t* const kL[] = {L"0", L"1", L"2", L"3"};
+            static const double kV[] = {0.0, 1.0, 2.0, 3.0};
+            const RowArea a = Row(f, L"Start on layer");
+            if (a.visible) {
+                Segmented(ctx, a.ctl, kL, kV, 4, static_cast<double>(bank.startLayer), Cmd{CmdKind::BankSetStartLayer, -1, -1, 0.0});
             }
         }
-    }
-    const GraphCompileResult* cr = ctx.frame.compile;
-    const size_t flows = cr != nullptr ? static_cast<size_t>(cr->flowCount) : triggers;
-    ValueRow(f, L"Nodes", Thousands(static_cast<double>(nodes), 0));
-    ValueRow(f, L"Links", Thousands(static_cast<double>(links), 0));
-    ValueRow(f, L"Flows", Thousands(static_cast<double>(flows), 0));
-    if (cr != nullptr && !cr->diagnostics.empty()) {
-        size_t warn = 0;
-        for (const GraphDiagnostic& d : cr->diagnostics) {
-            warn += d.severity != DiagSeverity::Info ? 1U : 0U;
-        }
-        if (warn > 0) {
-            ValueRow(f, L"Warnings", Thousands(static_cast<double>(warn), 0));
-        }
-    }
-    if (untrusted > 0) {
-        ValueRow(f, L"Untrusted", Thousands(static_cast<double>(untrusted), 0));
     }
 
     f.Space(14.0f);
@@ -149,20 +145,20 @@ void RenderProfileMode(Flow& f, const GraphDocument* doc) {
     {
         const D2D1_RECT_F b = f.Take(kRowH);
         if (f.Visible(b)) {
-            Button(ctx, CenterCtl(b), L"RESET TO STARTER", Cmd{CmdKind::BankResetStarter, -1, -1, 0.0}, ButtonStyle::Outline,
+            Button(ctx, CenterCtl(b), L"Start over with the example", Cmd{CmdKind::BankResetStarter, -1, -1, 0.0}, ButtonStyle::Outline,
                    false, Icon::Undo);
         }
     }
     {
         const D2D1_RECT_F b = f.Take(kRowH);
         if (f.Visible(b)) {
-            Button(ctx, CenterCtl(b), L"CLEAR GRAPH", Cmd{CmdKind::BankClearGraph, -1, -1, 0.0}, ButtonStyle::Hazard, false,
+            Button(ctx, CenterCtl(b), L"Remove all nodes", Cmd{CmdKind::BankClearGraph, -1, -1, 0.0}, ButtonStyle::Hazard, false,
                    Icon::Trash);
         }
     }
     const D2D1_RECT_F hint = f.Take(16.0f, 0.0f);
     if (f.Visible(hint)) {
-        ctx.canvas.TextEx(L"Both can be undone with Ctrl+Z.", GpuCanvas::UiFont::MonoSmall, hint, pal.inkMuted);
+        ctx.canvas.TextEx(L"You can undo both with Ctrl + Z.", GpuCanvas::UiFont::Small, hint, pal.inkMuted);
     }
 }
 
@@ -186,20 +182,33 @@ std::string Clean(const std::wstring& w, size_t maxChars) {
     return Narrow(s);
 }
 
-void ReplaceWithStarter(GraphDocument& doc, size_t bankIndex) {
-    const GraphData starter = MakeStarterGraph(bankIndex);
+/// Adds every node and link of `starter` as one undo step; `replace` removes the current ones first.
+void AddGraph(GraphDocument& doc, const GraphData& starter, bool replace) {
     doc.BeginGroup();
+    float dx = 0.0f;
+    float dy = 0.0f;
     std::vector<NodeId> all;
     all.reserve(doc.Data().nodes.size());
     for (const GraphNode& n : doc.Data().nodes) {
         all.push_back(n.id);
     }
-    if (!all.empty()) {
-        doc.DeleteNodes(all);
+    if (replace) {
+        if (!all.empty()) {
+            doc.DeleteNodes(all);
+        }
+    } else if (!all.empty()) {
+        // Below everything that is already there, aligned with its left edge.
+        dx = doc.Data().nodes.front().x;
+        dy = doc.Data().nodes.front().y;
+        for (const GraphNode& n : doc.Data().nodes) {
+            dx = std::min(dx, n.x);
+            dy = std::max(dy, n.y + NodeCardHeight(n));
+        }
+        dy += 60.0f;
     }
     std::unordered_map<NodeId, NodeId> remap;
     for (const GraphNode& src : starter.nodes) {
-        const NodeId nid = doc.AddNode(src.kind, src.x, src.y);
+        const NodeId nid = doc.AddNode(src.kind, src.x + dx, src.y + dy);
         if (nid == kInvalidNode) {
             continue;
         }
@@ -306,14 +315,23 @@ bool HandleBankCmd(EditorServices& svc, const Cmd& cmd, const std::wstring* text
         }
         doc.EndGroup();
         svc.SelectNone();
-        svc.Toast(L"Graph cleared. Press Ctrl+Z to undo.");
+        svc.Toast(L"All nodes removed. Ctrl + Z brings them back.");
+        return true;
+    }
+    case CmdKind::InspectorSectionToggle:
+        Shared().layersOpen = !Shared().layersOpen;
+        return true;
+    case CmdKind::LoadTemplate: {
+        AddGraph(doc, MakeTemplateGraph(static_cast<size_t>(std::max(0, cmd.a))), false);
+        svc.SelectNone();
+        svc.Toast(L"Flow added. Press Run to try it.");
         return true;
     }
     case CmdKind::BankResetStarter: {
         const int bank = std::clamp(Shared().bankIndex, 0, static_cast<int>(kBankCount) - 1);
-        ReplaceWithStarter(doc, static_cast<size_t>(bank));
+        AddGraph(doc, MakeStarterGraph(static_cast<size_t>(bank)), true);
         svc.SelectNone();
-        svc.Toast(L"Starter graph restored. Press Ctrl+Z to undo.");
+        svc.Toast(L"Back to the example. Ctrl + Z undoes it.");
         return true;
     }
     default:

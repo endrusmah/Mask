@@ -1,8 +1,8 @@
 // Human-readable node titles, card summaries and parameter value text.
-// Plain English, uppercase on cards, no engineering jargon.
+// Plain English in sentence case, no engineering jargon.
 //
-// Card title = "<PREFIX>: <WHAT>" ("TRIGGER: MOUSE X1", "BRANCH: IF KEY HELD", "ACTION: CLICK LMB");
-// card summary = one short readout ("128 TIMES", "18.0 ms", "L-SHIFT"). Units stay lowercase.
+// Card title = what the node does ("Mouse X1", "If key held", "Left click"); the category is shown
+// by the card's icon, never spelled out. Card summary = one short readout ("128 times", "18.0 ms").
 
 #include "graph/node_catalog.hpp"
 
@@ -15,9 +15,9 @@
 namespace mask::graph {
 namespace {
 
-std::wstring Upper(std::wstring s) {
+std::wstring Lower(std::wstring s) {
     for (wchar_t& c : s) {
-        c = static_cast<wchar_t>(std::towupper(c));
+        c = static_cast<wchar_t>(std::towlower(c));
     }
     return s;
 }
@@ -152,7 +152,7 @@ std::wstring Jitter(const GraphNode& n, uint16_t idx) {
 
 std::wstring KeyOrTrigger(const GraphNode& n, uint16_t idx) {
     const double vk = ParamNum(n, idx);
-    return vk <= 0.0 ? std::wstring(L"TRIGGER KEY") : KeyDisplayName(static_cast<uint16_t>(vk));
+    return vk <= 0.0 ? std::wstring(L"Trigger key") : KeyDisplayName(static_cast<uint16_t>(vk));
 }
 
 std::wstring ColorReadout(const GraphNode& n, uint16_t color, uint16_t tolerance) {
@@ -176,72 +176,72 @@ std::wstring Units(double v, const wchar_t* unit, const wchar_t* fmt) {
 
 std::wstring KeyDisplayName(uint16_t vk) {
     switch (vk) {
-    case 0x00: return L"NONE";
-    case 0x01: return L"LMB";
-    case 0x02: return L"RMB";
-    case 0x03: return L"BREAK";
-    case 0x04: return L"MMB";
-    case 0x05: return L"MOUSE X1";
-    case 0x06: return L"MOUSE X2";
-    case 0x08: return L"BACKSPACE";
-    case 0x09: return L"TAB";
-    case 0x0C: return L"CLEAR";
-    case 0x0D: return L"ENTER";
-    case 0x10: return L"SHIFT";
-    case 0x11: return L"CTRL";
-    case 0x12: return L"ALT";
-    case 0x13: return L"PAUSE";
-    case 0x14: return L"CAPS LOCK";
-    case 0x1B: return L"ESC";
-    case 0x20: return L"SPACE";
-    case 0x21: return L"PAGE UP";
-    case 0x22: return L"PAGE DOWN";
-    case 0x23: return L"END";
-    case 0x24: return L"HOME";
-    case 0x25: return L"LEFT";
-    case 0x26: return L"UP";
-    case 0x27: return L"RIGHT";
-    case 0x28: return L"DOWN";
-    case 0x2C: return L"PRINT SCREEN";
-    case 0x2D: return L"INSERT";
-    case 0x2E: return L"DELETE";
-    case 0x2F: return L"HELP";
-    case 0x5B: return L"L-WIN";
-    case 0x5C: return L"R-WIN";
-    case 0x5D: return L"MENU";
-    case 0x5F: return L"SLEEP";
-    case 0x6A: return L"NUM *";
-    case 0x6B: return L"NUM +";
-    case 0x6C: return L"NUM ENTER";
-    case 0x6D: return L"NUM -";
-    case 0x6E: return L"NUM .";
-    case 0x6F: return L"NUM /";
-    case 0x90: return L"NUM LOCK";
-    case 0x91: return L"SCROLL LOCK";
-    case 0xA0: return L"L-SHIFT";
-    case 0xA1: return L"R-SHIFT";
-    case 0xA2: return L"L-CTRL";
-    case 0xA3: return L"R-CTRL";
-    case 0xA4: return L"L-ALT";
-    case 0xA5: return L"R-ALT";
-    case 0xA6: return L"BROWSER BACK";
-    case 0xA7: return L"BROWSER FORWARD";
-    case 0xA8: return L"BROWSER REFRESH";
-    case 0xA9: return L"BROWSER STOP";
-    case 0xAA: return L"BROWSER SEARCH";
-    case 0xAB: return L"BROWSER FAVORITES";
-    case 0xAC: return L"BROWSER HOME";
-    case 0xAD: return L"MUTE";
-    case 0xAE: return L"VOLUME DOWN";
-    case 0xAF: return L"VOLUME UP";
-    case 0xB0: return L"NEXT TRACK";
-    case 0xB1: return L"PREVIOUS TRACK";
-    case 0xB2: return L"STOP MEDIA";
-    case 0xB3: return L"PLAY / PAUSE";
-    case 0xB4: return L"MAIL";
-    case 0xB5: return L"MEDIA SELECT";
-    case 0xB6: return L"APP 1";
-    case 0xB7: return L"APP 2";
+    case 0x00: return L"None";
+    case 0x01: return L"Left mouse";
+    case 0x02: return L"Right mouse";
+    case 0x03: return L"Break";
+    case 0x04: return L"Middle mouse";
+    case 0x05: return L"Mouse X1";
+    case 0x06: return L"Mouse X2";
+    case 0x08: return L"Backspace";
+    case 0x09: return L"Tab";
+    case 0x0C: return L"Clear";
+    case 0x0D: return L"Enter";
+    case 0x10: return L"Shift";
+    case 0x11: return L"Ctrl";
+    case 0x12: return L"Alt";
+    case 0x13: return L"Pause";
+    case 0x14: return L"Caps Lock";
+    case 0x1B: return L"Esc";
+    case 0x20: return L"Space";
+    case 0x21: return L"Page Up";
+    case 0x22: return L"Page Down";
+    case 0x23: return L"End";
+    case 0x24: return L"Home";
+    case 0x25: return L"Left";
+    case 0x26: return L"Up";
+    case 0x27: return L"Right";
+    case 0x28: return L"Down";
+    case 0x2C: return L"Print Screen";
+    case 0x2D: return L"Insert";
+    case 0x2E: return L"Delete";
+    case 0x2F: return L"Help";
+    case 0x5B: return L"Left Win";
+    case 0x5C: return L"Right Win";
+    case 0x5D: return L"Menu";
+    case 0x5F: return L"Sleep";
+    case 0x6A: return L"Num *";
+    case 0x6B: return L"Num +";
+    case 0x6C: return L"Num Enter";
+    case 0x6D: return L"Num -";
+    case 0x6E: return L"Num .";
+    case 0x6F: return L"Num /";
+    case 0x90: return L"Num Lock";
+    case 0x91: return L"Scroll Lock";
+    case 0xA0: return L"Left Shift";
+    case 0xA1: return L"Right Shift";
+    case 0xA2: return L"Left Ctrl";
+    case 0xA3: return L"Right Ctrl";
+    case 0xA4: return L"Left Alt";
+    case 0xA5: return L"Right Alt";
+    case 0xA6: return L"Browser Back";
+    case 0xA7: return L"Browser Forward";
+    case 0xA8: return L"Browser Refresh";
+    case 0xA9: return L"Browser Stop";
+    case 0xAA: return L"Browser Search";
+    case 0xAB: return L"Browser Favorites";
+    case 0xAC: return L"Browser Home";
+    case 0xAD: return L"Mute";
+    case 0xAE: return L"Volume Down";
+    case 0xAF: return L"Volume Up";
+    case 0xB0: return L"Next Track";
+    case 0xB1: return L"Previous Track";
+    case 0xB2: return L"Stop Media";
+    case 0xB3: return L"Play / Pause";
+    case 0xB4: return L"Mail";
+    case 0xB5: return L"Media Select";
+    case 0xB6: return L"App 1";
+    case 0xB7: return L"App 2";
     case 0xBA: return L";";
     case 0xBB: return L"=";
     case 0xBC: return L",";
@@ -267,10 +267,10 @@ std::wstring KeyDisplayName(uint16_t vk) {
         return buf;
     }
     if (vk >= 0x60 && vk <= 0x69) {
-        std::swprintf(buf, 24, L"NUM %u", static_cast<unsigned>(vk - 0x60));
+        std::swprintf(buf, 24, L"Num %u", static_cast<unsigned>(vk - 0x60));
         return buf;
     }
-    std::swprintf(buf, 24, L"KEY %u", static_cast<unsigned>(vk));
+    std::swprintf(buf, 24, L"Key %u", static_cast<unsigned>(vk));
     return buf;
 }
 
@@ -326,155 +326,131 @@ std::wstring FormatParamValue(const NodeDesc& desc, uint16_t idx, const ParamVal
 
 std::wstring NodeTitle(const GraphNode& n) {
     const NodeDesc& d = Describe(n.kind);
-    std::wstring t = d.titlePrefix;
-    t += L": ";
     switch (n.kind) {
     case NodeKind::MouseTrigger:
-        t += L"MOUSE " + Upper(Param(n, p::MouseTrigger::Button));
-        break;
+        return KeyDisplayName(static_cast<uint16_t>(ParamNum(n, p::MouseTrigger::Button))) +
+               (ParamNum(n, p::MouseTrigger::Button) < 5.0 ? L" button" : L"");
     case NodeKind::KeyTrigger:
-        t += L"KEY " + Param(n, p::KeyTrigger::Key);
-        break;
+        return Param(n, p::KeyTrigger::Key) + L" key";
     case NodeKind::ColorMatch:
-        t += Opt(n, p::ColorMatch::Detect) == static_cast<int>(DetectOpt::ColorChanged) ? L"COLOR CHANGE" : L"COLOR MATCH";
-        break;
+        return Opt(n, p::ColorMatch::Detect) == static_cast<int>(DetectOpt::ColorChanged) ? L"Color changes" : L"Color appears";
     case NodeKind::TimerInterval:
-        t += L"TIMER";
-        break;
+        return L"Timer";
     case NodeKind::InputIntercept:
-        t += Param(n, p::InputIntercept::Key);
-        break;
+        return L"Catch " + Param(n, p::InputIntercept::Key);
     case NodeKind::AudioLevel:
-        t += L"SOUND LEVEL";
-        break;
+        return L"Sound level";
 
-    case NodeKind::IfElse:
-        t += L"IF ";
-        if (ParamNum(n, p::IfElse::Negate) != 0.0) {
-            t += L"NOT ";
+    case NodeKind::IfElse: {
+        std::wstring check = Param(n, p::IfElse::Check);
+        if (!check.empty()) {
+            check[0] = static_cast<wchar_t>(std::towlower(check[0]));
         }
-        t += Upper(Param(n, p::IfElse::Check));
-        break;
+        return (ParamNum(n, p::IfElse::Negate) != 0.0 ? L"If not: " : L"If ") + check;
+    }
     case NodeKind::WhileHeld:
-        t += L"WHILE HELD";
-        break;
+        return L"While held";
     case NodeKind::LoopCount:
-        t += L"REPEAT";
-        break;
+        return L"Repeat";
     case NodeKind::StateGate:
         switch (static_cast<GateOpOpt>(Opt(n, p::StateGate::Op))) {
-        case GateOpOpt::Toggle:    t += L"TOGGLE GATE"; break;
-        case GateOpOpt::SetOn:     t += L"GATE ON"; break;
-        case GateOpOpt::SetOff:    t += L"GATE OFF"; break;
-        case GateOpOpt::PassIfOn:  t += L"IF GATE ON"; break;
-        case GateOpOpt::PassIfOff: t += L"IF GATE OFF"; break;
-        default:                   t += L"GATE"; break;
+        case GateOpOpt::Toggle:    return L"Toggle switch";
+        case GateOpOpt::SetOn:     return L"Turn switch on";
+        case GateOpOpt::SetOff:    return L"Turn switch off";
+        case GateOpOpt::PassIfOn:  return L"If switch is on";
+        case GateOpOpt::PassIfOff: return L"If switch is off";
         }
-        break;
+        return L"Switch";
     case NodeKind::RandomChance:
-        t += L"RANDOM";
-        break;
+        return L"Random chance";
     case NodeKind::Cooldown:
-        t += L"ONCE PER";
-        break;
+        return L"Cooldown";
 
     case NodeKind::MouseClick: {
-        const auto action = static_cast<ClickActionOpt>(Opt(n, p::MouseClick::Action));
-        const wchar_t* verb = action == ClickActionOpt::Press     ? L"PRESS "
-                            : action == ClickActionOpt::Release   ? L"RELEASE "
-                            : action == ClickActionOpt::Double    ? L"DOUBLE CLICK "
-                                                                  : L"CLICK ";
-        t += verb + Param(n, p::MouseClick::Button);
-        break;
+        const std::wstring button = Lower(Param(n, p::MouseClick::Button));
+        switch (static_cast<ClickActionOpt>(Opt(n, p::MouseClick::Action))) {
+        case ClickActionOpt::Press:   return L"Press " + button + L" button";
+        case ClickActionOpt::Release: return L"Release " + button + L" button";
+        case ClickActionOpt::Double:  return L"Double " + button + L" click";
+        default: break;
+        }
+        std::wstring t = Param(n, p::MouseClick::Button) + L" click";
+        return t;
     }
     case NodeKind::Keystroke: {
         const auto mode = static_cast<KeyModeOpt>(Opt(n, p::Keystroke::Mode));
-        const wchar_t* verb = mode == KeyModeOpt::Press   ? L"PRESS "
-                            : mode == KeyModeOpt::Release ? L"RELEASE "
-                            : mode == KeyModeOpt::Tap     ? L"TAP "
-                                                          : L"HOLD ";
-        t += verb + Param(n, p::Keystroke::Key);
-        break;
+        const wchar_t* verb = mode == KeyModeOpt::Press   ? L"Press "
+                            : mode == KeyModeOpt::Release ? L"Release "
+                            : mode == KeyModeOpt::Tap     ? L"Tap "
+                                                          : L"Hold ";
+        return verb + Param(n, p::Keystroke::Key);
     }
     case NodeKind::MouseMove:
-        t += Opt(n, p::MouseMove::Mode) == static_cast<int>(MoveModeOpt::Absolute) ? L"MOVE MOUSE TO" : L"MOVE MOUSE";
-        break;
+        return Opt(n, p::MouseMove::Mode) == static_cast<int>(MoveModeOpt::Absolute) ? L"Move mouse to" : L"Move mouse by";
     case NodeKind::MouseScroll:
-        t += L"SCROLL " + Upper(Param(n, p::MouseScroll::Direction));
-        break;
+        return L"Scroll " + Lower(Param(n, p::MouseScroll::Direction));
     case NodeKind::Delay:
-        t += L"DELAY";
-        break;
+        return L"Wait";
     case NodeKind::WaitForColor:
-        t += L"FOR COLOR";
-        break;
+        return L"Wait for color";
     case NodeKind::WarpToMonitor:
-        t += L"WARP TO " + Upper(Param(n, p::WarpToMonitor::Monitor));
-        break;
+        return L"Jump to " + Param(n, p::WarpToMonitor::Monitor);
     case NodeKind::LaunchApp:
-        t += L"LAUNCH APP";
-        break;
+        return L"Launch app";
     case NodeKind::RunCommand:
-        t += L"RUN COMMAND";
-        break;
+        return L"Run command";
 
     case NodeKind::SwitchLayer:
-        t += L"LAYER " + Param(n, p::SwitchLayer::Layer);
-        break;
+        return L"Switch to layer " + Num(ParamNum(n, p::SwitchLayer::Layer));
     case NodeKind::ToggleFlow:
         switch (static_cast<FlowOpOpt>(Opt(n, p::ToggleFlow::Op))) {
-        case FlowOpOpt::Enable:  t += L"ENABLE FLOW"; break;
-        case FlowOpOpt::Disable: t += L"DISABLE FLOW"; break;
-        default:                 t += L"TOGGLE FLOW"; break;
+        case FlowOpOpt::Enable:  return L"Enable flow";
+        case FlowOpOpt::Disable: return L"Disable flow";
+        default:                 return L"Toggle flow";
         }
-        break;
     case NodeKind::StopHalt:
         switch (static_cast<StopScopeOpt>(Opt(n, p::StopHalt::Scope))) {
-        case StopScopeOpt::EntireFlow: t += L"STOP FLOW"; break;
-        case StopScopeOpt::AllFlows:   t += L"STOP ALL"; break;
-        default:                       t += L"STOP BRANCH"; break;
+        case StopScopeOpt::EntireFlow: return L"Stop this flow";
+        case StopScopeOpt::AllFlows:   return L"Stop everything";
+        default:                       return L"Stop this branch";
         }
-        break;
-    default:
-        t += Upper(d.paletteName);
-        break;
     }
-    return t;
+    return d.paletteName;
 }
 
 std::wstring NodeSummary(const GraphNode& n) {
     switch (n.kind) {
     case NodeKind::MouseTrigger: {
-        std::wstring s = Upper(Param(n, p::MouseTrigger::Mode));
+        std::wstring s = Param(n, p::MouseTrigger::Mode);
         if (ParamNum(n, p::MouseTrigger::Suppress) != 0.0) {
-            s += L" \u00B7 BLOCKED";
+            s += L" \u00B7 input blocked";
         }
         return s;
     }
     case NodeKind::KeyTrigger: {
-        std::wstring s = Upper(Param(n, p::KeyTrigger::Mode));
+        std::wstring s = Param(n, p::KeyTrigger::Mode);
         if (ParamNum(n, p::KeyTrigger::Suppress) != 0.0) {
-            s += L" \u00B7 BLOCKED";
+            s += L" \u00B7 input blocked";
         }
         return s;
     }
     case NodeKind::ColorMatch:
         return ColorReadout(n, p::ColorMatch::TargetColor, p::ColorMatch::Tolerance);
     case NodeKind::TimerInterval:
-        return L"EVERY " + Param(n, p::TimerInterval::IntervalMs);
+        return L"Every " + Param(n, p::TimerInterval::IntervalMs);
     case NodeKind::InputIntercept:
-        return (ParamNum(n, p::InputIntercept::Suppress) != 0.0 ? std::wstring(L"BLOCK") : std::wstring(L"PASS"))
-               + L" ON " + Param(n, p::InputIntercept::Layer);
+        return (ParamNum(n, p::InputIntercept::Suppress) != 0.0 ? std::wstring(L"Blocked") : std::wstring(L"Passed on"))
+               + L" \u00B7 layer " + Num(ParamNum(n, p::InputIntercept::Layer));
     case NodeKind::AudioLevel:
-        return L"LOUDER THAN " + Param(n, p::AudioLevel::ThresholdDb);
+        return L"Louder than " + Param(n, p::AudioLevel::ThresholdDb);
 
     case NodeKind::IfElse:
         switch (static_cast<IfCheckOpt>(Opt(n, p::IfElse::Check))) {
         case IfCheckOpt::KeyHeld:      return KeyOrTrigger(n, p::IfElse::Key);
         case IfCheckOpt::ColorMatches: return ColorReadout(n, p::IfElse::TargetColor, p::IfElse::Tolerance);
         case IfCheckOpt::LayerIs:      return Param(n, p::IfElse::Layer);
-        case IfCheckOpt::StateGateIs:  return Upper(Param(n, p::IfElse::GateName));
-        case IfCheckOpt::FlowActive:   return L"FLOW " + Param(n, p::IfElse::FlowRef);
+        case IfCheckOpt::StateGateIs:  return Param(n, p::IfElse::GateName);
+        case IfCheckOpt::FlowActive:   return L"Flow " + Param(n, p::IfElse::FlowRef);
         case IfCheckOpt::RandomChance: return Param(n, p::IfElse::Chance);
         }
         return {};
@@ -482,11 +458,11 @@ std::wstring NodeSummary(const GraphNode& n) {
         return KeyOrTrigger(n, p::WhileHeld::Key);
     case NodeKind::LoopCount:
         if (ParamNum(n, p::LoopCount::Infinite) != 0.0) {
-            return L"FOREVER";
+            return L"Forever";
         }
-        return Count(ParamNum(n, p::LoopCount::Times), L"ONCE", L"TIMES");
+        return Count(ParamNum(n, p::LoopCount::Times), L"Once", L"times");
     case NodeKind::StateGate:
-        return Upper(Param(n, p::StateGate::Name));
+        return Param(n, p::StateGate::Name);
     case NodeKind::RandomChance:
         return Param(n, p::RandomChance::Percent);
     case NodeKind::Cooldown:
@@ -499,9 +475,9 @@ std::wstring NodeSummary(const GraphNode& n) {
         }
         const double times = ParamNum(n, p::MouseClick::Times);
         if (times <= 0.0) {
-            return L"UNTIL RELEASED";
+            return L"Until released";
         }
-        return Count(times, L"ONCE", L"TIMES");
+        return Count(times, L"Once", L"times");
     }
     case NodeKind::Keystroke: {
         const auto mode = static_cast<KeyModeOpt>(Opt(n, p::Keystroke::Mode));
@@ -509,14 +485,14 @@ std::wstring NodeSummary(const GraphNode& n) {
         case KeyModeOpt::Tap: {
             const double times = ParamNum(n, p::Keystroke::Times);
             if (times > 1.0) {
-                return Count(times, L"ONCE", L"TIMES") + L" \u00B7 " + Param(n, p::Keystroke::HoldMs);
+                return Count(times, L"Once", L"times") + L" \u00B7 " + Param(n, p::Keystroke::HoldMs);
             }
             return Param(n, p::Keystroke::HoldMs);
         }
         case KeyModeOpt::HoldFor:       return Param(n, p::Keystroke::HoldMs);
-        case KeyModeOpt::Press:         return L"KEY DOWN";
-        case KeyModeOpt::Release:       return L"KEY UP";
-        case KeyModeOpt::FollowTrigger: return L"WHILE TRIGGER HELD";
+        case KeyModeOpt::Press:         return L"Stays down";
+        case KeyModeOpt::Release:       return L"Lets go";
+        case KeyModeOpt::FollowTrigger: return L"While trigger is held";
         }
         return {};
     }
@@ -526,32 +502,32 @@ std::wstring NodeSummary(const GraphNode& n) {
         }
         return Signed(ParamNum(n, p::MouseMove::Dx)) + L", " + Signed(ParamNum(n, p::MouseMove::Dy)) + L" px";
     case NodeKind::MouseScroll:
-        return Count(ParamNum(n, p::MouseScroll::Ticks), L"1 TICK", L"TICKS");
+        return Count(ParamNum(n, p::MouseScroll::Ticks), L"1 tick", L"ticks");
     case NodeKind::Delay:
         return Param(n, p::Delay::Ms) + Jitter(n, p::Delay::Jitter);
     case NodeKind::WaitForColor:
         return ColorReadout(n, p::WaitForColor::TargetColor, p::WaitForColor::Tolerance) + L" \u00B7 " +
                Param(n, p::WaitForColor::TimeoutMs);
     case NodeKind::WarpToMonitor:
-        return Upper(Param(n, p::WarpToMonitor::Placement));
+        return Param(n, p::WarpToMonitor::Placement);
     case NodeKind::LaunchApp: {
         std::wstring path = Param(n, p::LaunchApp::Path);
         const size_t slash = path.find_last_of(L"\\/");
         if (slash != std::wstring::npos) {
             path = path.substr(slash + 1U); // File name reads best on a card
         }
-        return path.empty() ? std::wstring(L"NO PROGRAM SET") : path;
+        return path.empty() ? std::wstring(L"No program chosen") : path;
     }
     case NodeKind::RunCommand: {
         const std::wstring cmd = Param(n, p::RunCommand::Command);
-        return cmd.empty() ? std::wstring(L"NO COMMAND SET") : cmd;
+        return cmd.empty() ? std::wstring(L"No command set") : cmd;
     }
 
     case NodeKind::SwitchLayer:
-        return Upper(Param(n, p::SwitchLayer::Mode));
+        return Param(n, p::SwitchLayer::Mode);
     case NodeKind::ToggleFlow:
-        return ParamNum(n, p::ToggleFlow::Target) > 0.0 ? L"FLOW " + Param(n, p::ToggleFlow::Target)
-                                                         : std::wstring(L"NO FLOW SET");
+        return ParamNum(n, p::ToggleFlow::Target) > 0.0 ? L"Flow " + Param(n, p::ToggleFlow::Target)
+                                                         : std::wstring(L"No flow chosen");
     case NodeKind::StopHalt:
         return {};
     }

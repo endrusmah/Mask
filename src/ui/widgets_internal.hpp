@@ -33,23 +33,8 @@ namespace mask::ui::widgets_detail {
 }
 
 [[nodiscard]] inline bool IsSafetyKey(uint16_t vk) noexcept {
-    // Pause (F8), Pause/Break, and Escape (Panic chord anchor) carry a hazard indicator.
+    // Pause (F8), Pause/Break, and Escape (Panic chord anchor) carry a lock symbol.
     return vk == VK_F8 || vk == VK_PAUSE || vk == VK_ESCAPE;
-}
-
-[[nodiscard]] inline std::wstring ToUpperAscii(const wchar_t* text) {
-    std::wstring out;
-    if (text == nullptr) {
-        return out;
-    }
-    for (const wchar_t* p = text; *p != L'\0'; ++p) {
-        wchar_t ch = *p;
-        if (ch >= L'a' && ch <= L'z') {
-            ch = static_cast<wchar_t>(ch - (L'a' - L'A'));
-        }
-        out.push_back(ch);
-    }
-    return out;
 }
 
 inline void DrawCrispRectStroke(GpuCanvas& canvas, const D2D1_RECT_F& r, float radius,

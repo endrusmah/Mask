@@ -232,7 +232,11 @@ int App::RunGuiLoop(const LaunchOptions& opts) noexcept {
         if (model_.settings.minimizeToTray) {
             AddTrayIcon(hwnd);
         }
-        ShowWindow(hwnd, SW_SHOWNORMAL);
+        const bool devState = !opts.uiState.empty() && !opts.dataDir.empty();
+        if (devState) {
+            ApplyDevUiState(hwnd, opts.uiState);
+        }
+        ShowWindow(hwnd, devState ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
         UpdateWindow(hwnd);
         windowFocused_ = (GetForegroundWindow() == hwnd);
         UpdateUiTimerCadence(hwnd);
@@ -312,7 +316,7 @@ mask::ui::UiFrame App::BuildUiFrame(HWND hwnd, float nowSec, float dtSec) noexce
             f.bankNames[i] = w;
         } else {
             wchar_t buf[16]{};
-            swprintf_s(buf, L"Bank %02zu", i + 1U);
+            swprintf_s(buf, L"Profile %zu", i + 1U);
             f.bankNames[i] = buf;
         }
     }
@@ -339,7 +343,9 @@ mask::ui::UiFrame App::BuildUiFrame(HWND hwnd, float nowSec, float dtSec) noexce
     f.telemetry         = &sharedState_.graphTelemetry;
     f.nowTsc            = timingEngine_.ReadTsc();
     f.tscFreq           = (std::max<uint64_t>)(1ULL, timingEngine_.GetTscFrequencyHz());
-    f.panicLabel        = L"L+R CTRL+ESC";
+    f.panicLabel        = L"Left Ctrl + Right Ctrl + Esc";
+    f.clicks            = clicks_;
+    f.keys              = keys_;
     f.pauseLabel        = mask::graph::KeyDisplayName(model_.settings.pauseHotkeyVk);
 
     if (!toastText_.empty() && toastStartTick_ != 0ULL) {
@@ -397,6 +403,7 @@ mask::ui::UiFrame App::BuildUiFrame(HWND hwnd, float nowSec, float dtSec) noexce
     f.diagnosticsExpanded = diagnosticsExpanded_;
     f.diagnosticsText     = diagnosticsText_;
     f.inspectorScroll     = inspectorScroll_;
+    f.settingsScroll      = settingsScroll_;
 
     f.timeSec   = nowSec;
     f.dtSec     = dtSec;
@@ -411,17 +418,33 @@ mask::ui::UiFrame App::BuildUiFrame(HWND hwnd, float nowSec, float dtSec) noexce
     return f;
 }
 
+void App::RefreshDeliveryCounts() noexcept {
+    const auto copy = [](const mask::core::LaneDelivery& d) {
+        return mask::ui::DeliveryLane{d.sent, d.confirmable, d.confirmed, d.lost, d.rejected, d.confirmationAvailable};
+    };
+    const mask::core::DeliveryStats stats = mask::hid::NativeHidTransport::Instance().QueryDeliveryStats();
+    clicks_ = copy(stats.mouse);
+    keys_ = copy(stats.keyboard);
+}
+
 void App::RenderFrame(HWND hwnd) noexcept {
     if (hwnd == nullptr || hiddenToTray_ || IsIconic(hwnd)) {
         return;
     }
+    if (canvas_.IsOccluded()) {
+        occludedSkip_ = true; // Nothing of the window is visible; OnUiTimer repaints once it is
+        return;
+    }
+    RefreshDeliveryCounts();
     RECT cli{};
     if (!GetClientRect(hwnd, &cli)) {
         return;
     }
     const UINT pxW = static_cast<UINT>((std::max)(1L, cli.right - cli.left));
     const UINT pxH = static_cast<UINT>((std::max)(1L, cli.bottom - cli.top));
-    const float dpi = static_cast<float>((std::max)(96U, static_cast<UINT>(GetDpiForWindow(hwnd))));
+    const float dpi = (devDpi_ > 0.0f)
+        ? devDpi_
+        : static_cast<float>((std::max)(96U, static_cast<UINT>(GetDpiForWindow(hwnd))));
 
     const double nowAbs = QueryClockSec();
     const float nowSec = static_cast<float>(nowAbs - frameStartSec_);
@@ -436,7 +459,8 @@ void App::RenderFrame(HWND hwnd) noexcept {
 
     const mask::ui::ThemeMode theme = ActiveTheme(model_.settings);
     const mask::ui::MonoPalette& pal = mask::ui::Palette(theme);
-    const mask::ui::MotionQuality mq = ActiveMotionQuality(model_.settings);
+    // Without focus no animation frames follow, so changes jump straight to their end state.
+    const mask::ui::MotionQuality mq = windowFocused_ ? ActiveMotionQuality(model_.settings) : mask::ui::MotionQuality::Off;
 
     if (!canvas_.BeginFrameMono(hwnd, pxW, pxH, dpi, pal.canvasBg)) {
         return;
@@ -446,8 +470,18 @@ void App::RenderFrame(HWND hwnd) noexcept {
     hits_.Clear();
 
     shellState_.zoomPct = static_cast<int>(std::lround(std::clamp(canvasState_.zoom, 0.25f, 2.5f) * 100.0f));
-    const mask::ui::UiFrame frame = BuildUiFrame(hwnd, nowSec, dtSec);
+    mask::ui::UiFrame frame = BuildUiFrame(hwnd, nowSec, dtSec);
+    ApplyDevLook(frame);
     lastLayout_ = mask::ui::ComputeShellLayout(frame, shellState_, motion_);
+    if (fitPending_) {
+        fitPending_ = false;
+        FitCanvasToView(canvasState_, ActiveDoc(), lastLayout_.canvasBody, false, {});
+        if (frame.timeSec < 1.0f) {
+            canvasState_.camX = canvasState_.targetCamX; // First frame: no fly-in
+            canvasState_.camY = canvasState_.targetCamY;
+            canvasState_.zoom = canvasState_.targetZoom;
+        }
+    }
 
     mask::ui::ViewCtx ctx{canvas_, frame, hits_, motion_, pal};
     mask::ui::RenderShellChrome(ctx, shellState_, lastLayout_);
@@ -525,6 +559,17 @@ void App::OnAnimTimer(HWND hwnd) noexcept {
 
 void App::OnUiTimer(HWND hwnd) noexcept {
     bool needsPaint = false;
+
+    if (occludedSkip_ && !canvas_.IsOccluded()) {
+        occludedSkip_ = false;
+        needsPaint = true;
+    }
+    if (runActive_ || clicks_.sent + keys_.sent > 0U) { // The delivery result keeps settling for a moment after a flow ends
+        const mask::ui::DeliveryLane clicks = clicks_;
+        const mask::ui::DeliveryLane keys = keys_;
+        RefreshDeliveryCounts();
+        needsPaint = needsPaint || clicks != clicks_ || keys != keys_;
+    }
 
     const bool pausedNow = sharedState_.automationPaused.load(std::memory_order_acquire);
     if (pausedNow != lastObservedPaused_) {

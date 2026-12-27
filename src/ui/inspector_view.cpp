@@ -4,39 +4,20 @@
 
 #include "inspector_internal.hpp"
 
-#include <cstdio>
-
 namespace mask::ui {
 
 using namespace mask::graph;
 
 std::wstring InspectorTitle(const UiFrame& frame) {
-    switch (frame.inspectorMode) {
-    case InspectorMode::Node: {
-        if (frame.selectedNodes.size() > 1) {
-            wchar_t buf[64];
-            std::swprintf(buf, 64, L"NODE CONFIGURATION // %zu NODES", frame.selectedNodes.size());
-            return buf;
-        }
-        if (!frame.selectedNodes.empty()) {
-            return L"NODE CONFIGURATION // #" + NodeDisplayId(frame.selectedNodes.front());
-        }
-        break;
+    if (frame.inspectorMode == InspectorMode::Node && !frame.selectedNodes.empty()) {
+        return frame.selectedNodes.size() > 1 ? std::to_wstring(frame.selectedNodes.size()) + L" nodes selected"
+                                              : std::wstring(L"Node settings");
     }
-    case InspectorMode::Link: {
-        const GraphLink* l = frame.doc != nullptr ? frame.doc->FindLink(frame.selectedLink) : nullptr;
-        if (l != nullptr) {
-            return L"CONNECTION // NODE #" + NodeDisplayId(l->fromNode) + L" -> #" + NodeDisplayId(l->toNode);
-        }
-        break;
+    if (frame.inspectorMode == InspectorMode::Link && frame.doc != nullptr &&
+        frame.doc->FindLink(frame.selectedLink) != nullptr) {
+        return L"Connection settings";
     }
-    case InspectorMode::Profile:
-    default:
-        break;
-    }
-    wchar_t buf[48];
-    std::swprintf(buf, 48, L"PROFILE // BANK %02d", frame.bankIndex + 1);
-    return buf;
+    return L"Profile settings";
 }
 
 float RenderInspectorBody(ViewCtx& ctx, const D2D1_RECT_F& rect) {
@@ -55,6 +36,7 @@ float RenderInspectorBody(ViewCtx& ctx, const D2D1_RECT_F& rect) {
         return 0.0f; // Collapsed / animating panel: nothing sensible fits
     }
 
+    ctx.hits.SetClip(&rect); // Half-scrolled controls must not take clicks meant for the header
     const GraphDocument* doc = fr.doc;
     bool drawn = false;
     if (doc != nullptr && fr.inspectorMode == InspectorMode::Node && !fr.selectedNodes.empty()) {
@@ -74,6 +56,7 @@ float RenderInspectorBody(ViewCtx& ctx, const D2D1_RECT_F& rect) {
     if (!drawn) {
         insp::RenderProfileMode(f, doc);
     }
+    ctx.hits.SetClip(nullptr);
     f.Space(insp::kSidePad);
     return f.y - top;
 }
@@ -112,6 +95,8 @@ bool HandleInspectorCmd(EditorServices& svc, const Cmd& cmd, const std::wstring*
     case CmdKind::BankSetAutoSwitchExe:
     case CmdKind::BankClearGraph:
     case CmdKind::BankResetStarter:
+    case CmdKind::LoadTemplate:
+    case CmdKind::InspectorSectionToggle:
         return insp::HandleBankCmd(svc, cmd, text);
     default:
         return false;

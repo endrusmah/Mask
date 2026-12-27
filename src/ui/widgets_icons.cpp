@@ -1,5 +1,5 @@
-// Crisp pixel-snapped 1px vector icons for all 35 Icon enum values.
-// Owner: UI-foundation specialist.
+// Icons: the Windows symbol font for common actions and node kinds, and pixel-snapped 1px vector
+// drawings for the few the font has no good match for.
 
 #include "widgets_internal.hpp"
 
@@ -8,8 +8,103 @@
 
 namespace mask::ui {
 
+namespace {
+
+/// Draws one symbol-font character with an em size equal to the smaller side of r.
+void DrawSymbol(GpuCanvas& canvas, wchar_t code, const D2D1_RECT_F& r, uint32_t rgb, float alpha) noexcept {
+    const float em = std::min(std::min(r.right - r.left, r.bottom - r.top), 48.0f);
+    if (em < 3.0f) {
+        return;
+    }
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float half = em * 0.75f; // Room for symbols that overhang the em box
+    const wchar_t text[2]{code, L'\0'};
+    const float prev = canvas.TextScale();
+    canvas.SetTextScale(em / 16.0f);
+    canvas.TextEx(text, GpuCanvas::UiFont::Glyph, D2D1::RectF(cx - half, cy - half, cx + half, cy + half), rgb,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+    canvas.SetTextScale(prev);
+}
+
+[[nodiscard]] wchar_t SymbolFor(Icon icon) noexcept {
+    switch (icon) {
+    case Icon::Gear:            return 0xE713;
+    case Icon::File:            return 0xE8A5;
+    case Icon::ChevronLeft:     return 0xE76B;
+    case Icon::ChevronRight:    return 0xE76C;
+    case Icon::ChevronDown:     return 0xE70D;
+    case Icon::ChevronUp:       return 0xE70E;
+    case Icon::Minimize:        return 0xE921;
+    case Icon::Maximize:        return 0xE922;
+    case Icon::Restore:         return 0xE923;
+    case Icon::Close:           return 0xE8BB;
+    case Icon::Search:          return 0xE721;
+    case Icon::Plus:            return 0xE710;
+    case Icon::Minus:           return 0xE738;
+    case Icon::Trash:           return 0xE74D;
+    case Icon::Duplicate:       return 0xE8C8;
+    case Icon::Undo:            return 0xE7A7;
+    case Icon::Redo:            return 0xE7A6;
+    case Icon::Fit:             return 0xE9A6;
+    case Icon::Zen:             return 0xE740;
+    case Icon::Eyedropper:      return 0xEF3C;
+    case Icon::Crosshair:       return 0xE81D;
+    case Icon::Play:            return 0xF5B0;
+    case Icon::Pause:           return 0xF8AE;
+    case Icon::Warning:         return 0xE7BA;
+    case Icon::Lock:            return 0xE72E;
+    case Icon::Folder:          return 0xE8B7;
+    case Icon::CategoryTrigger: return 0xE945;
+    case Icon::CategoryAction:  return 0xE8B0;
+    case Icon::CategorySystem:  return 0xE81E;
+    default:                    return 0;
+    }
+}
+
+[[nodiscard]] wchar_t SymbolFor(mask::graph::NodeKind kind) noexcept {
+    using K = mask::graph::NodeKind;
+    switch (kind) {
+    case K::MouseTrigger:   return 0xE962;
+    case K::KeyTrigger:     return 0xE765;
+    case K::ColorMatch:     return 0xE790;
+    case K::TimerInterval:  return 0xE916;
+    case K::InputIntercept: return 0xE71C;
+    case K::AudioLevel:     return 0xE767;
+    case K::IfElse:         return 0xE8D7;
+    case K::WhileHeld:      return 0xE7C9;
+    case K::LoopCount:      return 0xE8EE;
+    case K::StateGate:      return 0xE8AB;
+    case K::RandomChance:   return 0xE8B1;
+    case K::Cooldown:       return 0xE81C;
+    case K::MouseClick:     return 0xE8B0;
+    case K::Keystroke:      return 0xE92E;
+    case K::MouseMove:      return 0xE7C2;
+    case K::MouseScroll:    return 0xEC8F;
+    case K::Delay:          return 0xE823;
+    case K::WaitForColor:   return 0xEF3C;
+    case K::WarpToMonitor:  return 0xE7F4;
+    case K::LaunchApp:      return 0xE8A7;
+    case K::RunCommand:     return 0xE756;
+    case K::SwitchLayer:    return 0xE81E;
+    case K::ToggleFlow:     return 0xE7E8;
+    case K::StopHalt:       return 0xE71A;
+    default: return 0xE7E8;
+    }
+}
+
+} // namespace
+
+void DrawNodeGlyph(GpuCanvas& canvas, mask::graph::NodeKind kind, const D2D1_RECT_F& r, uint32_t rgb, float alpha) noexcept {
+    DrawSymbol(canvas, SymbolFor(kind), r, rgb, alpha);
+}
+
 void DrawIcon(GpuCanvas& canvas, Icon icon, const D2D1_RECT_F& r, uint32_t rgb, float alpha) noexcept {
     if (icon == Icon::None || r.right <= r.left || r.bottom <= r.top) {
+        return;
+    }
+    if (const wchar_t code = SymbolFor(icon); code != 0) {
+        DrawSymbol(canvas, code, r, rgb, alpha);
         return;
     }
     const float w = r.right - r.left;
@@ -41,148 +136,23 @@ void DrawIcon(GpuCanvas& canvas, Icon icon, const D2D1_RECT_F& r, uint32_t rgb, 
 
     switch (icon) {
     case Icon::None:
+    default:
         break;
 
-    case Icon::Gear: {
-        canvas.StrokeCircle(cx, cy, s * 0.42f, rgb, sw, alpha);
-        canvas.StrokeCircle(cx, cy, s * 0.72f, rgb, sw, alpha);
-        constexpr float kPi = 3.14159265f;
-        for (int i = 0; i < 8; ++i) {
-            const float ang = static_cast<float>(i) * (kPi * 0.25f);
-            const float dx = std::cos(ang);
-            const float dy = std::sin(ang);
-            ln(cx + dx * s * 0.70f, cy + dy * s * 0.70f,
-               cx + dx * s * 1.02f, cy + dy * s * 1.02f);
-        }
+    case Icon::EmergencyStop: {
+        // Octagon (stop sign) around a solid square
+        const float k = s * 0.42f;
+        const float o = s * 1.05f;
+        const float pts[18] = {cx - k, cy - o, cx + k, cy - o, cx + o, cy - k, cx + o, cy + k, cx + k, cy + o,
+                               cx - k, cy + o, cx - o, cy + k, cx - o, cy - k, cx - k, cy - o};
+        canvas.StrokeOrthoPath(pts, 9, 0.0f, rgb, 1.25f, alpha);
+        canvas.FillRoundRect(D2D1::RectF(cx - s * 0.36f, cy - s * 0.36f, cx + s * 0.36f, cy + s * 0.36f), 0.5f, rgb, alpha);
         break;
     }
-
-    case Icon::File: {
-        const float fl = cx - s * 0.68f;
-        const float fr = cx + s * 0.68f;
-        const float fold = s * 0.42f;
-        lnS(fl, T, fr - fold, T);
-        ln(fr - fold, T, fr, T + fold);
-        lnS(fr, T + fold, fr, B);
-        lnS(fr, B, fl, B);
-        lnS(fl, B, fl, T);
-        lnS(fr - fold, T, fr - fold, T + fold);
-        lnS(fr - fold, T + fold, fr, T + fold);
-        break;
-    }
-
-    case Icon::ChevronLeft:
-        ln(cx + s * 0.28f, cy - s * 0.56f, cx - s * 0.30f, cy);
-        ln(cx - s * 0.30f, cy, cx + s * 0.28f, cy + s * 0.56f);
-        break;
-
-    case Icon::ChevronRight:
-        ln(cx - s * 0.28f, cy - s * 0.56f, cx + s * 0.30f, cy);
-        ln(cx + s * 0.30f, cy, cx - s * 0.28f, cy + s * 0.56f);
-        break;
-
-    case Icon::ChevronDown:
-        ln(cx - s * 0.56f, cy - s * 0.26f, cx, cy + s * 0.30f);
-        ln(cx, cy + s * 0.30f, cx + s * 0.56f, cy - s * 0.26f);
-        break;
-
-    case Icon::ChevronUp:
-        ln(cx - s * 0.56f, cy + s * 0.26f, cx, cy - s * 0.30f);
-        ln(cx, cy - s * 0.30f, cx + s * 0.56f, cy + s * 0.26f);
-        break;
 
     case Icon::Sidebar: {
         rectS(L, T + s * 0.12f, R, B - s * 0.12f, 1.0f);
         lnS(L + s * 0.62f, T + s * 0.12f, L + s * 0.62f, B - s * 0.12f);
-        break;
-    }
-
-    case Icon::Minimize:
-        lnS(L + s * 0.15f, cy, R - s * 0.15f, cy);
-        break;
-
-    case Icon::Maximize:
-        rectS(L + s * 0.16f, T + s * 0.16f, R - s * 0.16f, B - s * 0.16f, 0.0f);
-        break;
-
-    case Icon::Restore: {
-        rectS(L + s * 0.10f, T + s * 0.34f, R - s * 0.34f, B - s * 0.10f, 0.0f);
-        lnS(L + s * 0.34f, T + s * 0.34f, L + s * 0.34f, T + s * 0.10f);
-        lnS(L + s * 0.34f, T + s * 0.10f, R - s * 0.10f, T + s * 0.10f);
-        lnS(R - s * 0.10f, T + s * 0.10f, R - s * 0.10f, B - s * 0.34f);
-        lnS(R - s * 0.10f, B - s * 0.34f, R - s * 0.34f, B - s * 0.34f);
-        break;
-    }
-
-    case Icon::Close:
-        ln(cx - s * 0.62f, cy - s * 0.62f, cx + s * 0.62f, cy + s * 0.62f);
-        ln(cx + s * 0.62f, cy - s * 0.62f, cx - s * 0.62f, cy + s * 0.62f);
-        break;
-
-    case Icon::Search: {
-        const float cr = s * 0.56f;
-        const float ccx = cx - s * 0.18f;
-        const float ccy = cy - s * 0.18f;
-        canvas.StrokeCircle(ccx, ccy, cr, rgb, sw, alpha);
-        ln(ccx + cr * 0.72f, ccy + cr * 0.72f, R, B);
-        break;
-    }
-
-    case Icon::Plus:
-        lnS(cx - s * 0.72f, cy, cx + s * 0.72f, cy);
-        lnS(cx, cy - s * 0.72f, cx, cy + s * 0.72f);
-        break;
-
-    case Icon::Trash: {
-        lnS(L + s * 0.14f, T + s * 0.28f, R - s * 0.14f, T + s * 0.28f);
-        lnS(cx - s * 0.28f, T + s * 0.08f, cx + s * 0.28f, T + s * 0.08f);
-        lnS(cx - s * 0.28f, T + s * 0.08f, cx - s * 0.28f, T + s * 0.28f);
-        lnS(cx + s * 0.28f, T + s * 0.08f, cx + s * 0.28f, T + s * 0.28f);
-        rectS(L + s * 0.28f, T + s * 0.28f, R - s * 0.28f, B, 0.0f);
-        lnS(cx - s * 0.20f, T + s * 0.58f, cx - s * 0.20f, B - s * 0.24f);
-        lnS(cx + s * 0.20f, T + s * 0.58f, cx + s * 0.20f, B - s * 0.24f);
-        break;
-    }
-
-    case Icon::Duplicate: {
-        // Front square + exposed top/right edges of back square (transparent on both themes).
-        rectS(L + s * 0.06f, T + s * 0.34f, R - s * 0.34f, B - s * 0.06f, 1.0f);
-        lnS(L + s * 0.34f, T + s * 0.34f, L + s * 0.34f, T + s * 0.06f);
-        lnS(L + s * 0.34f, T + s * 0.06f, R - s * 0.06f, T + s * 0.06f);
-        lnS(R - s * 0.06f, T + s * 0.06f, R - s * 0.06f, B - s * 0.34f);
-        lnS(R - s * 0.06f, B - s * 0.34f, R - s * 0.34f, B - s * 0.34f);
-        break;
-    }
-
-    case Icon::Undo: {
-        const float topY = cy - s * 0.32f;
-        const float botY = cy + s * 0.42f;
-        lnS(L + s * 0.16f, topY, R - s * 0.28f, topY);
-        ln(L + s * 0.16f, topY, L + s * 0.56f, topY - s * 0.38f);
-        ln(L + s * 0.16f, topY, L + s * 0.56f, topY + s * 0.38f);
-        lnS(R - s * 0.28f, topY, R - s * 0.28f, botY);
-        lnS(R - s * 0.28f, botY, cx - s * 0.18f, botY);
-        break;
-    }
-
-    case Icon::Redo: {
-        const float topY = cy - s * 0.32f;
-        const float botY = cy + s * 0.42f;
-        lnS(L + s * 0.28f, topY, R - s * 0.16f, topY);
-        ln(R - s * 0.16f, topY, R - s * 0.56f, topY - s * 0.38f);
-        ln(R - s * 0.16f, topY, R - s * 0.56f, topY + s * 0.38f);
-        lnS(L + s * 0.28f, topY, L + s * 0.28f, botY);
-        lnS(L + s * 0.28f, botY, cx + s * 0.18f, botY);
-        break;
-    }
-
-    case Icon::Fit: {
-        const float k = s * 0.46f;
-        lnS(L, T, L + k, T); lnS(L, T, L, T + k);
-        lnS(R, T, R - k, T); lnS(R, T, R, T + k);
-        lnS(L, B, L + k, B); lnS(L, B, L, B - k);
-        lnS(R, B, R - k, B); lnS(R, B, R, B - k);
-        canvas.FillRoundRect(D2D1::RectF(cx - 1.5f, cy - 1.5f, cx + 1.5f, cy + 1.5f), 0.0f, rgb, alpha);
         break;
     }
 
@@ -193,19 +163,6 @@ void DrawIcon(GpuCanvas& canvas, Icon icon, const D2D1_RECT_F& r, uint32_t rgb, 
         lnS(L + s * 0.62f, T + s * 0.42f, R - s * 0.62f, T + s * 0.42f);
         lnS(cx, T + s * 0.42f, cx, B - s * 0.42f);
         lnS(cx, B - s * 0.42f, R - s * 0.62f, B - s * 0.42f);
-        break;
-    }
-
-    case Icon::Zen: {
-        const float k = s * 0.50f;
-        ln(cx, T, cx, T + k);
-        ln(cx, B, cx, B - k);
-        ln(L, cy, L + k, cy);
-        ln(R, cy, R - k, cy);
-        lnS(cx - s * 0.28f, cy - s * 0.28f, cx + s * 0.28f, cy - s * 0.28f);
-        lnS(cx + s * 0.28f, cy - s * 0.28f, cx + s * 0.28f, cy + s * 0.28f);
-        lnS(cx + s * 0.28f, cy + s * 0.28f, cx - s * 0.28f, cy + s * 0.28f);
-        lnS(cx - s * 0.28f, cy + s * 0.28f, cx - s * 0.28f, cy - s * 0.28f);
         break;
     }
 
@@ -221,94 +178,9 @@ void DrawIcon(GpuCanvas& canvas, Icon icon, const D2D1_RECT_F& r, uint32_t rgb, 
         break;
     }
 
-    case Icon::Eyedropper: {
-        ln(L + s * 0.10f, B - s * 0.10f, R - s * 0.28f, T + s * 0.28f);
-        ln(L + s * 0.10f, B - s * 0.10f, L + s * 0.42f, B - s * 0.10f);
-        ln(L + s * 0.10f, B - s * 0.10f, L + s * 0.10f, B - s * 0.42f);
-        ln(R - s * 0.56f, T + s * 0.06f, R - s * 0.06f, T + s * 0.56f);
-        canvas.FillCircle(R - s * 0.22f, T + s * 0.22f, s * 0.24f, rgb, alpha);
-        break;
-    }
-
-    case Icon::Crosshair:
-        canvas.StrokeCircle(cx, cy, s * 0.62f, rgb, sw, alpha);
-        lnS(L, cy, cx - s * 0.26f, cy);
-        lnS(cx + s * 0.26f, cy, R, cy);
-        lnS(cx, T, cx, cy - s * 0.26f);
-        lnS(cx, cy + s * 0.26f, cx, B);
-        break;
-
-    case Icon::Play: {
-        const float pts[8] = {
-            cx - s * 0.42f, cy - s * 0.62f,
-            cx + s * 0.62f, cy,
-            cx - s * 0.42f, cy + s * 0.62f,
-            cx - s * 0.42f, cy - s * 0.62f
-        };
-        canvas.StrokeOrthoPath(pts, 4, 0.0f, rgb, sw, alpha);
-        break;
-    }
-
-    case Icon::Pause: {
-        const float xL = sn(cx - s * 0.34f);
-        const float xR = sn(cx + s * 0.34f);
-        canvas.Line(xL, T + s * 0.22f, xL, B - s * 0.22f, rgb, 1.8f, alpha);
-        canvas.Line(xR, T + s * 0.22f, xR, B - s * 0.22f, rgb, 1.8f, alpha);
-        break;
-    }
-
     case Icon::Stop:
         canvas.FillRoundRect(D2D1::RectF(cx - s * 0.52f, cy - s * 0.52f, cx + s * 0.52f, cy + s * 0.52f), 0.5f, rgb, alpha);
         break;
-
-    case Icon::Warning: {
-        const float pts[8] = {
-            cx, T + s * 0.08f,
-            R - s * 0.06f, B - s * 0.08f,
-            L + s * 0.06f, B - s * 0.08f,
-            cx, T + s * 0.08f
-        };
-        canvas.StrokeOrthoPath(pts, 4, 0.0f, rgb, sw, alpha);
-        lnS(cx, cy - s * 0.14f, cx, cy + s * 0.34f);
-        canvas.FillRoundRect(D2D1::RectF(cx - 0.8f, cy + s * 0.52f, cx + 0.8f, cy + s * 0.68f), 0.0f, rgb, alpha);
-        break;
-    }
-
-    case Icon::Lock: {
-        rectS(L + s * 0.18f, cy - s * 0.08f, R - s * 0.18f, B, 1.0f);
-        const float sr = s * 0.38f;
-        const float shTop = cy - s * 0.58f;
-        lnS(cx - sr, cy - s * 0.08f, cx - sr, shTop);
-        lnS(cx - sr, shTop, cx + sr, shTop);
-        lnS(cx + sr, shTop, cx + sr, cy - s * 0.08f);
-        break;
-    }
-
-    case Icon::Folder: {
-        const float tabR = cx - s * 0.08f;
-        lnS(L, T + s * 0.18f, tabR, T + s * 0.18f);
-        ln(tabR, T + s * 0.18f, tabR + s * 0.22f, T + s * 0.42f);
-        lnS(tabR + s * 0.22f, T + s * 0.42f, R, T + s * 0.42f);
-        lnS(R, T + s * 0.42f, R, B - s * 0.10f);
-        lnS(R, B - s * 0.10f, L, B - s * 0.10f);
-        lnS(L, B - s * 0.10f, L, T + s * 0.18f);
-        break;
-    }
-
-    case Icon::CategoryTrigger: {
-        // Crisp hollow geometric lightning bolt
-        const float pts[14] = {
-            cx + s * 0.16f, T,
-            cx - s * 0.44f, cy + s * 0.06f,
-            cx + s * 0.02f, cy + s * 0.06f,
-            cx - s * 0.16f, B,
-            cx + s * 0.44f, cy - s * 0.06f,
-            cx - s * 0.02f, cy - s * 0.06f,
-            cx + s * 0.16f, T
-        };
-        canvas.StrokeOrthoPath(pts, 7, 0.0f, rgb, sw, alpha);
-        break;
-    }
 
     case Icon::CategoryLogic: {
         // Diamond branch node
@@ -320,23 +192,6 @@ void DrawIcon(GpuCanvas& canvas, Icon icon, const D2D1_RECT_F& r, uint32_t rgb, 
             cx, T
         };
         canvas.StrokeOrthoPath(pts, 5, 0.0f, rgb, sw, alpha);
-        break;
-    }
-
-    case Icon::CategoryAction: {
-        // Right-pointing stepped arrow
-        lnS(L, cy, R - s * 0.12f, cy);
-        ln(cx + s * 0.12f, cy - s * 0.48f, R - s * 0.06f, cy);
-        ln(R - s * 0.06f, cy, cx + s * 0.12f, cy + s * 0.48f);
-        break;
-    }
-
-    case Icon::CategorySystem: {
-        // Terminal frame with >_
-        rectS(L, T + s * 0.12f, R, B - s * 0.12f, 1.0f);
-        ln(L + s * 0.30f, cy - s * 0.24f, L + s * 0.68f, cy);
-        ln(L + s * 0.68f, cy, L + s * 0.30f, cy + s * 0.24f);
-        lnS(cx + s * 0.04f, cy + s * 0.24f, R - s * 0.30f, cy + s * 0.24f);
         break;
     }
 

@@ -735,7 +735,7 @@ void SanitizeGraph(GraphData& data) {
 GraphData MakeStarterGraph(size_t bankIndex) {
     GraphData d{};
     char name[16];
-    std::snprintf(name, sizeof(name), "Bank %02zu", bankIndex + 1U);
+    std::snprintf(name, sizeof(name), "Profile %zu", bankIndex + 1U);
     d.bank.name = name;
     if (bankIndex == 0) {
         GraphNode trig{};
@@ -748,7 +748,7 @@ GraphData MakeStarterGraph(size_t bankIndex) {
         GraphNode click{};
         click.id = d.nextNodeId++;
         click.kind = NodeKind::MouseClick;
-        click.x = 360.0f;
+        click.x = 400.0f;
         click.y = 120.0f;
         click.params = DefaultParams(click.kind);
         click.params[p::MouseClick::Times].num = 0.0; // Until released

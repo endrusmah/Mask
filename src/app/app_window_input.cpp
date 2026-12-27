@@ -158,7 +158,7 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) no
             const float dipX = static_cast<float>(cli.x) / effScale;
             const float dipY = static_cast<float>(cli.y) / effScale;
 
-            if (!settingsOpen_ && !dropdown_.open && !shellState_.fileMenuOpen &&
+            if (!settingsOpen_ && !dropdown_.open && shellState_.popover == mask::ui::Popover::None &&
                 dipY >= 0.0f && dipY < mask::ui::metrics::kTopBarH) {
                 const auto* hit = hits_.Test(dipX, dipY);
                 if (hit == nullptr || hit->kind == mask::ui::HitKind::Passive) {
@@ -299,6 +299,7 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) no
             shellState_.dividerDragging = 0;
             paletteDragActive_ = false;
             paletteDragMoved_  = false;
+            shellState_.dragKind = -1;
             pressedCmd_        = {};
             leftMouseDown_     = false;
             return 0;
@@ -350,9 +351,9 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) no
             UpdateTrayTooltip(hwnd);
             if (model_.outputState == OutputState::Ready) {
                 autoReconnectAttempts_ = 0;
-                ShowToast(hwnd, L"Hardware connected");
+                ShowToast(hwnd, L"Virtual mouse and keyboard are ready");
             } else if (model_.outputState == OutputState::NotResponding) {
-                ShowToast(hwnd, L"Hardware not responding — retrying");
+                ShowToast(hwnd, L"The virtual devices are not answering. Trying again");
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -470,7 +471,12 @@ LRESULT App::HandleMouseMove(HWND hwnd, LPARAM lParam) noexcept {
             std::fabs(cursorDipY_ - paletteDragStartY_) > 4.0f) {
             paletteDragMoved_ = true;
         }
-        ApplyWinCursor(mask::ui::HitCursor::SizeAll);
+        if (paletteDragMoved_) {
+            shellState_.dragKind = static_cast<int>(paletteDragKind_);
+            ApplyWinCursor(PointInRect(cursorDipX_, cursorDipY_, lastLayout_.canvasBody) ? mask::ui::HitCursor::Cross
+                                                                                         : mask::ui::HitCursor::SizeAll);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
     }
 
@@ -490,7 +496,7 @@ LRESULT App::HandleMouseMove(HWND hwnd, LPARAM lParam) noexcept {
     const auto* hit = hits_.Test(cursorDipX_, cursorDipY_);
     const mask::ui::Cmd newHover = (hit != nullptr && hit->kind != mask::ui::HitKind::Passive)
         ? hit->cmd : mask::ui::Cmd{};
-    if (!newHover.SameTarget(hoveredCmd_)) {
+    if (!newHover.SameTarget(hoveredCmd_) || newHover.value != hoveredCmd_.value) {
         hoveredCmd_ = newHover;
         motion_.RequestFrames(0.15f);
         EnsureAnimTimer(hwnd);
@@ -502,7 +508,7 @@ LRESULT App::HandleMouseMove(HWND hwnd, LPARAM lParam) noexcept {
         return 0;
     }
 
-    if (!settingsOpen_ && !dropdown_.open && !shellState_.fileMenuOpen &&
+    if (!settingsOpen_ && !dropdown_.open && shellState_.popover == mask::ui::Popover::None &&
         PointInRect(cursorDipX_, cursorDipY_, lastLayout_.canvasBody)) {
         const float nowSec = static_cast<float>(lastFrameSec_ - frameStartSec_);
         const auto frame = BuildUiFrame(hwnd, nowSec, 1.0f / 60.0f);
@@ -527,6 +533,9 @@ LRESULT App::HandleMouseMove(HWND hwnd, LPARAM lParam) noexcept {
 
 LRESULT App::HandleMouseDown(HWND hwnd, int button, LPARAM lParam) noexcept {
     SetFocus(hwnd);
+    shellState_.focus = {};
+    shellState_.tipTarget = {};
+    shellState_.tipSince = static_cast<float>(lastFrameSec_ - frameStartSec_) + 0.5f; // No tooltip right after a click
     const float effScale = (std::max)(0.5f, canvas_.EffectiveScale());
     cursorDipX_ = static_cast<float>(GET_X_LPARAM(lParam)) / effScale;
     cursorDipY_ = static_cast<float>(GET_Y_LPARAM(lParam)) / effScale;
@@ -696,7 +705,7 @@ LRESULT App::HandleMouseDown(HWND hwnd, int button, LPARAM lParam) noexcept {
     }
 
     // Route canvas clicks (including empty-area Quick-Add on right-click and pan on middle-click).
-    if (!settingsOpen_ && !shellState_.fileMenuOpen &&
+    if (!settingsOpen_ && shellState_.popover == mask::ui::Popover::None &&
         PointInRect(cursorDipX_, cursorDipY_, lastLayout_.canvasBody)) {
         const float nowSec = static_cast<float>(lastFrameSec_ - frameStartSec_);
         const auto frame = BuildUiFrame(hwnd, nowSec, 1.0f / 60.0f);
@@ -744,9 +753,14 @@ LRESULT App::HandleMouseUp(HWND hwnd, int button, LPARAM lParam) noexcept {
         const auto kind  = paletteDragKind_;
         paletteDragActive_ = false;
         paletteDragMoved_  = false;
+        shellState_.dragKind = -1;
         pressedCmd_        = {};
         ReleaseCapture();
-        if (moved && PointInRect(cursorDipX_, cursorDipY_, lastLayout_.canvasBody)) {
+        if (!moved) {
+            DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::PaletteSpawn, static_cast<int32_t>(kind), -1, 0.0}, nullptr);
+            return 0;
+        }
+        if (PointInRect(cursorDipX_, cursorDipY_, lastLayout_.canvasBody)) {
             mask::graph::NodeId created = mask::graph::kInvalidNode;
             if (SpawnPaletteNodeAtScreen(canvasState_, ActiveDoc(), kind,
                                          lastLayout_.canvasBody, cursorDipX_, cursorDipY_, created)) {
@@ -792,8 +806,7 @@ LRESULT App::HandleDoubleClick(HWND hwnd, LPARAM lParam) noexcept {
 
     if (const auto* hit = hits_.Test(cursorDipX_, cursorDipY_)) {
         if (hit->cmd.kind == mask::ui::CmdKind::PaletteDragBegin) {
-            DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::PaletteSpawn, hit->cmd.a, -1, 0.0}, nullptr);
-            return 0;
+            return 0; // The first click already added the node
         }
         if (hit->kind != mask::ui::HitKind::Passive) {
             return HandleMouseDown(hwnd, 0, lParam);
@@ -820,20 +833,25 @@ LRESULT App::HandleMouseWheel(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept 
     const float dipX = static_cast<float>(pt.x) / effScale;
     const float dipY = static_cast<float>(pt.y) / effScale;
 
-    if (settingsOpen_) {
+    if (dropdown_.open || shellState_.popover != mask::ui::Popover::None) {
         return 0;
     }
-    if (PointInRect(dipX, dipY, lastLayout_.leftPanel) && !shellState_.leftCollapsed) {
-        shellState_.paletteScroll = (std::max)(0.0f, shellState_.paletteScroll - (delta / 120.0f) * 38.0f);
+    if (settingsOpen_) {
+        settingsScroll_ = std::clamp(settingsScroll_ - (delta / 120.0f) * 48.0f, 0.0f, shellState_.settingsMaxScroll);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
-    if (PointInRect(dipX, dipY, lastLayout_.rightPanel) && !shellState_.rightCollapsed) {
+    if (PointInRect(dipX, dipY, lastLayout_.leftPanel) && !shellState_.leftRail) {
+        shellState_.paletteScroll = (std::max)(0.0f, shellState_.paletteScroll - (delta / 120.0f) * 56.0f);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    if (PointInRect(dipX, dipY, lastLayout_.rightPanel) && !shellState_.rightRail) {
         const float bodyH = (std::max)(1.0f,
-            (lastLayout_.rightPanel.bottom - mask::ui::metrics::kInspectorFooterH) -
+            lastLayout_.rightPanel.bottom -
             (lastLayout_.rightPanel.top + mask::ui::metrics::kPanelHeaderH));
         const float maxScroll = (std::max)(0.0f, shellState_.inspectorContentH - bodyH);
-        inspectorScroll_ = std::clamp(inspectorScroll_ - (delta / 120.0f) * 44.0f, 0.0f, maxScroll);
+        inspectorScroll_ = std::clamp(inspectorScroll_ - (delta / 120.0f) * 60.0f, 0.0f, maxScroll);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -1001,10 +1019,15 @@ LRESULT App::HandleKeyDown(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept {
             dropdown_.open = false;
         } else if (canvasState_.quickAdd.open) {
             CloseQuickAdd(canvasState_);
-        } else if (shellState_.fileMenuOpen) {
-            shellState_.fileMenuOpen = false;
+        } else if (shellState_.popover != mask::ui::Popover::None) {
+            shellState_.popover = mask::ui::Popover::None;
         } else if (settingsOpen_) {
             CloseSettings(hwnd);
+        } else if (!shellState_.focus.IsNone()) {
+            shellState_.focus = {};
+        } else if (!selectedNodes_.empty() || selectedLink_ != mask::graph::kInvalidLink) {
+            selectedNodes_.clear();
+            selectedLink_ = mask::graph::kInvalidLink;
         } else {
             return 0;
         }
@@ -1012,7 +1035,26 @@ LRESULT App::HandleKeyDown(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept {
         return 0;
     }
 
-    if (settingsOpen_) {
+    // Keyboard focus: Tab moves the ring, Enter or Space presses the control.
+    if (!ctrl && rawVk == VK_TAB) {
+        MoveFocus(hwnd, shift ? -1 : 1);
+        return 0;
+    }
+    if (dropdown_.open && (rawVk == VK_UP || rawVk == VK_DOWN)) {
+        MoveFocus(hwnd, rawVk == VK_UP ? -1 : 1);
+        return 0;
+    }
+    if (!shellState_.focus.IsNone() && (rawVk == VK_RETURN || rawVk == VK_SPACE)) {
+        spaceHeld_ = false;
+        ActivateFocus(hwnd);
+        return 0;
+    }
+    if (rawVk == VK_F1 || (shift && rawVk == VK_OEM_2)) {
+        DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::OpenShortcuts}, nullptr);
+        return 0;
+    }
+
+    if (settingsOpen_ || shellState_.popover != mask::ui::Popover::None) {
         return 0;
     }
 
@@ -1025,8 +1067,18 @@ LRESULT App::HandleKeyDown(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept {
         DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::ToggleInspector}, nullptr);
         return 0;
     }
-    if (!ctrl && !shift && rawVk == VK_TAB) {
+    if (rawVk == VK_F11) {
         DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::ZenMode}, nullptr);
+        return 0;
+    }
+    if (ctrl && rawVk == 'A') {
+        selectedNodes_.clear();
+        for (const auto& n : ActiveDoc().Data().nodes) {
+            selectedNodes_.push_back(n.id);
+        }
+        selectedLink_ = mask::graph::kInvalidLink;
+        inspectorScroll_ = 0.0f;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     if (ctrl && rawVk == 'S') {
@@ -1038,6 +1090,65 @@ LRESULT App::HandleKeyDown(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept {
     const auto act = mask::ui::HandleCanvasKeyDown(canvasState_, wParam, ctrl, shift);
     HandleCanvasAction(hwnd, act);
     return 0;
+}
+
+void App::MoveFocus(HWND hwnd, int dir) noexcept {
+    // Reachable controls, in drawing order: everything not covered by something above it.
+    std::vector<mask::ui::Cmd> order;
+    for (const auto& h : hits_.All()) {
+        if (h.kind == mask::ui::HitKind::Passive || h.kind == mask::ui::HitKind::SliderH || h.cmd.IsNone() ||
+            h.cmd.kind == mask::ui::CmdKind::ModalBackdrop ||
+            (dropdown_.open && h.cmd.kind != mask::ui::CmdKind::DropdownSelect)) {
+            continue;
+        }
+        const auto* top = hits_.Test((h.rect.left + h.rect.right) * 0.5f, (h.rect.top + h.rect.bottom) * 0.5f);
+        if (top != nullptr && top->cmd.SameTarget(h.cmd)) {
+            order.push_back(h.cmd);
+        }
+    }
+    if (order.empty()) {
+        return;
+    }
+    const int n = static_cast<int>(order.size());
+    int at = dir > 0 ? -1 : n;
+    for (int i = 0; i < n; ++i) {
+        const auto& c = order[static_cast<size_t>(i)];
+        if (c.SameTarget(shellState_.focus) && c.value == shellState_.focus.value) {
+            at = i;
+            break;
+        }
+    }
+    shellState_.focus = order[static_cast<size_t>((at + dir + n) % n)];
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void App::ActivateFocus(HWND hwnd) noexcept {
+    const mask::ui::Cmd target = shellState_.focus;
+    for (auto it = hits_.All().rbegin(); it != hits_.All().rend(); ++it) {
+        if (it->kind == mask::ui::HitKind::Passive || !it->cmd.SameTarget(target) || it->cmd.value != target.value) {
+            continue;
+        }
+        if (it->kind == mask::ui::HitKind::Click) {
+            DispatchCmd(hwnd, it->cmd, nullptr);
+        } else if (it->cmd.kind == mask::ui::CmdKind::PaletteDragBegin) {
+            DispatchCmd(hwnd, mask::ui::Cmd{mask::ui::CmdKind::PaletteSpawn, it->cmd.a, -1, 0.0}, nullptr);
+        } else {
+            // Fields and dropdowns open exactly as with a click in their middle.
+            const float scale = (std::max)(0.5f, canvas_.EffectiveScale());
+            const float cx = cursorDipX_;
+            const float cy = cursorDipY_;
+            const int px = static_cast<int>((it->rect.left + it->rect.right) * 0.5f * scale);
+            const int py = static_cast<int>((it->rect.top + it->rect.bottom) * 0.5f * scale);
+            HandleMouseDown(hwnd, 0, MAKELPARAM(px, py));
+            HandleMouseUp(hwnd, 0, MAKELPARAM(px, py));
+            cursorDipX_ = cx;
+            cursorDipY_ = cy;
+            shellState_.focus = target;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    shellState_.focus = {};
 }
 
 LRESULT App::HandleKeyUp(HWND, WPARAM wParam) noexcept {

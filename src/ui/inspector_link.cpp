@@ -31,9 +31,13 @@ void EndpointRow(Flow& f, const wchar_t* label, const GraphNode* n, bool output,
     const D2D1_RECT_F area = LabeledRow(f.ctx, r, label, 48.0f);
     std::wstring text = L"(missing)";
     if (n != nullptr) {
-        text = L"#" + NodeDisplayId(n->id) + L" " + NodeTitle(*n) + L" \u00B7 " + PortName(Describe(n->kind), output, port);
+        text = NodeTitle(*n);
+        const NodeDesc& d = Describe(n->kind);
+        if ((output ? d.outputCount : d.inputCount) > 1U) { // The port only matters when there is a choice
+            text += L" \u00B7 " + PortName(d, output, port);
+        }
     }
-    f.ctx.canvas.TextEx(text.c_str(), GpuCanvas::UiFont::Mono, area, f.ctx.pal.inkPrimary);
+    f.ctx.canvas.TextEx(text.c_str(), GpuCanvas::UiFont::BodyStrong, area, f.ctx.pal.inkPrimary);
 }
 
 } // namespace
@@ -53,16 +57,16 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
         f.Space(4.0f);
         const D2D1_RECT_F r = f.Take(18.0f, 0.0f);
         if (f.Visible(r)) {
-            ctx.canvas.TextEx(L"MUTED \u2014 NO SIGNAL FLOWS", GpuCanvas::UiFont::MonoBold, r, pal.inkSecondary);
+            ctx.canvas.TextEx(L"Turned off: nothing passes here", GpuCanvas::UiFont::Body, r, pal.inkSecondary);
         }
     }
 
     // ---- Flow mode ----
-    Section(f, L"FLOW");
+    Section(f, L"How the next node runs");
     {
-        static const wchar_t* const kFull[] = {L"SEQUENTIAL", L"PARALLEL", L"CANCEL PREVIOUS"};
-        static const wchar_t* const kShort[] = {L"SEQUENTIAL", L"PARALLEL", L"CANCEL PREV."};
-        static const DropdownOption kOpts[] = {{L"Sequential", 0.0}, {L"Parallel", 1.0}, {L"Cancel previous", 2.0}};
+        static const wchar_t* const kFull[] = {L"In order", L"Side by side", L"Restart"};
+        static const wchar_t* const kShort[] = {L"In order", L"Together", L"Restart"};
+        static const DropdownOption kOpts[] = {{L"In order", 0.0}, {L"Side by side", 1.0}, {L"Restart", 2.0}};
         ChoiceSpec s{};
         s.labels = kFull;
         s.shortLabels = kShort;
@@ -77,11 +81,11 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
         } else if (l.flow == FlowMode::CancelPrevious) {
             help = L"Restarts the next node if it is still running.";
         }
-        Paragraph(f, help, pal.inkMuted, GpuCanvas::UiFont::Body, 15.0f);
+        Paragraph(f, help, pal.inkMuted, GpuCanvas::UiFont::Body);
     }
 
     // ---- Timing ----
-    Section(f, L"TIMING");
+    Section(f, L"Timing");
     {
         NumberSpec s{};
         s.value = l.delayMs;
@@ -94,7 +98,7 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
         NumberRow(f, L"Delay", s, Cmd{CmdKind::LinkSetDelay, id, -1, 0.0});
     }
     {
-        static const wchar_t* const kJ[] = {L"NONE", L"\u00B15%", L"\u00B110%", L"\u00B120%"};
+        static const wchar_t* const kJ[] = {L"None", L"\u00B15%", L"\u00B110%", L"\u00B120%"};
         static const double kV[] = {0.0, 5.0, 10.0, 20.0};
         static const DropdownOption kOpts[] = {{L"None", 0.0}, {L"\u00B15%", 5.0}, {L"\u00B110%", 10.0}, {L"\u00B120%", 20.0}};
         ChoiceSpec s{};
@@ -104,16 +108,16 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
         s.current = static_cast<double>(l.delayJitterPct);
         s.options = kOpts;
         s.optionCount = 4;
-        ChoiceRow(f, L"Jitter", s, Cmd{CmdKind::LinkSetJitter, id, -1, 0.0});
+        ChoiceRow(f, L"Vary delay", s, Cmd{CmdKind::LinkSetJitter, id, -1, 0.0});
     }
 
     // ---- Condition ----
-    Section(f, L"CONDITION");
+    Section(f, L"Condition");
     {
-        static const wchar_t* const kFull[] = {L"UNCONDITIONAL", L"LAYER", L"KEY HELD", L"CHANCE"};
-        static const wchar_t* const kShort[] = {L"ALWAYS", L"LAYER", L"KEY", L"CHANCE"};
+        static const wchar_t* const kFull[] = {L"Always", L"Layer", L"Key held", L"Chance"};
+        static const wchar_t* const kShort[] = {L"Always", L"Layer", L"Key", L"Chance"};
         static const DropdownOption kOpts[] = {
-            {L"Unconditional", 0.0}, {L"Only if layer is", 1.0}, {L"Only if key held", 2.0}, {L"Probability %", 3.0}};
+            {L"Always", 0.0}, {L"On a layer", 1.0}, {L"While a key is held", 2.0}, {L"By chance", 3.0}};
         ChoiceSpec s{};
         s.labels = kFull;
         s.shortLabels = kShort;
@@ -126,7 +130,7 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
     const Cmd argCmd{CmdKind::LinkSetConditionArg, id, -1, 0.0};
     switch (l.condition) {
     case EdgeCondition::LayerIs: {
-        static const wchar_t* const kL[] = {L"L0", L"L1", L"L2", L"L3"};
+        static const wchar_t* const kL[] = {L"0", L"1", L"2", L"3"};
         static const double kV[] = {0.0, 1.0, 2.0, 3.0};
         const RowArea a = Row(f, L"Layer");
         if (a.visible) {
@@ -135,7 +139,7 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
         const D2D1_RECT_F cap = f.Take(14.0f, 2.0f);
         if (f.Visible(cap)) {
             const std::wstring c = LayerCaption(doc.Data().bank, l.condArg);
-            ctx.canvas.TextEx(c.c_str(), GpuCanvas::UiFont::MonoSmall,
+            ctx.canvas.TextEx(c.c_str(), GpuCanvas::UiFont::Small,
                               D2D1::RectF(cap.left + f.labelW, cap.top, cap.right, cap.bottom), pal.inkMuted);
         }
         break;
@@ -144,7 +148,7 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
         const RowArea a = Row(f, L"Key");
         if (a.visible) {
             const auto vk = static_cast<uint16_t>(std::clamp(l.condArg, 0, 255));
-            KeyCapture(ctx, a.ctl, vk, vk != 0U ? KeyDisplayName(vk) : std::wstring(L"NOT SET"),
+            KeyCapture(ctx, a.ctl, vk, vk != 0U ? KeyDisplayName(vk) : std::wstring(L"Click to set"),
                        Cmd{CmdKind::LinkCaptureKey, id, -1, 0.0});
         }
         break;
@@ -162,19 +166,18 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
     }
     case EdgeCondition::Unconditional:
     default:
-        Paragraph(f, L"The signal always passes along this connection.", pal.inkMuted, GpuCanvas::UiFont::Body, 15.0f);
         break;
     }
 
     // ---- Label & mute ----
-    Section(f, L"WIRE");
+    Section(f, L"Label");
     {
-        const RowArea a = Row(f, L"Label");
+        const RowArea a = Row(f, L"Text");
         if (a.visible) {
-            TextField(ctx, a.ctl, Widen(l.label), L"Shown on the wire", Cmd{CmdKind::LinkSetLabel, id, -1, 0.0});
+            TextField(ctx, a.ctl, Widen(l.label), L"Shown on the connection", Cmd{CmdKind::LinkSetLabel, id, -1, 0.0});
         }
     }
-    ToggleRow(f, L"Mute this connection", l.muted, Cmd{CmdKind::LinkToggleMute, id, -1, 0.0});
+    ToggleRow(f, L"Turn this connection off", l.muted, Cmd{CmdKind::LinkToggleMute, id, -1, 0.0});
 
     f.Space(14.0f);
     {
@@ -185,7 +188,7 @@ void RenderLinkMode(Flow& f, const GraphDocument& doc, const GraphLink& l) {
     }
     const D2D1_RECT_F b = f.Take(kRowH);
     if (f.Visible(b)) {
-        Button(ctx, CenterCtl(b), L"DELETE CONNECTION", Cmd{CmdKind::LinkDelete, id, -1, 0.0}, ButtonStyle::Hazard, false,
+        Button(ctx, CenterCtl(b), L"Delete connection", Cmd{CmdKind::LinkDelete, id, -1, 0.0}, ButtonStyle::Hazard, false,
                Icon::Trash);
     }
 }

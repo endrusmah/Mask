@@ -18,14 +18,14 @@
 namespace mask::ui::insp {
 
 // ---- Layout tokens (logical DIPs) ---------------------------------------------------------
-inline constexpr float kRowH      = 28.0f;  // Standard inspector row
-inline constexpr float kCtlH      = 24.0f;  // Control height inside a row (2px air above/below)
+inline constexpr float kRowH      = 30.0f;  // Standard inspector row
+inline constexpr float kCtlH      = 26.0f;  // Control height inside a row (2px air above/below)
 inline constexpr float kSidePad   = 12.0f;  // Inspector side padding
-inline constexpr float kLabelW    = 104.0f; // LabeledRow label column
+inline constexpr float kLabelW    = 112.0f; // LabeledRow label column
 inline constexpr float kRowGap    = 2.0f;   // Space between rows
-inline constexpr float kToggleW   = 34.0f;  // Toggle switch box
-inline constexpr float kToggleH   = 18.0f;
-inline constexpr float kIconBtn   = 24.0f;  // Square icon button
+inline constexpr float kToggleW   = 36.0f;  // Toggle switch box
+inline constexpr float kToggleH   = 20.0f;
+inline constexpr float kIconBtn   = 26.0f;  // Square icon button
 inline constexpr float kNumFieldW = 76.0f;  // Number field next to a slider
 inline constexpr float kSideBySideMin = 168.0f; // Control width needed for slider + number side by side
 inline constexpr float kSegPad    = 14.0f;  // Horizontal padding assumed inside one segment
@@ -59,7 +59,7 @@ struct RowArea {
     bool        visible{false};
 };
 
-/// Section header (uppercase tracked) with a hairline under it.
+/// Section header; every section after the first starts with a hairline.
 void Section(Flow& f, const wchar_t* title);
 /// Label + control row. Returns the control rect.
 RowArea Row(Flow& f, const wchar_t* label);
@@ -101,7 +101,7 @@ void NumberRow(Flow& f, const wchar_t* label, const NumberSpec& spec, const Cmd&
 /// else segmented on a full-width row under the label, else (short labels, same two tries),
 /// else a dropdown in the control column.
 struct ChoiceSpec {
-    const wchar_t* const* labels{nullptr};       // Segment labels (uppercase)
+    const wchar_t* const* labels{nullptr};       // Segment labels
     const wchar_t* const* shortLabels{nullptr};  // Optional abbreviated labels
     const double*         values{nullptr};       // nullptr = index
     int                   count{0};
@@ -145,13 +145,13 @@ struct SharedUiState {
     int                              bankIndex{0};
     std::vector<std::string>         deviceIds{};   // Device dropdown: value k -> deviceIds[k - 1]
     std::wstring                     diagnostics{};
+    bool                             layersOpen{false}; // Layers group of the profile panel
 };
 [[nodiscard]] SharedUiState& Shared() noexcept;
 
 // ---- Text helpers -------------------------------------------------------------------------
 [[nodiscard]] std::wstring Widen(std::string_view utf8);
 [[nodiscard]] std::string Narrow(std::wstring_view wide);
-[[nodiscard]] std::wstring UpperCopy(std::wstring_view s);
 /// "1,250" / "1,250.5".
 [[nodiscard]] std::wstring Thousands(double v, int decimals);
 /// Parses a number out of an edited field ("18.5", "18.5 ms", "1,250"). False if none.
@@ -159,7 +159,7 @@ struct SharedUiState {
 /// Parses "#RRGGBB", "RRGGBB", "#RGB" or "0xRRGGBB".
 [[nodiscard]] bool ParseHexColor(const std::wstring& text, uint32_t& out) noexcept;
 [[nodiscard]] std::wstring HexColor(uint32_t rgb);
-/// Display name of layer i with the bank's names: "L1 · Layer 1".
+/// Display name of layer i: the user's name, or "Layer 1".
 [[nodiscard]] std::wstring LayerCaption(const mask::graph::BankSettings& bank, int layer);
 
 // ---- Mode renderers -----------------------------------------------------------------------

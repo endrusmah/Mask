@@ -50,7 +50,8 @@ enum class CanvasActionKind : uint8_t {
     AutoLayout,
     ToggleGridSnap,
     RequestQuickAddTextEdit, // Ask App to focus text edit on CmdKind::QuickAddFilterEdit
-    SpawnNodeFromPalette
+    SpawnNodeFromPalette,
+    OpenContextMenu          // Right-click on a node or link (nodeId / linkId)
 };
 
 struct CanvasAction {

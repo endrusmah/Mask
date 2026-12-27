@@ -1366,6 +1366,9 @@ void AppModel::ApplySettings() noexcept {
         std::memory_order_release
     );
     sharedState_.spinPolicy.store(settings.spinPolicy, std::memory_order_release);
+    sharedState_.registrationMode.store(settings.registrationMode, std::memory_order_release);
+    sharedState_.frameSafeHoldMs.store(settings.frameSafeHoldMs, std::memory_order_release);
+    sharedState_.frameSafeGapMs.store(settings.frameSafeGapMs, std::memory_order_release);
     sharedState_.globalStopAllVk.store(settings.stopAllHotkeyVk, std::memory_order_release);
     sharedState_.globalPauseVk.store(settings.pauseHotkeyVk, std::memory_order_release);
     sharedState_.panicChordEnabled.store(settings.panicChordEnabled, std::memory_order_release);
@@ -1400,7 +1403,28 @@ void AppModel::ClearToast() noexcept {
 //  Persistence, Migration & JSON Import/Export
 // =====================================================================================
 
+namespace {
+wchar_t g_dataDirOverride[MAX_PATH]{};
+} // namespace
+
+void AppModel::SetDataDirOverride(const wchar_t* dir) noexcept {
+    if (dir == nullptr || GetFullPathNameW(dir, MAX_PATH, g_dataDirOverride, nullptr) == 0U) {
+        g_dataDirOverride[0] = L'\0';
+    }
+}
+
+const wchar_t* AppModel::DataDirOverride() noexcept {
+    return g_dataDirOverride;
+}
+
 void AppModel::ResolveProfilePaths() noexcept {
+    if (g_dataDirOverride[0] != L'\0') {
+        CopyWcSafe(dataDir, std::size(dataDir), g_dataDirOverride);
+        CopyWcSafe(fallbackDir, std::size(fallbackDir), g_dataDirOverride);
+        CreateDirectoryW(dataDir, nullptr);
+        UpdateWorkspacePaths();
+        return;
+    }
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
     if (wchar_t* slash = wcsrchr(exePath, L'\\')) {

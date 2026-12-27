@@ -33,6 +33,10 @@ namespace {
             opts.relaunched = true;
         } else if (EqualsIgnoreCase(argv[i], L"--minimized") || EqualsIgnoreCase(argv[i], L"--tray")) {
             opts.startMinimized = true;
+        } else if (EqualsIgnoreCase(argv[i], L"--data-dir") && i + 1 < argc) {
+            opts.dataDir = argv[++i];
+        } else if (EqualsIgnoreCase(argv[i], L"--ui-state") && i + 1 < argc) {
+            opts.uiState = argv[++i];
         }
     }
     LocalFree(argv);
@@ -102,8 +106,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const mask::app::LaunchOptions opts = ParseLaunchArgs();
 
+    // A separate data folder is a separate instance: it never reads or writes the normal profiles.
+    const bool isolated = !opts.dataDir.empty();
+    if (isolated) {
+        mask::app::AppModel::SetDataDirOverride(opts.dataDir.c_str());
+    }
+
     HANDLE singleInstanceMutex = nullptr;
-    if (!opts.selfTest && !opts.bench) {
+    if (!opts.selfTest && !opts.bench && !isolated) {
         singleInstanceMutex = CreateMutexW(nullptr, FALSE, mask::app::kMutexName);
         if (singleInstanceMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
             if (!opts.relaunched) {
@@ -121,7 +131,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 }
             }
         }
-    } else {
+    } else if (opts.selfTest || opts.bench) {
         AttachConsoleForCli();
     }
 

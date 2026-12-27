@@ -29,8 +29,11 @@ struct MonoPalette {
     uint32_t borderActive;    // Selected node frame, active wire
     uint32_t inkPrimary;      // Titles, primary values
     uint32_t inkSecondary;    // Labels, section headers
-    uint32_t inkMuted;        // Disabled, grid readouts
-    uint32_t accentFill;      // Active buttons, selected pills, slider thumbs
+    uint32_t inkMuted;        // Hints, units, counts (still readable: 4.5:1 on every surface)
+    uint32_t inkDisabled;     // Disabled controls only
+    uint32_t selectFill;      // Chosen segment / tab / list row (quieter than accentFill)
+    uint32_t selectInk;       // Text on selectFill
+    uint32_t accentFill;      // The one primary action (Run), switched-on toggles, slider thumbs
     uint32_t accentInk;       // Text inside accentFill
     uint32_t hazardA;         // 45-degree hazard hatching, stripe A
     uint32_t hazardB;         // 45-degree hazard hatching, stripe B
@@ -51,63 +54,69 @@ struct MonoPalette {
 };
 
 inline constexpr MonoPalette kObsidian{
-    /*canvasBg*/        0x000000U,
-    /*gridMinor*/       0x1C1C1CU,
-    /*gridMajor*/       0x2E2E2EU,
-    /*panelBg*/         0x0A0A0AU,
-    /*surfaceElevated*/ 0x121212U,
-    /*borderSubtle*/    0x262626U,
-    /*borderHover*/     0x5E5E5EU,
+    /*canvasBg*/        0x0B0B0BU,
+    /*gridMinor*/       0x1F1F1FU,
+    /*gridMajor*/       0x2C2C2CU,
+    /*panelBg*/         0x131313U,
+    /*surfaceElevated*/ 0x1D1D1DU,
+    /*borderSubtle*/    0x2A2A2AU,
+    /*borderHover*/     0x5C5C5CU,
     /*borderActive*/    0xFFFFFFU,
-    /*inkPrimary*/      0xFFFFFFU,
-    /*inkSecondary*/    0x8C8C8CU,
-    /*inkMuted*/        0x4D4D4DU,
+    /*inkPrimary*/      0xF2F2F2U,
+    /*inkSecondary*/    0xB0B0B0U,
+    /*inkMuted*/        0x8C8C8CU,
+    /*inkDisabled*/     0x5A5A5AU,
+    /*selectFill*/      0x363636U,
+    /*selectInk*/       0xFFFFFFU,
     /*accentFill*/      0xFFFFFFU,
-    /*accentInk*/       0x000000U,
-    /*hazardA*/         0xFFFFFFU,
-    /*hazardB*/         0x000000U,
-    /*nodeBody*/        0x0E0E0EU,
-    /*nodeBorder*/      0x3A3A3AU,
-    /*nodeDivider*/     0x262626U,
-    /*recessBg*/        0x000000U,
+    /*accentInk*/       0x0B0B0BU,
+    /*hazardA*/         0xF2F2F2U,
+    /*hazardB*/         0x0B0B0BU,
+    /*nodeBody*/        0x181818U,
+    /*nodeBorder*/      0x383838U,
+    /*nodeDivider*/     0x282828U,
+    /*recessBg*/        0x0E0E0EU,
     /*portInConnected*/ 0xFFFFFFU,
-    /*portInIdle*/      0x4A4A4AU,
+    /*portInIdle*/      0x6A6A6AU,
     /*portOutRing*/     0xFFFFFFU,
-    /*portOutRingIdle*/ 0x5A5A5AU,
-    /*portOutCenter*/   0x000000U,
-    /*wireRest*/        0x888888U,
-    /*wireHover*/       0xCCCCCCU,
+    /*portOutRingIdle*/ 0x7A7A7AU,
+    /*portOutCenter*/   0x131313U,
+    /*wireRest*/        0x7C7C7CU,
+    /*wireHover*/       0xC8C8C8U,
     /*wireSelected*/    0xFFFFFFU,
 };
 
 inline constexpr MonoPalette kPaper{
-    /*canvasBg*/        0xF5F5F5U,
-    /*gridMinor*/       0xDCDCDCU,
-    /*gridMajor*/       0xBDBDBDU,
-    /*panelBg*/         0xFFFFFFU,
-    /*surfaceElevated*/ 0xEBEBEBU,
-    /*borderSubtle*/    0xD4D4D4U,
-    /*borderHover*/     0x8A8A8AU,
-    /*borderActive*/    0x000000U,
-    /*inkPrimary*/      0x000000U,
-    /*inkSecondary*/    0x5C5C5CU,
-    /*inkMuted*/        0x9E9E9EU,
-    /*accentFill*/      0x000000U,
+    /*canvasBg*/        0xF1F1F1U,
+    /*gridMinor*/       0xDBDBDBU,
+    /*gridMajor*/       0xCACACAU,
+    /*panelBg*/         0xFBFBFBU,
+    /*surfaceElevated*/ 0xEDEDEDU,
+    /*borderSubtle*/    0xDADADAU,
+    /*borderHover*/     0x9A9A9AU,
+    /*borderActive*/    0x111111U,
+    /*inkPrimary*/      0x141414U,
+    /*inkSecondary*/    0x4C4C4CU,
+    /*inkMuted*/        0x666666U,
+    /*inkDisabled*/     0xA6A6A6U,
+    /*selectFill*/      0xE1E1E1U,
+    /*selectInk*/       0x141414U,
+    /*accentFill*/      0x141414U,
     /*accentInk*/       0xFFFFFFU,
-    /*hazardA*/         0x000000U,
+    /*hazardA*/         0x141414U,
     /*hazardB*/         0xFFFFFFU,
     /*nodeBody*/        0xFFFFFFU,
-    /*nodeBorder*/      0xBDBDBDU,
-    /*nodeDivider*/     0xD4D4D4U,
-    /*recessBg*/        0xEBEBEBU,
-    /*portInConnected*/ 0x000000U,
-    /*portInIdle*/      0xB0B0B0U,
-    /*portOutRing*/     0x000000U,
-    /*portOutRingIdle*/ 0xA0A0A0U,
+    /*nodeBorder*/      0xC6C6C6U,
+    /*nodeDivider*/     0xE2E2E2U,
+    /*recessBg*/        0xF3F3F3U,
+    /*portInConnected*/ 0x141414U,
+    /*portInIdle*/      0x9A9A9AU,
+    /*portOutRing*/     0x141414U,
+    /*portOutRingIdle*/ 0x8A8A8AU,
     /*portOutCenter*/   0xFFFFFFU,
-    /*wireRest*/        0x7A7A7AU,
+    /*wireRest*/        0x7C7C7CU,
     /*wireHover*/       0x3A3A3AU,
-    /*wireSelected*/    0x000000U,
+    /*wireSelected*/    0x111111U,
 };
 
 [[nodiscard]] constexpr const MonoPalette& Palette(ThemeMode mode) noexcept {
@@ -116,37 +125,33 @@ inline constexpr MonoPalette kPaper{
 
 /// Layout and geometry tokens shared by every view (logical DIPs).
 namespace metrics {
-inline constexpr float kTopBarH            = 44.0f;
-inline constexpr float kRailW              = 32.0f;   // Collapsed side panel width
+inline constexpr float kTopBarH            = 48.0f;
+inline constexpr float kRailW              = 40.0f;   // Collapsed side panel width
 inline constexpr float kLeftDefaultW       = 240.0f;
 inline constexpr float kLeftMinW           = 200.0f;
 inline constexpr float kLeftMaxW           = 320.0f;
+inline constexpr float kCenterMinW         = 380.0f;  // Below this a side panel becomes a rail
 inline constexpr float kRightDefaultW      = 310.0f;
 inline constexpr float kRightMinW          = 260.0f;
 inline constexpr float kRightMaxW          = 420.0f;
 inline constexpr float kDividerHitW        = 4.0f;
-inline constexpr float kCanvasHeaderH      = 28.0f;
-inline constexpr float kPanelHeaderH       = 32.0f;
-inline constexpr float kTelemetryStripH    = 28.0f;
-inline constexpr float kInspectorFooterH   = 64.0f;
+inline constexpr float kCanvasHeaderH      = 40.0f;
+inline constexpr float kPanelHeaderH       = 40.0f;
+inline constexpr float kStatusBarH         = 28.0f;
 
-inline constexpr float kRadiusControl      = 2.0f;    // Buttons, inputs, pills
-inline constexpr float kRadiusNode         = 6.0f;    // Node cards
+inline constexpr float kRadiusControl      = 4.0f;    // Buttons, inputs, pills
+inline constexpr float kRadiusNode         = 8.0f;    // Node cards
 inline constexpr float kStroke             = 1.0f;
 inline constexpr float kPixelSnap          = 0.5f;    // Add to 1px stroke coordinates
 
-inline constexpr float kNodeWidth          = 200.0f;
-inline constexpr float kNodeHeaderH        = 24.0f;
+inline constexpr float kNodeWidth          = 240.0f;
+inline constexpr float kNodeHeaderH        = 36.0f;
 inline constexpr float kNodePortRowH       = 24.0f;
-inline constexpr float kNodeTitleH         = 22.0f;
-inline constexpr float kNodeSummaryH       = 18.0f;
 inline constexpr float kNodePreviewH       = 28.0f;
 inline constexpr float kNodeBottomPad      = 8.0f;
-inline constexpr float kNodeSelectHalo     = 3.0f;    // Outer white halo offset
-inline constexpr float kPortRadius         = 4.0f;
+inline constexpr float kPortRadius         = 4.5f;
 inline constexpr float kPortRadiusHover    = 6.0f;
-inline constexpr float kPortLabelInset     = 8.0f;
-inline constexpr float kPortLabelColumnGap = 24.0f;
+inline constexpr float kPortLabelInset     = 14.0f;
 inline constexpr float kPortSnapRadius     = 18.0f;
 inline constexpr float kPortDragScale      = 1.35f;
 
@@ -161,8 +166,6 @@ inline constexpr float kGridMajor          = 100.0f;
 inline constexpr float kZoomMin            = 0.25f;
 inline constexpr float kZoomMax            = 2.50f;
 inline constexpr float kZoomLodThreshold   = 0.50f;   // Below: simplified micro-previews
-
-inline constexpr float kHeaderLetterSpacingEm = 0.08f;
 } // namespace metrics
 
 /// Hazard thresholds that switch a control to the 45-degree hatched warning banner.

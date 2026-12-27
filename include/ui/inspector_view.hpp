@@ -65,7 +65,8 @@ public:
 float RenderInspectorBody(ViewCtx& ctx, const D2D1_RECT_F& rect);
 
 /// Draws the centered Settings modal over a dimmed backdrop when frame.settingsOpen.
-void RenderSettingsModal(ViewCtx& ctx);
+/// Returns how far the current tab can scroll (0 = everything fits).
+float RenderSettingsModal(ViewCtx& ctx);
 
 /// Handles Node* / Link* / Bank* commands. Returns true when handled.
 bool HandleInspectorCmd(EditorServices& svc, const Cmd& cmd, const std::wstring* text);

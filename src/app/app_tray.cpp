@@ -97,13 +97,13 @@ void App::UpdateTrayTooltip(HWND hwnd) noexcept {
     const std::wstring profName = mask::rules::Utf8ToWide(ActiveDoc().Data().bank.name);
     const bool paused = sharedState_.automationPaused.load(std::memory_order_acquire);
 
-    const wchar_t* stateLabel = runActive_ ? (paused ? L"Paused" : L"Running") : L"Ready";
+    const wchar_t* stateLabel = runActive_ ? (paused ? L"Paused" : L"Running") : L"Stopped";
 
     swprintf_s(
         nid.szTip,
         L"Mask \u2014 %.*ls [%ls]",
         48,
-        profName.empty() ? L"Bank 01" : profName.c_str(),
+        profName.empty() ? L"Profile 1" : profName.c_str(),
         stateLabel
     );
     (void)Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -205,8 +205,8 @@ void App::ShowTrayContextMenu(HWND hwnd) noexcept {
     }
     const bool paused = sharedState_.automationPaused.load(std::memory_order_acquire);
     AppendMenuW(menu, MF_STRING, kTrayCmdOpen, L"Open Mask");
-    AppendMenuW(menu, MF_STRING, kTrayCmdPause, paused ? L"Resume Engine" : L"Pause Engine");
-    AppendMenuW(menu, MF_STRING, kTrayCmdStopAll, L"Stop All Rules");
+    AppendMenuW(menu, MF_STRING, kTrayCmdPause, paused ? L"Resume" : L"Pause");
+    AppendMenuW(menu, MF_STRING, kTrayCmdStopAll, L"Stop everything");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
 

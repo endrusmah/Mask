@@ -1,7 +1,7 @@
 #pragma once
 
-// Three-pane collapsible monochrome Swiss Instrument shell: state, animated layout,
-// top bar, node palette, canvas header, inspector pane, and top-level overlays.
+// Three-pane collapsible shell: state, animated layout, top bar, node palette, canvas toolbar,
+// inspector pane, status bar, and top-level overlays (menus, popovers, tooltips, dialogs).
 
 #include "graph/graph_types.hpp"
 #include "ui/theme_monochrome.hpp"
@@ -14,32 +14,64 @@
 
 namespace mask::ui {
 
+/// Transient popovers owned by the shell; at most one is open.
+enum class Popover : uint8_t {
+    None = 0,
+    FileMenu,
+    Status,
+    Shortcuts,
+    NodeMenu,
+    LinkMenu
+};
+
 struct ShellState {
     bool         leftCollapsed{false};
     bool         rightCollapsed{false};
+    bool         leftRail{false};    // Effective: collapsed by the user or by a narrow window
+    bool         rightRail{false};
+    bool         preferLeft{false};  // Which panel keeps its width when only one fits
     float        leftExpandedW{metrics::kLeftDefaultW};
     float        rightExpandedW{metrics::kRightDefaultW};
     float        leftCurrentW{metrics::kLeftDefaultW};
     float        rightCurrentW{metrics::kRightDefaultW};
     std::wstring paletteFilter{};
     float        paletteScroll{0.0f};
+    int          paletteJump{-1};    // Scroll this category into view on the next frame
     bool         sectionOpen[4]{true, true, true, true};
-    bool         fileMenuOpen{false};
+    Popover      popover{Popover::None};
+    float        menuX{0.0f};        // Context menu origin
+    float        menuY{0.0f};
     int          zoomPct{100};
     bool         gridSnap{true};
     bool         canUndo{false};
     bool         canRedo{false};
     float        inspectorContentH{0.0f};
+    float        settingsMaxScroll{0.0f};
     int          dividerDragging{0}; // 0=none, 1=left, 2=right
     bool         zenSavedLeft{false};
     bool         zenSavedRight{false};
+    int          dragKind{-1};       // NodeKind being dragged out of the palette, -1 = none
+
+    Cmd          focus{};            // Keyboard focus (Tab); None = no ring
+    Cmd          tipTarget{};        // Tooltip hover tracking
+    float        tipSince{0.0f};
 
     void ToggleLeft() noexcept {
-        leftCollapsed = !leftCollapsed;
+        if (leftRail) {
+            leftCollapsed = false;
+            preferLeft = true;
+        } else {
+            leftCollapsed = true;
+        }
     }
 
     void ToggleRight() noexcept {
-        rightCollapsed = !rightCollapsed;
+        if (rightRail) {
+            rightCollapsed = false;
+            preferLeft = false;
+        } else {
+            rightCollapsed = true;
+        }
     }
 
     void ToggleZen() noexcept {
@@ -83,6 +115,7 @@ struct ShellState {
 
 struct ShellLayout {
     D2D1_RECT_F topBar{};
+    D2D1_RECT_F statusBar{};
     D2D1_RECT_F leftPanel{};
     D2D1_RECT_F leftDivider{};
     D2D1_RECT_F canvasHeader{};
@@ -101,6 +134,7 @@ void RenderTopBar(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) no
 void RenderPalette(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) noexcept;
 void RenderCanvasHeader(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) noexcept;
 void RenderInspectorPane(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) noexcept;
+void RenderStatusBar(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) noexcept;
 void RenderShellOverlays(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) noexcept;
 
 /// Draws top bar, left palette, canvas header, and right inspector pane.

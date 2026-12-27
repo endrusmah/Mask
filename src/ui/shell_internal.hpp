@@ -1,7 +1,7 @@
 #pragma once
 
-// Private helpers shared across shell_topbar.cpp, shell_palette.cpp,
-// shell_inspector.cpp, and shell_overlays.cpp.
+// Private helpers shared across shell_layout.cpp, shell_topbar.cpp, shell_palette.cpp,
+// shell_inspector.cpp, shell_statusbar.cpp and shell_overlays.cpp.
 
 #include "ui/shell_view.hpp"
 #include "ui/ui_gpu_renderer.hpp"
@@ -16,22 +16,16 @@
 
 namespace mask::ui::shell {
 
-// ---- Layout constants (logical DIPs) -------------------------------------------------
-inline constexpr float kPadX             = 10.0f;
-inline constexpr float kPaletteSearchH   = 26.0f;
-inline constexpr float kPaletteSearchPad = 8.0f;
-inline constexpr float kPaletteSectionH  = 24.0f;
-inline constexpr float kPaletteTileH     = 38.0f;
-inline constexpr float kPaletteTileGap   = 2.0f;
-inline constexpr float kPaletteFooterH   = 38.0f; // Two crisp rows so full labels never clip at 200px
-inline constexpr float kRailBtnSize      = 24.0f;
-inline constexpr float kTopBtnH          = 26.0f;
-inline constexpr float kTopActionH       = 28.0f;
-inline constexpr float kCaptionBtnW      = 38.0f;
-inline constexpr float kCanvasBtnH       = 20.0f;
-inline constexpr float kFileMenuW        = 176.0f;
-inline constexpr float kFileMenuRowH     = 30.0f;
-inline constexpr float kFileMenuPadY     = 4.0f;
+// ---- Layout constants (logical DIPs, 4 px rhythm) -------------------------------------
+inline constexpr float kPadX             = 12.0f;
+inline constexpr float kPaletteSearchH   = 28.0f;
+inline constexpr float kPaletteSectionH  = 28.0f;
+inline constexpr float kPaletteRowH      = 28.0f;
+inline constexpr float kBtnH             = 32.0f;
+inline constexpr float kToolBtn          = 28.0f;
+inline constexpr float kCaptionBtnW      = 46.0f;
+inline constexpr float kMenuRowH         = 30.0f;
+inline constexpr float kMenuPadY         = 4.0f;
 
 // ---- Geometry helpers ----------------------------------------------------------------
 [[nodiscard]] inline float RectW(const D2D1_RECT_F& r) noexcept { return r.right - r.left; }
@@ -70,6 +64,18 @@ inline void StrokeBorder(GpuCanvas& canvas, const D2D1_RECT_F& r, float radius, 
     canvas.StrokeRoundRect(sr, radius, rgb, width, alpha);
 }
 
+/// Thin scroll position marker on the right edge; nothing when the content fits.
+inline void ScrollThumb(GpuCanvas& canvas, const MonoPalette& pal, const D2D1_RECT_F& view, float contentH,
+                        float scroll, float alpha = 1.0f) noexcept {
+    const float viewH = RectH(view);
+    if (contentH <= viewH + 1.0f || viewH < 24.0f) {
+        return;
+    }
+    const float thumbH = std::max(28.0f, viewH * viewH / contentH);
+    const float y = view.top + (viewH - thumbH) * std::clamp(scroll / (contentH - viewH), 0.0f, 1.0f);
+    canvas.FillRoundRect(D2D1::RectF(view.right - 5.0f, y + 2.0f, view.right - 2.0f, y + thumbH - 2.0f), 1.5f, pal.borderHover, alpha);
+}
+
 // ---- Divider drag hits (cmd.kind == None, cmd.a == 1 left / 2 right) -----------------
 inline void PushDividerHit(HitList& hits, const D2D1_RECT_F& r, int side) noexcept {
     if (!IsNonEmpty(r)) {
@@ -83,47 +89,35 @@ inline void PushDividerHit(HitList& hits, const D2D1_RECT_F& r, int side) noexce
     hits.Push(h);
 }
 
-// ---- Top bar shared anchor (keeps File popover aligned under the File button) --------
-struct TopBarAnchors {
-    D2D1_RECT_F settingsBtn{};
+// ---- Top bar geometry (shared with the popovers that hang from it) -------------------
+struct TopBarLayout {
+    D2D1_RECT_F brand{};
     D2D1_RECT_F fileBtn{};
-    float       leftZoneEndX{0.0f};
-    bool        showSubtitle{true};
-    bool        compactFileBtn{false};
+    D2D1_RECT_F tabs[3]{};
+    D2D1_RECT_F status{};
+    D2D1_RECT_F pauseBtn{};   // Empty while stopped
+    D2D1_RECT_F runBtn{};
+    D2D1_RECT_F stopBtn{};    // Emergency stop
+    D2D1_RECT_F gearBtn{};
+    D2D1_RECT_F minBtn{};
+    D2D1_RECT_F maxBtn{};
+    D2D1_RECT_F closeBtn{};
+    bool        showWordmark{true};
+    bool        showTabNames{true};
+    bool        showStatusText{true};
 };
+[[nodiscard]] TopBarLayout ComputeTopBar(const GpuCanvas& canvas, const UiFrame& frame, const D2D1_RECT_F& bar) noexcept;
 
-[[nodiscard]] inline TopBarAnchors ComputeTopBarAnchors(const GpuCanvas& canvas, const D2D1_RECT_F& topBar) noexcept {
-    TopBarAnchors a{};
-    const float barW = RectW(topBar);
-    a.showSubtitle = barW >= 1160.0f;
-    a.compactFileBtn = barW < 920.0f;
-
-    const float cy = (topBar.top + topBar.bottom) * 0.5f;
-    const float btnTop = cy - kTopBtnH * 0.5f;
-    const float btnBot = cy + kTopBtnH * 0.5f;
-
-    float x = topBar.left + 12.0f;
-    x += 18.0f + 8.0f; // MaskGlyph + gap
-
-    const float brandW = std::max(44.0f, canvas.MeasureTextEx(L"MASK", GpuCanvas::UiFont::Brand, 0.04f));
-    x += brandW;
-
-    if (a.showSubtitle) {
-        x += 8.0f;
-        const float subW = canvas.MeasureTextEx(L"// INPUT AUTOMATION", GpuCanvas::UiFont::MonoSmall);
-        x += std::max(108.0f, subW);
-    }
-
-    x += 10.0f;
-    a.settingsBtn = D2D1::RectF(x, btnTop, x + kTopBtnH, btnBot);
-    x = a.settingsBtn.right + 4.0f;
-
-    const float fileW = a.compactFileBtn ? kTopBtnH : 54.0f;
-    a.fileBtn = D2D1::RectF(x, btnTop, x + fileW, btnBot);
-    x = a.fileBtn.right + 10.0f;
-    a.leftZoneEndX = x;
-    return a;
-}
+/// What the status chip says: hardware problems first, then the run state.
+struct StatusText {
+    const wchar_t* chip;
+    const wchar_t* title;
+    const wchar_t* help;
+    bool           problem;
+};
+[[nodiscard]] StatusText DescribeStatus(const UiFrame& frame) noexcept;
+/// "Registered 1,000 of 1,000 inputs"; empty when nothing was sent yet.
+[[nodiscard]] std::wstring DeliverySentence(const UiFrame& frame);
 
 // ---- Formatting & string helpers -----------------------------------------------------
 [[nodiscard]] inline std::wstring FormatCommaU64(uint64_t value) {
@@ -175,16 +169,6 @@ struct TopBarAnchors {
         out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
     }
     return out;
-}
-
-[[nodiscard]] inline Icon CategoryIcon(mask::graph::NodeCategory cat) noexcept {
-    switch (cat) {
-    case mask::graph::NodeCategory::Trigger: return Icon::CategoryTrigger;
-    case mask::graph::NodeCategory::Logic:   return Icon::CategoryLogic;
-    case mask::graph::NodeCategory::Action:  return Icon::CategoryAction;
-    case mask::graph::NodeCategory::System:  return Icon::CategorySystem;
-    default:                                 return Icon::CategoryTrigger;
-    }
 }
 
 [[nodiscard]] inline size_t CategoryIndex(mask::graph::NodeCategory cat) noexcept {

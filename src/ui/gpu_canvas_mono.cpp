@@ -1,8 +1,7 @@
 // Monochrome v3 GpuCanvas Direct2D 1.1 + DirectWrite primitives.
 // Owner: UI-foundation specialist.
 //
-// Owns dedicated UiFont formats (sans + tabular mono), tracked TextEx/MeasureTextEx via
-// IDWriteTextLayout1::SetCharacterSpacing, device-pixel snapping, 45-degree diagonal hatching,
+// Owns dedicated UiFont formats (sans + tabular mono), TextEx/MeasureTextEx with cached layouts, device-pixel snapping, 45-degree diagonal hatching,
 // dashed rects, and rounded-elbow orthogonal wire paths with optional animated marching ants.
 
 #include "ui/ui_gpu_renderer.hpp"
@@ -11,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cwchar>
+#include <string_view>
 #include <vector>
 
 namespace mask::ui {
@@ -29,6 +30,19 @@ namespace {
     default:
         return false;
     }
+}
+
+[[nodiscard]] uint64_t HashMix(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+    return h * 0xFF51AFD7ED558CCDULL;
+}
+
+[[nodiscard]] uint64_t HashText(const wchar_t* text, UINT32 len) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (UINT32 i = 0U; i < len; ++i) {
+        h = (h ^ static_cast<uint64_t>(text[i])) * 0x100000001B3ULL;
+    }
+    return h;
 }
 
 [[nodiscard]] D2D1_RECT_F InsetStrokeRect(const D2D1_RECT_F& r, float width) noexcept {
@@ -68,22 +82,46 @@ void GpuCanvas::CreateMonoTextFormats() noexcept {
                         : (FontExists(L"JetBrains Mono") ? L"JetBrains Mono"
                         : (FontExists(L"Consolas") ? L"Consolas" : text));
 
-    monoFormats_[static_cast<size_t>(UiFont::Brand)]      = MakeFormat(disp, 13.0f, DWRITE_FONT_WEIGHT_BOLD);
-    monoFormats_[static_cast<size_t>(UiFont::Header)]     = MakeFormat(disp, 11.0f, DWRITE_FONT_WEIGHT_BOLD);
-    monoFormats_[static_cast<size_t>(UiFont::Body)]       = MakeFormat(text, 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    monoFormats_[static_cast<size_t>(UiFont::BodyStrong)] = MakeFormat(text, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    monoFormats_[static_cast<size_t>(UiFont::Mono)]       = MakeFormat(mono, 11.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    monoFormats_[static_cast<size_t>(UiFont::MonoSmall)]  = MakeFormat(mono, 10.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    monoFormats_[static_cast<size_t>(UiFont::MonoBold)]   = MakeFormat(mono, 11.0f, DWRITE_FONT_WEIGHT_BOLD);
-    monoFormats_[static_cast<size_t>(UiFont::MonoLarge)]  = MakeFormat(mono, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    const wchar_t* glyph = FontExists(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+    const auto set = [this](UiFont f, const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight) {
+        monoFormats_[static_cast<size_t>(f)] = MakeFormat(family, size, weight);
+    };
+    set(UiFont::Brand,      disp,  15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    set(UiFont::Header,     text,  12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    set(UiFont::Body,       text,  13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    set(UiFont::BodyStrong, text,  13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    set(UiFont::Small,      text,  11.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    set(UiFont::Title,      disp,  18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    set(UiFont::Mono,       mono,  12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    set(UiFont::MonoSmall,  mono,  11.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    set(UiFont::MonoBold,   mono,  12.0f, DWRITE_FONT_WEIGHT_BOLD);
+    set(UiFont::MonoLarge,  mono,  16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    set(UiFont::Glyph,      glyph, 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
 }
 
 void GpuCanvas::ReleaseMonoTextFormats() noexcept {
+    layoutCache_.clear();
+    widthCache_.clear();
+    for (auto& e : ellipsis_) {
+        e.Reset();
+    }
     for (IDWriteTextFormat*& fmt : monoFormats_) {
         if (fmt != nullptr) {
             fmt->Release();
             fmt = nullptr;
         }
+    }
+}
+
+void GpuCanvas::TrimTextCaches() noexcept {
+    ++frameNo_;
+    constexpr size_t   kMaxEntries = 768U;
+    constexpr uint64_t kKeepFrames = 60U;
+    if (layoutCache_.size() > kMaxEntries) {
+        std::erase_if(layoutCache_, [this](const auto& e) { return e.second.lastFrame + kKeepFrames < frameNo_; });
+    }
+    if (widthCache_.size() > kMaxEntries) {
+        std::erase_if(widthCache_, [this](const auto& e) { return e.second.lastFrame + kKeepFrames < frameNo_; });
     }
 }
 
@@ -114,40 +152,66 @@ void GpuCanvas::TextEx(const wchar_t* text, UiFont font, const D2D1_RECT_F& r, U
         return;
     }
 
-    const bool useTabular = IsMonoFont(font) && static_cast<bool>(tabularTypography_);
-    const bool useSpacing = std::fabs(letterSpacingEm) > 0.0001f;
+    const bool  useTabular = IsMonoFont(font) && static_cast<bool>(tabularTypography_);
+    const float scale = textScale_;
+    // Sizes are kept to a quarter DIP so a panel being resized does not create a layout per frame.
+    const float boxW = std::max(1.0f, std::round((r.right - r.left) / scale * 4.0f) * 0.25f);
+    const float boxH = std::max(1.0f, std::round((r.bottom - r.top) / scale * 4.0f) * 0.25f);
+
+    uint64_t key = HashText(text, len);
+    key = HashMix(key, static_cast<uint64_t>(font) | (static_cast<uint64_t>(h) << 8U) | (static_cast<uint64_t>(v) << 16U));
+    key = HashMix(key, std::bit_cast<uint32_t>(boxW));
+    key = HashMix(key, (static_cast<uint64_t>(std::bit_cast<uint32_t>(boxH)) << 32U) | std::bit_cast<uint32_t>(letterSpacingEm));
+
+    CachedLayout& entry = layoutCache_[key];
+    if (!entry.layout || entry.text != std::wstring_view(text, len)) {
+        entry.text.assign(text, len);
+        if (FAILED(dwriteFactory_->CreateTextLayout(text, len, fmt, boxW, boxH, entry.layout.Put())) || !entry.layout) {
+            layoutCache_.erase(key);
+            return;
+        }
+        IDWriteTextLayout* layout = entry.layout.Get();
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        layout->SetTextAlignment(h);
+        layout->SetParagraphAlignment(v);
+        auto& ellipsis = ellipsis_[static_cast<size_t>(font)];
+        if (!ellipsis) {
+            (void)dwriteFactory_->CreateEllipsisTrimmingSign(fmt, ellipsis.Put());
+        }
+        if (ellipsis && font != UiFont::Glyph) {
+            const DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0U, 0U };
+            layout->SetTrimming(&trimming, ellipsis.Get());
+        }
+        ApplyLayoutFeatures(layout, len, fmt->GetFontSize(), letterSpacingEm, useTabular, tabularTypography_.Get());
+    }
+    entry.lastFrame = frameNo_;
 
     solidBrush_->SetColor(D2D1::ColorF(rgb, a));
-
-    if (!useTabular && !useSpacing) {
-        fmt->SetTextAlignment(h);
-        fmt->SetParagraphAlignment(v);
-        d2dContext_->DrawText(text, len, fmt, r, solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    const D2D1_POINT_2F origin = D2D1::Point2F(r.left, r.top);
+    if (std::fabs(scale - 1.0f) < 0.001f) {
+        d2dContext_->DrawTextLayout(origin, entry.layout.Get(), solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         return;
     }
+    D2D1_MATRIX_3X2_F prev{};
+    d2dContext_->GetTransform(&prev);
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, origin) * *D2D1::Matrix3x2F::ReinterpretBaseType(&prev));
+    d2dContext_->DrawTextLayout(origin, entry.layout.Get(), solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    d2dContext_->SetTransform(prev);
+}
 
-    const float boxW = std::max(1.0f, r.right - r.left);
-    const float boxH = std::max(1.0f, r.bottom - r.top);
-    detail::ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(dwriteFactory_->CreateTextLayout(text, len, fmt, boxW, boxH, layout.Put())) || !layout) {
-        fmt->SetTextAlignment(h);
-        fmt->SetParagraphAlignment(v);
-        d2dContext_->DrawText(text, len, fmt, r, solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+void GpuCanvas::FillDots(const float* xy, size_t count, float half, UINT32 rgb) noexcept {
+    if (!d2dContext_ || !solidBrush_ || xy == nullptr) {
         return;
     }
-
-    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    layout->SetTextAlignment(h);
-    layout->SetParagraphAlignment(v);
-
-    DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0U, 0U };
-    detail::ComPtr<IDWriteInlineObject> ellipsis;
-    if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(fmt, ellipsis.Put())) && ellipsis) {
-        layout->SetTrimming(&trimming, ellipsis.Get());
+    solidBrush_->SetColor(D2D1::ColorF(rgb, 1.0f));
+    const D2D1_ANTIALIAS_MODE prevAA = d2dContext_->GetAntialiasMode();
+    d2dContext_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    for (size_t i = 0U; i < count; ++i) {
+        const float x = xy[i * 2U];
+        const float y = xy[i * 2U + 1U];
+        d2dContext_->FillRectangle(D2D1::RectF(x - half, y - half, x + half, y + half), solidBrush_.Get());
     }
-
-    ApplyLayoutFeatures(layout.Get(), len, fmt->GetFontSize(), letterSpacingEm, useTabular, tabularTypography_.Get());
-    d2dContext_->DrawTextLayout(D2D1::Point2F(r.left, r.top), layout.Get(), solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    d2dContext_->SetAntialiasMode(prevAA);
 }
 
 float GpuCanvas::MeasureTextEx(const wchar_t* text, UiFont font, float letterSpacingEm) const noexcept {
@@ -159,6 +223,13 @@ float GpuCanvas::MeasureTextEx(const wchar_t* text, UiFont font, float letterSpa
         return 0.0f;
     }
     const UINT32 len = static_cast<UINT32>(std::wcslen(text));
+    const uint64_t key = HashMix(HashText(text, len),
+                                 (static_cast<uint64_t>(font) << 32U) | std::bit_cast<uint32_t>(letterSpacingEm));
+    CachedWidth& entry = widthCache_[key];
+    entry.lastFrame = frameNo_;
+    if (entry.width > 0.0f && entry.text == std::wstring_view(text, len)) {
+        return entry.width;
+    }
     detail::ComPtr<IDWriteTextLayout> layout;
     if (FAILED(dwriteFactory_->CreateTextLayout(text, len, fmt, 4096.0f, 128.0f, layout.Put())) || !layout) {
         return 0.0f;
@@ -168,7 +239,9 @@ float GpuCanvas::MeasureTextEx(const wchar_t* text, UiFont font, float letterSpa
                         IsMonoFont(font) && static_cast<bool>(tabularTypography_), tabularTypography_.Get());
     DWRITE_TEXT_METRICS m{};
     layout->GetMetrics(&m);
-    return m.widthIncludingTrailingWhitespace;
+    entry.text.assign(text, len);
+    entry.width = m.widthIncludingTrailingWhitespace;
+    return entry.width;
 }
 
 float GpuCanvas::SnapCoord(float dip) const noexcept {

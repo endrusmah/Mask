@@ -1,8 +1,9 @@
 // Settings modal: centered 760x540 panel over a dimmed backdrop with a tab rail
-// (GENERAL / APPEARANCE / PERFORMANCE / SAFETY & HOTKEYS / HARDWARE). Engineering detail is
-// only shown inside the collapsed DIAGNOSTICS section of the HARDWARE tab.
+// (General / Appearance / Performance / Safety and hotkeys / Devices). Engineering detail is
+// only shown inside the collapsed Diagnostics section of the Devices tab.
 
 #include "inspector_internal.hpp"
+#include "shell_internal.hpp"
 
 #include "persist/app_model.hpp"
 #include "persist/app_settings.hpp"
@@ -29,7 +30,7 @@ constexpr float kTabH     = 34.0f;
 constexpr float kPadX     = 24.0f;
 constexpr int   kTabCount = 5;
 
-const wchar_t* const kTabNames[kTabCount] = {L"GENERAL", L"APPEARANCE", L"PERFORMANCE", L"SAFETY & HOTKEYS", L"HARDWARE"};
+const wchar_t* const kTabNames[kTabCount] = {L"General", L"Appearance", L"Performance", L"Safety and hotkeys", L"Devices"};
 
 /// Static dropdown tables for the hardware presets (0 mouse, 1 keyboard, 2 gamepad).
 template <size_t N>
@@ -67,7 +68,7 @@ int PresetIndex(const mask::app::HardwareProfilePreset (&presets)[N], const wcha
 Cmd Tog(SettingsFlag flag) { return Cmd{CmdKind::SettingsToggle, static_cast<int32_t>(flag), -1, 0.0}; }
 Cmd Val(SettingsField field) { return Cmd{CmdKind::SettingsSetValue, static_cast<int32_t>(field), -1, 0.0}; }
 
-std::wstring HotkeyName(uint16_t vk) { return vk != 0U ? mask::graph::KeyDisplayName(vk) : std::wstring(L"NOT SET"); }
+std::wstring HotkeyName(uint16_t vk) { return vk != 0U ? mask::graph::KeyDisplayName(vk) : std::wstring(L"Click to set"); }
 
 void HotkeyRow(Flow& f, const wchar_t* label, uint16_t vk, int which, const wchar_t* clearLabel) {
     const RowArea a = insp::Row(f, label);
@@ -82,14 +83,14 @@ void HotkeyRow(Flow& f, const wchar_t* label, uint16_t vk, int which, const wcha
 }
 
 void TabGeneral(Flow& f, const AppSettings& s) {
-    insp::Section(f, L"STARTUP");
+    insp::Section(f, L"Startup");
     insp::ToggleRow(f, L"Start with Windows", s.startWithWindows, Tog(SettingsFlag::StartWithWindows));
     insp::ToggleRow(f, L"Start minimized", s.startMinimized, Tog(SettingsFlag::StartMinimized));
-    insp::Section(f, L"WINDOW");
+    insp::Section(f, L"Window");
     insp::ToggleRow(f, L"Minimize to the system tray", s.minimizeToTray, Tog(SettingsFlag::MinimizeToTray));
     insp::ToggleRow(f, L"Always on top", s.alwaysOnTop, Tog(SettingsFlag::AlwaysOnTop));
     insp::ToggleRow(f, L"Remember window size and position", s.rememberWindowBounds, Tog(SettingsFlag::RememberBounds));
-    insp::Section(f, L"EDITING");
+    insp::Section(f, L"Editing");
     insp::ToggleRow(f, L"Ask before deleting nodes", s.confirmDelete, Tog(SettingsFlag::ConfirmDelete));
     insp::NumberSpec ns{};
     ns.value = static_cast<double>(s.autosaveDelayMs);
@@ -100,16 +101,16 @@ void TabGeneral(Flow& f, const AppSettings& s) {
     ns.unit = L"ms";
     ns.logScale = true;
     insp::NumberRow(f, L"Autosave after", ns, Val(SettingsField::AutosaveDelayMs));
-    insp::Section(f, L"DATA");
-    insp::ButtonPair(f, L"OPEN DATA FOLDER", Cmd{CmdKind::SettingsOpenDataFolder, -1, -1, 0.0}, ButtonStyle::Outline,
-                     Icon::Folder, L"RESET ALL SETTINGS", Cmd{CmdKind::SettingsResetAll, -1, -1, 0.0}, ButtonStyle::Hazard,
+    insp::Section(f, L"Data");
+    insp::ButtonPair(f, L"Open data folder", Cmd{CmdKind::SettingsOpenDataFolder, -1, -1, 0.0}, ButtonStyle::Outline,
+                     Icon::Folder, L"Reset all settings", Cmd{CmdKind::SettingsResetAll, -1, -1, 0.0}, ButtonStyle::Hazard,
                      Icon::Warning);
 }
 
 void TabAppearance(Flow& f, const AppSettings& s) {
-    insp::Section(f, L"THEME");
+    insp::Section(f, L"Look");
     {
-        static const wchar_t* const kL[] = {L"OBSIDIAN", L"PAPER"};
+        static const wchar_t* const kL[] = {L"Dark", L"Light"};
         insp::ChoiceSpec c{};
         c.labels = kL;
         c.count = 2;
@@ -118,7 +119,7 @@ void TabAppearance(Flow& f, const AppSettings& s) {
         insp::ChoiceRow(f, L"Theme", c, Cmd{CmdKind::SettingsSetTheme, -1, -1, 0.0});
     }
     {
-        static const wchar_t* const kL[] = {L"FULL", L"REDUCED", L"OFF"};
+        static const wchar_t* const kL[] = {L"Full", L"Reduced", L"Off"};
         insp::ChoiceSpec c{};
         c.labels = kL;
         c.count = 3;
@@ -136,17 +137,44 @@ void TabAppearance(Flow& f, const AppSettings& s) {
         ns.unit = L"%";
         insp::NumberRow(f, L"Interface size", ns, Cmd{CmdKind::SettingsSetUiScale, -1, -1, 0.0});
     }
-    insp::Section(f, L"INSPECTOR");
-    insp::ToggleRow(f, L"Open the inspector when double-clicking a node or wire", s.showSignalView,
+    insp::Section(f, L"Settings panel");
+    insp::ToggleRow(f, L"Open it when you double-click a node", s.showSignalView,
                     Tog(SettingsFlag::InspectorAutoExpand));
 }
 
 void TabPerformance(Flow& f, const AppSettings& s) {
-    insp::Section(f, L"ENGINE");
+    // ---- Registration: does every click and key press count, and how long is each held ----
+    insp::Section(f, L"Sending clicks and keys");
     {
-        static const wchar_t* const kL[] = {L"BALANCED", L"MAX PERFORMANCE", L"ECO"};
-        static const wchar_t* const kS[] = {L"BALANCED", L"MAX", L"ECO"};
-        static const DropdownOption kO[] = {{L"Balanced", 0.0}, {L"Max performance", 1.0}, {L"Eco", 2.0}};
+        static const wchar_t* const kL[] = {L"Every input counts", L"Slower, for games"};
+        insp::ChoiceSpec c{};
+        c.labels = kL;
+        c.count = 2;
+        c.current = static_cast<double>(s.registrationMode);
+        c.allowDropdown = false;
+        insp::ChoiceRow(f, L"Priority", c, Val(SettingsField::RegistrationMode));
+    }
+    if (s.registrationMode == 0U) {
+        insp::Paragraph(f, L"Every press and release is sent and checked, for clicks and key presses alike. "
+                           L"When too much is asked at once, Mask slows down instead of skipping.", f.ctx.pal.inkSecondary);
+    } else {
+        insp::Paragraph(f, L"Also keeps every click and key press down, and up, long enough for a game that only looks "
+                           L"once per frame. Fast flows run slower.", f.ctx.pal.inkSecondary);
+        insp::NumberSpec ns{};
+        ns.min = 1.0;
+        ns.max = 100.0;
+        ns.step = 1.0;
+        ns.unit = L"ms";
+        ns.value = static_cast<double>(s.frameSafeHoldMs);
+        insp::NumberRow(f, L"Hold at least", ns, Val(SettingsField::FrameSafeHoldMs));
+        ns.value = static_cast<double>(s.frameSafeGapMs);
+        insp::NumberRow(f, L"Wait at least", ns, Val(SettingsField::FrameSafeGapMs));
+    }
+    insp::Section(f, L"Power");
+    {
+        static const wchar_t* const kL[] = {L"Balanced", L"Fastest", L"Eco"};
+        static const wchar_t* const kS[] = {L"Balanced", L"Fast", L"Eco"};
+        static const DropdownOption kO[] = {{L"Balanced", 0.0}, {L"Fastest", 1.0}, {L"Eco", 2.0}};
         insp::ChoiceSpec c{};
         c.labels = kL;
         c.shortLabels = kS;
@@ -170,8 +198,8 @@ void TabPerformance(Flow& f, const AppSettings& s) {
         insp::ChoiceRow(f, L"Input checks per second", c, Val(SettingsField::PollHz));
     }
     {
-        static const wchar_t* const kL[] = {L"AUTO", L"MAXIMUM", L"ECO"};
-        static const DropdownOption kO[] = {{L"Auto", 0.0}, {L"Maximum", 1.0}, {L"Eco", 2.0}};
+        static const wchar_t* const kL[] = {L"Automatic", L"Highest", L"Eco"};
+        static const DropdownOption kO[] = {{L"Automatic", 0.0}, {L"Highest", 1.0}, {L"Eco", 2.0}};
         insp::ChoiceSpec c{};
         c.labels = kL;
         c.count = 3;
@@ -181,10 +209,10 @@ void TabPerformance(Flow& f, const AppSettings& s) {
         insp::ChoiceRow(f, L"Timing precision", c, Val(SettingsField::SpinPolicy));
     }
     insp::Paragraph(f,
-                    L"Maximum precision keeps clicks and delays exact at the cost of more CPU while a flow runs. "
+                    L"Highest precision keeps clicks and delays exact at the cost of more CPU while a flow runs. "
                     L"Eco saves power and is accurate to about a millisecond.",
                     f.ctx.pal.inkMuted);
-    insp::Section(f, L"BACKGROUND");
+    insp::Section(f, L"In the background");
     insp::ToggleRow(f, L"Use fewer resources when Mask is not focused", s.lowResourceWhenUnfocused,
                     Tog(SettingsFlag::LowResourceUnfocused));
     insp::ToggleRow(f, L"Free memory when minimized", s.trimMemoryWhenMinimized, Tog(SettingsFlag::TrimMemoryMinimized));
@@ -192,14 +220,12 @@ void TabPerformance(Flow& f, const AppSettings& s) {
 
 void TabSafety(Flow& f, const AppSettings& s) {
     ViewCtx& ctx = f.ctx;
-    insp::Section(f, L"EMERGENCY STOP");
+    insp::Section(f, L"Emergency stop");
     {
         const D2D1_RECT_F r = f.Take(f.rowH);
         if (f.Visible(r)) {
-            const std::wstring badge = L"PANIC: " + ctx.frame.panicLabel;
-            const float bw = std::min(f.Width() - insp::kToggleW - 16.0f,
-                                      ctx.canvas.MeasureTextEx(badge.c_str(), GpuCanvas::UiFont::MonoBold) + 40.0f);
-            HazardBanner(ctx, insp::CenterCtl(D2D1::RectF(r.left, r.top, r.left + bw, r.bottom)), badge.c_str());
+            ctx.canvas.TextEx(ctx.frame.panicLabel.c_str(), GpuCanvas::UiFont::MonoBold,
+                              D2D1::RectF(r.left, r.top, r.right - insp::kToggleW - 8.0f, r.bottom), ctx.pal.inkPrimary);
             const float cy = std::floor((r.top + r.bottom) * 0.5f - insp::kToggleH * 0.5f);
             Toggle(ctx, D2D1::RectF(r.right - insp::kToggleW, cy, r.right, cy + insp::kToggleH), s.panicChordEnabled,
                    Tog(SettingsFlag::PanicChord));
@@ -210,14 +236,14 @@ void TabSafety(Flow& f, const AppSettings& s) {
                         ctx.pal.inkMuted);
     } else {
         insp::Paragraph(f,
-                        L"Warning: the keyboard emergency stop is off. Only the PANIC button in the top bar can stop "
+                        L"Warning: the keyboard emergency stop is off. Only the stop button in the top bar can end "
                         L"a runaway flow.",
                         ctx.pal.inkPrimary, GpuCanvas::UiFont::BodyStrong);
     }
-    insp::Section(f, L"HOTKEYS");
-    HotkeyRow(f, L"Pause / resume", s.pauseHotkeyVk, 0, L"DEFAULT");
-    HotkeyRow(f, L"Stop all flows", s.stopAllHotkeyVk, 1, L"CLEAR");
-    insp::Section(f, L"PROTECTION");
+    insp::Section(f, L"Hotkeys");
+    HotkeyRow(f, L"Pause / resume", s.pauseHotkeyVk, 0, L"Default");
+    HotkeyRow(f, L"Stop all flows", s.stopAllHotkeyVk, 1, L"Clear");
+    insp::Section(f, L"Protection");
     insp::ToggleRow(f, L"Stop everything when the PC is locked", s.stopOnSessionLock, Tog(SettingsFlag::StopOnSessionLock));
     insp::ToggleRow(f, L"Pause while typing in Mask", s.suppressWhileTypingInApp, Tog(SettingsFlag::SuppressWhileTyping));
     insp::ToggleRow(f, L"Play a sound on start and stop", s.soundFeedback, Tog(SettingsFlag::SoundFeedback));
@@ -237,22 +263,22 @@ void TabHardware(Flow& f, const AppSettings& s) {
     ViewCtx& ctx = f.ctx;
     const UiFrame& fr = ctx.frame;
     const MonoPalette& pal = ctx.pal;
-    insp::Section(f, L"STATUS");
+    insp::Section(f, L"Status");
     {
-        const wchar_t* state = L"HARDWARE: STARTING";
+        const wchar_t* state = L"Starting";
         const wchar_t* help = L"Setting up the virtual mouse and keyboard.";
         switch (fr.hardware) {
         case HardwareState::Connected:
-            state = L"HARDWARE: CONNECTED";
+            state = L"Connected";
             help = L"Virtual mouse and keyboard are ready.";
             break;
         case HardwareState::Disconnected:
-            state = L"HARDWARE: DISCONNECTED";
-            help = L"The virtual devices are not available. Try Refresh, or restart Mask.";
+            state = L"Not connected";
+            help = L"The virtual devices are not available. Try again, or restart Mask as administrator.";
             break;
         case HardwareState::AdminRequired:
-            state = L"HARDWARE: ADMIN REQUIRED";
-            help = L"Mask needs administrator rights once to set up its virtual devices.";
+            state = L"Needs administrator";
+            help = L"Mask needs administrator rights to turn on its virtual mouse and keyboard.";
             break;
         case HardwareState::Starting:
         default:
@@ -267,7 +293,7 @@ void TabHardware(Flow& f, const AppSettings& s) {
             } else {
                 ctx.canvas.StrokeRoundRect(Snap(ctx.canvas, sq), 0.0f, pal.inkPrimary);
             }
-            ctx.canvas.TextEx(state, GpuCanvas::UiFont::MonoLarge, D2D1::RectF(r.left + 16.0f, r.top, r.right, r.bottom),
+            ctx.canvas.TextEx(state, GpuCanvas::UiFont::Brand, D2D1::RectF(r.left + 16.0f, r.top, r.right, r.bottom),
                               pal.inkPrimary);
         }
         insp::Paragraph(f, help, pal.inkSecondary);
@@ -276,20 +302,20 @@ void TabHardware(Flow& f, const AppSettings& s) {
         const D2D1_RECT_F r = f.Take(f.rowH);
         if (f.Visible(r)) {
             const float half = std::floor((r.right - r.left - 8.0f) * 0.5f);
-            Button(ctx, insp::CenterCtl(D2D1::RectF(r.left, r.top, r.left + half, r.bottom), f.rowH - 4.0f), L"REFRESH",
+            Button(ctx, insp::CenterCtl(D2D1::RectF(r.left, r.top, r.left + half, r.bottom), f.rowH - 4.0f), L"Try again",
                    Cmd{CmdKind::SettingsRefreshHardware, -1, -1, 0.0}, ButtonStyle::Outline, false, Icon::Redo);
-            ctx.canvas.TextEx(L"RUNNING AS ADMINISTRATOR", GpuCanvas::UiFont::MonoBold,
+            ctx.canvas.TextEx(L"Running as administrator", GpuCanvas::UiFont::Body,
                               D2D1::RectF(r.right - half, r.top, r.right, r.bottom), pal.inkSecondary,
                               DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     } else {
-        insp::ButtonPair(f, L"REFRESH", Cmd{CmdKind::SettingsRefreshHardware, -1, -1, 0.0}, ButtonStyle::Outline, Icon::Redo,
-                         L"RESTART AS ADMINISTRATOR", Cmd{CmdKind::SettingsRestartAsAdmin, -1, -1, 0.0},
+        insp::ButtonPair(f, L"Try again", Cmd{CmdKind::SettingsRefreshHardware, -1, -1, 0.0}, ButtonStyle::Outline, Icon::Redo,
+                         L"Restart as administrator", Cmd{CmdKind::SettingsRestartAsAdmin, -1, -1, 0.0},
                          fr.hardware == HardwareState::AdminRequired ? ButtonStyle::Primary : ButtonStyle::Outline, Icon::Lock);
     }
     insp::ToggleRow(f, L"Start as administrator automatically", s.autoElevateTask, Tog(SettingsFlag::AutoElevate));
 
-    insp::Section(f, L"VIRTUAL DEVICES");
+    insp::Section(f, L"What the virtual devices look like");
     struct DevRow {
         const wchar_t*        label;
         const DropdownOption* opts;
@@ -297,11 +323,11 @@ void TabHardware(Flow& f, const AppSettings& s) {
         int                   current;
     };
     const DevRow rows[3] = {
-        {L"VIRTUAL MOUSE", PresetOptions(0), static_cast<uint16_t>(mask::app::kMouseProfileCount),
+        {L"Mouse", PresetOptions(0), static_cast<uint16_t>(mask::app::kMouseProfileCount),
          PresetIndex(mask::app::kMouseProfiles, s.mouseProfileId)},
-        {L"VIRTUAL KEYBOARD", PresetOptions(1), static_cast<uint16_t>(mask::app::kKbProfileCount),
+        {L"Keyboard", PresetOptions(1), static_cast<uint16_t>(mask::app::kKbProfileCount),
          PresetIndex(mask::app::kKbProfiles, s.keyboardProfileId)},
-        {L"VIRTUAL GAMEPAD", PresetOptions(2), static_cast<uint16_t>(mask::app::kGamepadProfileCount),
+        {L"Gamepad", PresetOptions(2), static_cast<uint16_t>(mask::app::kGamepadProfileCount),
          PresetIndex(mask::app::kGamepadProfiles, s.gamepadProfileId)},
     };
     for (int i = 0; i < 3; ++i) {
@@ -318,7 +344,7 @@ void TabHardware(Flow& f, const AppSettings& s) {
         const D2D1_RECT_F r = f.Take(f.rowH, 4.0f);
         if (f.Visible(r)) {
             Divider(ctx, D2D1::RectF(r.left, r.top, r.right, r.top + 1.0f));
-            Button(ctx, insp::CenterCtl(D2D1::RectF(r.left, r.top + 2.0f, r.right, r.bottom)), L"DIAGNOSTICS",
+            Button(ctx, insp::CenterCtl(D2D1::RectF(r.left, r.top + 2.0f, r.right, r.bottom)), L"Diagnostics",
                    Cmd{CmdKind::SettingsToggleDiagnostics, -1, -1, 0.0}, ButtonStyle::Ghost, false,
                    fr.diagnosticsExpanded ? Icon::ChevronDown : Icon::ChevronRight);
         }
@@ -333,19 +359,16 @@ void TabHardware(Flow& f, const AppSettings& s) {
             const D2D1_RECT_F b1 = insp::CenterCtl(D2D1::RectF(r.left, r.top, r.left + w, r.bottom));
             const D2D1_RECT_F b2 = insp::CenterCtl(D2D1::RectF(r.left + w + 8.0f, r.top, r.left + 2.0f * w + 8.0f, r.bottom));
             const D2D1_RECT_F b3 = insp::CenterCtl(D2D1::RectF(r.right - w, r.top, r.right, r.bottom));
-            Button(ctx, b1, L"RUN SELF-TEST", Cmd{CmdKind::SettingsRunSelfTest, -1, -1, 0.0}, ButtonStyle::Outline, false, Icon::Play);
-            Button(ctx, b2, L"RUN BENCHMARK", Cmd{CmdKind::SettingsRunBenchmark, -1, -1, 0.0}, ButtonStyle::Outline, false, Icon::Play);
-            Button(ctx, b3, L"COPY", Cmd{CmdKind::SettingsCopyDiagnostics, -1, -1, 0.0}, ButtonStyle::Outline, false,
+            Button(ctx, b1, L"Run self-test", Cmd{CmdKind::SettingsRunSelfTest, -1, -1, 0.0}, ButtonStyle::Outline, false, Icon::Play);
+            Button(ctx, b2, L"Run benchmark", Cmd{CmdKind::SettingsRunBenchmark, -1, -1, 0.0}, ButtonStyle::Outline, false, Icon::Play);
+            Button(ctx, b3, L"Copy", Cmd{CmdKind::SettingsCopyDiagnostics, -1, -1, 0.0}, ButtonStyle::Outline, false,
                    Icon::Duplicate);
         }
     }
-    // Text box fills what is left of the panel; when the text is longer, its last lines show
+    // Fixed-height text box; when the text is longer, its last lines show
     // (results and the final verdict are at the end).
     const float boxTop = f.y + 2.0f;
-    const float boxBottom = f.clip.bottom - 16.0f;
-    if (boxBottom - boxTop < 40.0f) {
-        return;
-    }
+    const float boxBottom = boxTop + 180.0f;
     const D2D1_RECT_F box = D2D1::RectF(f.left, boxTop, f.right, boxBottom);
     ctx.canvas.FillRoundRect(box, metrics::kRadiusControl, pal.recessBg);
     ctx.canvas.StrokeRoundRect(Snap(ctx.canvas, box), metrics::kRadiusControl, pal.borderSubtle);
@@ -390,10 +413,10 @@ void TabHardware(Flow& f, const AppSettings& s) {
 //  Render
 // =====================================================================================
 
-void RenderSettingsModal(ViewCtx& ctx) {
+float RenderSettingsModal(ViewCtx& ctx) {
     const UiFrame& fr = ctx.frame;
     if (!fr.settingsOpen) {
-        return;
+        return 0.0f;
     }
     const MonoPalette& pal = ctx.pal;
     static const AppSettings kDefaults{};
@@ -410,15 +433,14 @@ void RenderSettingsModal(ViewCtx& ctx) {
     const float x0 = std::floor((fr.windowW - w) * 0.5f);
     const float y0 = std::floor((fr.windowH - h) * 0.5f);
     const D2D1_RECT_F panel = D2D1::RectF(x0, y0, x0 + w, y0 + h);
-    ctx.canvas.FillRoundRect(panel, 0.0f, pal.panelBg);
-    ctx.canvas.StrokeRoundRect(Snap(ctx.canvas, panel), 0.0f, pal.borderHover);
+    ctx.canvas.FillRoundRect(panel, 8.0f, pal.panelBg);
+    ctx.canvas.StrokeRoundRect(Snap(ctx.canvas, panel), 8.0f, pal.borderHover);
     ctx.hits.PushPassive(panel);
 
     // Header
     const D2D1_RECT_F header = D2D1::RectF(panel.left, panel.top, panel.right, panel.top + kHeaderH);
-    ctx.canvas.TextEx(L"SETTINGS", GpuCanvas::UiFont::Brand, D2D1::RectF(header.left + 20.0f, header.top, header.right - 60.0f, header.bottom),
-                      pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f,
-                      metrics::kHeaderLetterSpacingEm);
+    ctx.canvas.TextEx(L"Settings", GpuCanvas::UiFont::Title, D2D1::RectF(header.left + 20.0f, header.top, header.right - 60.0f, header.bottom),
+                      pal.inkPrimary);
     const float cb = 28.0f;
     const D2D1_RECT_F closeR = D2D1::RectF(header.right - 12.0f - cb, header.top + (kHeaderH - cb) * 0.5f, header.right - 12.0f,
                                            header.top + (kHeaderH + cb) * 0.5f);
@@ -428,14 +450,21 @@ void RenderSettingsModal(ViewCtx& ctx) {
     // Tab rail
     const int tab = std::clamp(fr.settingsTab, 0, kTabCount - 1);
     const D2D1_RECT_F rail = D2D1::RectF(panel.left + 1.0f, header.bottom + 1.0f, panel.left + kTabRailW, panel.bottom - 1.0f);
-    ctx.canvas.FillRoundRect(rail, 0.0f, pal.surfaceElevated);
     Divider(ctx, D2D1::RectF(rail.right, rail.top, rail.right + 1.0f, rail.bottom));
     for (int i = 0; i < kTabCount; ++i) {
         const float ty = rail.top + 12.0f + static_cast<float>(i) * (kTabH + 2.0f);
         const D2D1_RECT_F tr = D2D1::RectF(rail.left + 8.0f, ty, rail.right - 8.0f, ty + kTabH);
-        Button(ctx, tr, kTabNames[i], Cmd{CmdKind::SettingsTab, i, -1, 0.0}, ButtonStyle::Ghost, i == tab);
+        const Cmd cmd{CmdKind::SettingsTab, i, -1, 0.0};
+        if (i == tab) {
+            ctx.canvas.FillRoundRect(tr, metrics::kRadiusControl, pal.selectFill);
+        } else if (fr.IsHovered(cmd)) {
+            ctx.canvas.FillRoundRect(tr, metrics::kRadiusControl, pal.surfaceElevated);
+        }
+        ctx.canvas.TextEx(kTabNames[i], i == tab ? GpuCanvas::UiFont::BodyStrong : GpuCanvas::UiFont::Body,
+                          D2D1::RectF(tr.left + 12.0f, tr.top, tr.right - 8.0f, tr.bottom), i == tab ? pal.selectInk : pal.inkSecondary);
+        ctx.hits.PushClick(tr, cmd);
     }
-    ctx.canvas.TextEx(L"MASK 3.0", GpuCanvas::UiFont::MonoSmall,
+    ctx.canvas.TextEx(L"Mask 3.0", GpuCanvas::UiFont::Small,
                       D2D1::RectF(rail.left + 16.0f, rail.bottom - 30.0f, rail.right - 8.0f, rail.bottom - 10.0f), pal.inkMuted);
 
     // Content
@@ -444,10 +473,11 @@ void RenderSettingsModal(ViewCtx& ctx) {
     f.clip = content;
     f.left = content.left + kPadX;
     f.right = content.right - kPadX;
-    f.y = content.top + 6.0f;
+    f.y = content.top + 6.0f - fr.settingsScroll;
     f.rowH = 32.0f;
     f.labelW = std::clamp(std::floor((f.right - f.left) * 0.42f), 150.0f, 230.0f);
     ctx.canvas.PushClip(content);
+    ctx.hits.SetClip(&content);
     switch (tab) {
     case 0: TabGeneral(f, s); break;
     case 1: TabAppearance(f, s); break;
@@ -455,7 +485,11 @@ void RenderSettingsModal(ViewCtx& ctx) {
     case 3: TabSafety(f, s); break;
     default: TabHardware(f, s); break;
     }
+    ctx.hits.SetClip(nullptr);
+    const float contentH = f.y + fr.settingsScroll - content.top + 16.0f;
+    shell::ScrollThumb(ctx.canvas, pal, content, contentH, fr.settingsScroll);
     ctx.canvas.PopClip();
+    return std::max(0.0f, contentH - (content.bottom - content.top));
 }
 
 // =====================================================================================
@@ -578,6 +612,15 @@ bool HandleSettingsCmd(EditorServices& svc, const Cmd& cmd, const std::wstring* 
             break;
         case SettingsField::AutosaveDelayMs:
             s.autosaveDelayMs = static_cast<uint32_t>(std::clamp(iv, 200L, 30000L));
+            break;
+        case SettingsField::RegistrationMode:
+            s.registrationMode = static_cast<uint8_t>(std::clamp(iv, 0L, 1L));
+            break;
+        case SettingsField::FrameSafeHoldMs:
+            s.frameSafeHoldMs = static_cast<uint8_t>(std::clamp(iv, 1L, 100L));
+            break;
+        case SettingsField::FrameSafeGapMs:
+            s.frameSafeGapMs = static_cast<uint8_t>(std::clamp(iv, 1L, 100L));
             break;
         case SettingsField::Count:
         default:

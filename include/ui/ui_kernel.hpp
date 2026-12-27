@@ -27,6 +27,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <algorithm>
 #include <windows.h>
 #include <d2d1_1.h>
 
@@ -69,6 +70,8 @@ enum class CmdKind : uint16_t {
     ImportJson,
     ExportJson,
     SelectBank,             // a = bank 0..2
+    OpenShortcuts,          // Keyboard shortcut list (F1)
+    StatusDetails,          // Status popover: run state, virtual devices, delivery
     RunToggle,              // RUN: start / stop listening for triggers
     PauseToggle,            // PAUSE (F8)
     Panic,                  // Software emergency stop
@@ -90,12 +93,21 @@ enum class CmdKind : uint16_t {
     AutoLayout,
     Undo,
     Redo,
-    ZenMode,
+    ZenMode,                // Hide / show both side panels (F11)
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,              // 100%
+
+    // Context menu (act on the selection)
+    EditCopy,
+    EditDuplicate,
+    EditDelete,
 
     // Right inspector frame
     ToggleInspector,
 
     // Quick-add popover
+    QuickAddOpen,           // Opens at the canvas center
     QuickAddFilterEdit,     // text = filter
     QuickAddSelect,         // a = NodeKind
     QuickAddClose,
@@ -135,6 +147,8 @@ enum class CmdKind : uint16_t {
     BankSetAutoSwitchExe,   // text
     BankClearGraph,         // Removes every node (undoable)
     BankResetStarter,       // Replaces with the starter graph (undoable)
+    LoadTemplate,           // a = template index: adds the ready-made flow (undoable)
+    InspectorSectionToggle, // Shows / hides the Layers group
 
     // ---- Settings modal ----
     SettingsClose,
@@ -187,6 +201,9 @@ enum class SettingsField : int32_t {
     SpinPolicy,        // 0 auto, 1 max precision, 2 eco
     WatchdogTimeoutMs, // 100..5000
     AutosaveDelayMs,
+    RegistrationMode,  // 0 every input counts, 1 frame-safe
+    FrameSafeHoldMs,   // 1..100
+    FrameSafeGapMs,    // 1..100
     Count
 };
 
@@ -245,25 +262,49 @@ struct Hit {
     double                step{0.0};
     const DropdownOption* options{nullptr}; // Must outlive the frame (static tables)
     uint16_t              optionCount{0};
+    const wchar_t*        tip{nullptr};     // Tooltip; must outlive the frame (static text)
 };
 
 class HitList {
 public:
-    void Clear() noexcept { hits_.clear(); }
-    void Push(const Hit& h) { hits_.push_back(h); }
-    void PushClick(const D2D1_RECT_F& r, const Cmd& c, HitCursor cur = HitCursor::Hand) {
+    void Clear() noexcept {
+        hits_.clear();
+        clipped_ = false;
+    }
+    /// While set, pushed rects are cut to `clip` (scrolling views); nullptr removes it.
+    void SetClip(const D2D1_RECT_F* clip) noexcept {
+        clipped_ = clip != nullptr;
+        if (clipped_) {
+            clip_ = *clip;
+        }
+    }
+    void Push(Hit h) {
+        if (clipped_) {
+            h.rect.left = std::max(h.rect.left, clip_.left);
+            h.rect.top = std::max(h.rect.top, clip_.top);
+            h.rect.right = std::min(h.rect.right, clip_.right);
+            h.rect.bottom = std::min(h.rect.bottom, clip_.bottom);
+            if (h.rect.right <= h.rect.left || h.rect.bottom <= h.rect.top) {
+                return;
+            }
+        }
+        hits_.push_back(h);
+    }
+    void PushClick(const D2D1_RECT_F& r, const Cmd& c, HitCursor cur = HitCursor::Hand,
+                   const wchar_t* tip = nullptr) {
         Hit h{};
         h.rect = r;
         h.cmd = c;
         h.cursor = cur;
-        hits_.push_back(h);
+        h.tip = tip;
+        Push(h);
     }
     void PushPassive(const D2D1_RECT_F& r) {
         Hit h{};
         h.rect = r;
         h.kind = HitKind::Passive;
         h.cursor = HitCursor::Arrow;
-        hits_.push_back(h);
+        Push(h);
     }
     /// Top-most (last pushed) hit containing the point, or nullptr.
     [[nodiscard]] const Hit* Test(float x, float y) const noexcept {
@@ -279,6 +320,8 @@ public:
 
 private:
     std::vector<Hit> hits_{};
+    D2D1_RECT_F      clip_{};
+    bool             clipped_{false};
 };
 
 // =====================================================================================
@@ -344,6 +387,18 @@ struct LoupeSample {
     bool                     matched{false};
 };
 
+/// Delivery counts in inputs (one press or one release), clicks and keys apart.
+struct DeliveryLane {
+    uint64_t sent{0};
+    uint64_t checkable{0};  // Sent inputs Windows is able to report back
+    uint64_t confirmed{0};
+    uint64_t lost{0};
+    uint64_t refused{0};    // Turned away before sending because the queue was full
+    bool     canCheck{false};
+
+    [[nodiscard]] bool operator==(const DeliveryLane&) const noexcept = default;
+};
+
 struct UiFrame {
     // Document & selection
     const mask::graph::GraphDocument*      doc{nullptr};
@@ -369,7 +424,9 @@ struct UiFrame {
     const mask::core::GraphTelemetry*  telemetry{nullptr};
     uint64_t                           nowTsc{0};
     uint64_t                           tscFreq{1};
-    std::wstring                       panicLabel{L"L+R CTRL+ESC"};
+    DeliveryLane                       clicks{};
+    DeliveryLane                       keys{};
+    std::wstring                       panicLabel{L"Left Ctrl + Right Ctrl + Esc"};
     std::wstring                       pauseLabel{L"F8"};
     std::wstring                       toast{};
     float                              toastAlpha{0.0f};
@@ -397,6 +454,7 @@ struct UiFrame {
     bool                               diagnosticsExpanded{false};
     std::wstring                       diagnosticsText{};
     float                              inspectorScroll{0.0f};
+    float                              settingsScroll{0.0f};
 
     // Time
     float                              timeSec{0.0f};

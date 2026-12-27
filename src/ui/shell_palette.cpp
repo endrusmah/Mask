@@ -1,346 +1,189 @@
-// Left collapsible Node Palette (240px expanded <-> 32px icon rail).
-// Populated dynamically from mask::graph::AllNodeDescs() with live filtering,
-// collapsible sections, drag/double-click spawn tiles, and pinned telemetry strip.
+// Left node palette: search, four collapsible groups of compact icon + name rows (the description
+// is the tooltip), and a category rail while collapsed. Click adds a node, dragging places it.
 
 #include "shell_internal.hpp"
 #include "graph/graph_document.hpp"
 
-#include <cstdio>
 #include <vector>
 
 namespace mask::ui {
 
 namespace {
 
-constexpr mask::graph::NodeCategory kCategories[4]{
-    mask::graph::NodeCategory::Trigger,
-    mask::graph::NodeCategory::Logic,
-    mask::graph::NodeCategory::Action,
-    mask::graph::NodeCategory::System,
-};
+using mask::graph::NodeCategory;
+constexpr NodeCategory kCategories[4]{NodeCategory::Trigger, NodeCategory::Logic, NodeCategory::Action, NodeCategory::System};
 
-bool MatchesFilter(const mask::graph::NodeDesc& desc, const std::wstring& filter) {
+[[nodiscard]] const wchar_t* CategoryTip(NodeCategory c) noexcept {
+    switch (c) {
+    case NodeCategory::Trigger: return L"Triggers: what starts a flow";
+    case NodeCategory::Logic:   return L"Logic: decide, repeat, wait";
+    case NodeCategory::Action:  return L"Actions: click, type, move";
+    case NodeCategory::System:  return L"System: layers and flow control";
+    }
+    return nullptr;
+}
+
+/// 0 = no match, 1 = found in the description, 2 = in the name, 3 = the name starts with it.
+[[nodiscard]] int MatchScore(const mask::graph::NodeDesc& d, const std::wstring& filter) {
     if (filter.empty()) {
-        return true;
+        return 1;
     }
-    if (desc.paletteName != nullptr && shell::ContainsCaseInsensitive(desc.paletteName, filter)) {
-        return true;
+    const std::wstring_view name = d.paletteName != nullptr ? d.paletteName : L"";
+    if (shell::ContainsCaseInsensitive(name.substr(0, filter.size()), filter)) {
+        return 3;
     }
-    if (desc.blurb != nullptr && shell::ContainsCaseInsensitive(desc.blurb, filter)) {
-        return true;
+    if (shell::ContainsCaseInsensitive(name, filter)) {
+        return 2;
     }
-    if (shell::ContainsCaseInsensitive(mask::graph::CategoryLabel(desc.category), filter)) {
-        return true;
-    }
-    const std::wstring typeKeyW = shell::WidenAscii(desc.typeKey);
-    return shell::ContainsCaseInsensitive(typeKeyW, filter);
+    const bool other = (d.blurb != nullptr && shell::ContainsCaseInsensitive(d.blurb, filter)) ||
+                       shell::ContainsCaseInsensitive(mask::graph::CategoryLabel(d.category), filter) ||
+                       shell::ContainsCaseInsensitive(shell::WidenAscii(d.typeKey), filter);
+    return other ? 1 : 0;
 }
 
-void DrawPaletteTelemetry(ViewCtx& ctx, const ShellState& state, const D2D1_RECT_F& footer,
-                          float alpha, bool allowHits) noexcept {
+void DrawRow(ViewCtx& ctx, const mask::graph::NodeDesc& d, const D2D1_RECT_F& row, const D2D1_RECT_F& clip,
+             float alpha, bool allowHits) noexcept {
     const MonoPalette& pal = ctx.pal;
-    GpuCanvas& canvas = ctx.canvas;
-
-    canvas.FillRoundRect(footer, 0.0f, pal.panelBg, alpha);
-    shell::HLine(canvas, footer.left, footer.right, footer.top, pal.borderSubtle, alpha);
-
-    const float row1Top = footer.top + 2.0f;
-    const float row1Bot = footer.top + 19.0f;
-    const float row2Top = footer.top + 19.0f;
-    const float row2Bot = footer.bottom - 2.0f;
-
-    wchar_t zoomBuf[32];
-    std::swprintf(zoomBuf, sizeof(zoomBuf) / sizeof(zoomBuf[0]), L"ZOOM: %d%%", state.zoomPct);
-    canvas.TextEx(zoomBuf, GpuCanvas::UiFont::MonoSmall,
-                  D2D1::RectF(footer.left + 8.0f, row1Top, footer.left + 86.0f, row1Bot),
-                  pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-
-    const Cmd snapCmd{CmdKind::ToggleGridSnap};
-    const bool snapHover = allowHits && ctx.frame.IsHovered(snapCmd);
-    const wchar_t* snapText = state.gridSnap ? L"GRID: SNAP ON" : L"GRID: SNAP OFF";
-    const float snapW = std::max(84.0f, canvas.MeasureTextEx(snapText, GpuCanvas::UiFont::MonoSmall) + 8.0f);
-    const D2D1_RECT_F snapRect = D2D1::RectF(
-        std::max(footer.left + 84.0f, footer.right - 8.0f - snapW),
-        row1Top,
-        footer.right - 6.0f,
-        row1Bot);
-    if (snapHover) {
-        canvas.FillRoundRect(snapRect, metrics::kRadiusControl, pal.surfaceElevated, alpha);
+    const Cmd cmd{CmdKind::PaletteDragBegin, static_cast<int32_t>(d.kind), -1, 0.0};
+    const bool hover = allowHits && ctx.frame.IsHovered(cmd);
+    if (hover) {
+        ctx.canvas.FillRoundRect(row, metrics::kRadiusControl, ctx.frame.IsPressed(cmd) ? pal.selectFill : pal.surfaceElevated, alpha);
     }
-    canvas.TextEx(snapText, GpuCanvas::UiFont::MonoSmall, snapRect,
-                  state.gridSnap ? pal.inkPrimary : pal.inkMuted,
-                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-    if (allowHits && shell::IsNonEmpty(snapRect)) {
-        ctx.hits.PushClick(snapRect, snapCmd);
+    const float cy = (row.top + row.bottom) * 0.5f;
+    DrawNodeGlyph(ctx.canvas, d.kind, D2D1::RectF(row.left + 8.0f, cy - 8.0f, row.left + 24.0f, cy + 8.0f),
+                  hover ? pal.inkPrimary : pal.inkSecondary, alpha);
+    ctx.canvas.TextEx(d.paletteName, GpuCanvas::UiFont::Body, D2D1::RectF(row.left + 34.0f, row.top, row.right - 24.0f, row.bottom),
+                      pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+    if (hover) {
+        DrawIcon(ctx.canvas, Icon::Plus, D2D1::RectF(row.right - 20.0f, cy - 6.0f, row.right - 8.0f, cy + 6.0f), pal.inkSecondary, alpha);
     }
-
-    size_t nodeCount = 0U;
-    size_t linkCount = 0U;
-    if (ctx.frame.doc != nullptr) {
-        nodeCount = ctx.frame.doc->Data().nodes.size();
-        linkCount = ctx.frame.doc->Data().links.size();
+    const D2D1_RECT_F hr = shell::Intersect(row, clip);
+    if (allowHits && shell::IsNonEmpty(hr)) {
+        Hit h{};
+        h.rect = hr;
+        h.cmd = cmd;
+        h.kind = HitKind::DragSource;
+        h.tip = d.blurb;
+        ctx.hits.Push(h);
     }
-    wchar_t countBuf[64];
-    std::swprintf(countBuf, sizeof(countBuf) / sizeof(countBuf[0]), L"NODES: %zu / LINKS: %zu", nodeCount, linkCount);
-    canvas.TextEx(countBuf, GpuCanvas::UiFont::MonoSmall,
-                  D2D1::RectF(footer.left + 8.0f, row2Top, footer.right - 8.0f, row2Bot),
-                  pal.inkMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
 }
 
-void DrawPaletteExpanded(ViewCtx& ctx, ShellState& state, const D2D1_RECT_F& panel, float alpha) noexcept {
+void DrawExpanded(ViewCtx& ctx, ShellState& state, const D2D1_RECT_F& panel, float alpha) noexcept {
     const MonoPalette& pal = ctx.pal;
     GpuCanvas& canvas = ctx.canvas;
-    const bool allowHits = (!state.leftCollapsed && alpha > 0.35f);
+    const bool allowHits = !state.leftRail && alpha > 0.35f;
+    const float right = panel.right - 1.0f;
 
-    // Header (32px)
-    const D2D1_RECT_F header = D2D1::RectF(panel.left, panel.top, panel.right - 1.0f, panel.top + metrics::kPanelHeaderH);
-    canvas.TextEx(L"NODE PALETTE", GpuCanvas::UiFont::Header,
-                  D2D1::RectF(header.left + 10.0f, header.top, header.right - 34.0f, header.bottom),
-                  pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                  alpha, metrics::kHeaderLetterSpacingEm);
-
-    const Cmd collapseCmd{CmdKind::TogglePalette};
-    const D2D1_RECT_F collapseRect = D2D1::RectF(header.right - 27.0f, header.top + 5.0f, header.right - 5.0f, header.bottom - 5.0f);
-    const bool collapseHover = allowHits && ctx.frame.IsHovered(collapseCmd);
-    if (collapseHover) {
-        canvas.FillRoundRect(collapseRect, metrics::kRadiusControl, pal.surfaceElevated, alpha);
+    // Search doubles as the panel header.
+    const float headCy = panel.top + metrics::kPanelHeaderH * 0.5f;
+    const D2D1_RECT_F collapse = D2D1::RectF(right - 36.0f, headCy - 14.0f, right - 8.0f, headCy + 14.0f);
+    const D2D1_RECT_F search = D2D1::RectF(panel.left + 8.0f, headCy - 14.0f, collapse.left - 4.0f, headCy + 14.0f);
+    const Cmd filterCmd{CmdKind::PaletteFilterEdit};
+    if (allowHits && shell::RectW(search) > 60.0f) {
+        SearchField(ctx, search, state.paletteFilter, L"Search nodes", filterCmd);
+        IconButton(ctx, collapse, Icon::ChevronLeft, Cmd{CmdKind::TogglePalette}, false, L"Hide the node list ([)");
     }
-    DrawIcon(canvas, Icon::ChevronLeft, shell::Inset(collapseRect, 4.0f, 4.0f),
-             collapseHover ? pal.inkPrimary : pal.inkSecondary, alpha);
-    if (allowHits) {
-        ctx.hits.PushClick(collapseRect, collapseCmd);
-    }
-    shell::HLine(canvas, panel.left, panel.right - 1.0f, header.bottom - 1.0f, pal.borderSubtle, alpha);
+    shell::HLine(canvas, panel.left, right, panel.top + metrics::kPanelHeaderH - 1.0f, pal.borderSubtle, alpha);
 
-    // Search bar
-    const D2D1_RECT_F searchRect = D2D1::RectF(
-        panel.left + shell::kPaletteSearchPad,
-        header.bottom + shell::kPaletteSearchPad,
-        panel.right - 1.0f - shell::kPaletteSearchPad,
-        header.bottom + shell::kPaletteSearchPad + shell::kPaletteSearchH);
-    if (allowHits && shell::RectW(searchRect) > 40.0f) {
-        TextField(ctx, searchRect, state.paletteFilter, L"Filter nodes...", Cmd{CmdKind::PaletteFilterEdit});
-        if (state.paletteFilter.empty() && !ctx.frame.IsEditing(Cmd{CmdKind::PaletteFilterEdit})) {
-            const float icy = (searchRect.top + searchRect.bottom) * 0.5f;
-            DrawIcon(canvas, Icon::Search,
-                     D2D1::RectF(searchRect.right - 18.0f, icy - 6.0f, searchRect.right - 6.0f, icy + 6.0f),
-                     pal.inkMuted, alpha);
-        }
-    } else if (shell::RectW(searchRect) > 40.0f) {
-        canvas.FillRoundRect(searchRect, metrics::kRadiusControl, pal.surfaceElevated, alpha);
-        shell::StrokeBorder(canvas, searchRect, metrics::kRadiusControl, pal.borderSubtle, 1.0f, alpha);
-        canvas.TextEx(state.paletteFilter.empty() ? L"Filter nodes..." : state.paletteFilter.c_str(),
-                      GpuCanvas::UiFont::Mono,
-                      D2D1::RectF(searchRect.left + 6.0f, searchRect.top, searchRect.right - 6.0f, searchRect.bottom),
-                      state.paletteFilter.empty() ? pal.inkMuted : pal.inkPrimary,
-                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-    }
-
-    // Pinned bottom telemetry strip
-    const D2D1_RECT_F footer = D2D1::RectF(panel.left, panel.bottom - shell::kPaletteFooterH, panel.right - 1.0f, panel.bottom);
-
-    // Scrollable catalog list
-    const D2D1_RECT_F listRect = D2D1::RectF(panel.left, searchRect.bottom + 6.0f, panel.right - 1.0f, footer.top);
-    const float listH = std::max(0.0f, shell::RectH(listRect));
-    const auto allDescs = mask::graph::AllNodeDescs();
+    const D2D1_RECT_F list = D2D1::RectF(panel.left, panel.top + metrics::kPanelHeaderH, right, panel.bottom);
+    const float listH = std::max(1.0f, shell::RectH(list));
     const bool filtering = !state.paletteFilter.empty();
+    const auto rowRect = [&](float y) { return D2D1::RectF(list.left + 8.0f, y, list.right - 8.0f, y + shell::kPaletteRowH); };
+    const auto inView = [&](const D2D1_RECT_F& r) { return r.bottom > list.top && r.top < list.bottom; };
 
-    std::vector<const mask::graph::NodeDesc*> grouped[4];
-    for (const auto& desc : allDescs) {
-        if (MatchesFilter(desc, state.paletteFilter)) {
-            grouped[shell::CategoryIndex(desc.category)].push_back(&desc);
-        }
-    }
-
-    // First pass: total height so scroll clamping is exact even before drawing.
-    float totalH = 4.0f;
-    size_t totalMatches = 0U;
-    for (size_t c = 0; c < 4U; ++c) {
-        const auto& items = grouped[c];
-        totalMatches += items.size();
-        if (filtering && items.empty()) {
-            continue;
-        }
-        totalH += shell::kPaletteSectionH;
-        const bool isOpen = filtering || state.sectionOpen[c];
-        if (isOpen && !items.empty()) {
-            totalH += static_cast<float>(items.size()) * (shell::kPaletteTileH + shell::kPaletteTileGap) + 4.0f;
-        }
-    }
-    const float maxScroll = std::max(0.0f, totalH - listH);
-    state.paletteScroll = std::clamp(state.paletteScroll, 0.0f, maxScroll);
-
-    canvas.PushClip(listRect);
-    if (filtering && totalMatches == 0U) {
-        canvas.TextEx(L"No matching nodes", GpuCanvas::UiFont::Body, listRect,
-                      pal.inkMuted, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-    } else {
-        float y = listRect.top - state.paletteScroll + 2.0f;
-        for (size_t c = 0; c < 4U; ++c) {
-            const auto& items = grouped[c];
-            if (filtering && items.empty()) {
-                continue;
+    canvas.PushClip(list);
+    float totalH = 8.0f;
+    if (filtering) {
+        // One flat list, best matches first.
+        std::vector<std::pair<int, const mask::graph::NodeDesc*>> hits;
+        for (const auto& d : mask::graph::AllNodeDescs()) {
+            if (const int s = MatchScore(d, state.paletteFilter); s > 0) {
+                hits.emplace_back(s, &d);
             }
-            const mask::graph::NodeCategory cat = kCategories[c];
-            const bool isOpen = filtering || state.sectionOpen[c];
-
-            const D2D1_RECT_F secRect = D2D1::RectF(listRect.left, y, listRect.right, y + shell::kPaletteSectionH);
-            if (secRect.bottom > listRect.top && secRect.top < listRect.bottom) {
-                const Cmd secCmd{CmdKind::PaletteSectionToggle, static_cast<int32_t>(cat), -1, 0.0};
-                const bool secHover = allowHits && !filtering && ctx.frame.IsHovered(secCmd);
-                if (secHover) {
-                    canvas.FillRoundRect(secRect, 0.0f, pal.surfaceElevated, alpha);
-                }
-                const float scy = (secRect.top + secRect.bottom) * 0.5f;
-                DrawIcon(canvas, isOpen ? Icon::ChevronDown : Icon::ChevronRight,
-                         D2D1::RectF(secRect.left + 8.0f, scy - 5.0f, secRect.left + 18.0f, scy + 5.0f),
-                         pal.inkSecondary, alpha);
-                DrawIcon(canvas, shell::CategoryIcon(cat),
-                         D2D1::RectF(secRect.left + 21.0f, scy - 5.5f, secRect.left + 32.0f, scy + 5.5f),
-                         pal.inkSecondary, alpha);
-                canvas.TextEx(mask::graph::CategoryLabel(cat), GpuCanvas::UiFont::Header,
-                              D2D1::RectF(secRect.left + 37.0f, secRect.top, secRect.right - 30.0f, secRect.bottom),
-                              pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                              alpha, metrics::kHeaderLetterSpacingEm);
-
-                wchar_t cntBuf[16];
-                std::swprintf(cntBuf, sizeof(cntBuf) / sizeof(cntBuf[0]), L"%zu", items.size());
-                canvas.TextEx(cntBuf, GpuCanvas::UiFont::MonoSmall,
-                              D2D1::RectF(secRect.right - 32.0f, secRect.top, secRect.right - 10.0f, secRect.bottom),
-                              pal.inkMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-                shell::HLine(canvas, secRect.left + 8.0f, secRect.right - 8.0f, secRect.bottom - 1.0f, pal.borderSubtle, alpha * 0.7f);
-
-                if (allowHits && !filtering) {
-                    const D2D1_RECT_F hitRect = shell::Intersect(secRect, listRect);
-                    if (shell::IsNonEmpty(hitRect)) {
-                        ctx.hits.PushClick(hitRect, secCmd);
-                    }
+        }
+        std::stable_sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        totalH += static_cast<float>(hits.size()) * shell::kPaletteRowH + 8.0f;
+        state.paletteScroll = std::clamp(state.paletteScroll, 0.0f, std::max(0.0f, totalH - listH));
+        float y = list.top + 8.0f - state.paletteScroll;
+        for (const auto& [score, d] : hits) {
+            if (const D2D1_RECT_F r = rowRect(y); inView(r)) {
+                DrawRow(ctx, *d, r, list, alpha, allowHits);
+            }
+            y += shell::kPaletteRowH;
+        }
+        if (hits.empty()) {
+            canvas.TextEx(L"Nothing found", GpuCanvas::UiFont::Body, D2D1::RectF(list.left, list.top + 24.0f, list.right, list.top + 44.0f),
+                          pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+            canvas.TextEx(L"Try \u201Cclick\u201D, \u201Ckey\u201D or \u201Cwait\u201D", GpuCanvas::UiFont::Small,
+                          D2D1::RectF(list.left, list.top + 44.0f, list.right, list.top + 62.0f), pal.inkMuted,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+        }
+    } else {
+        float counts[4]{};
+        for (const auto& d : mask::graph::AllNodeDescs()) {
+            counts[shell::CategoryIndex(d.category)] += 1.0f;
+        }
+        float jumpTo = -1.0f;
+        for (int c = 0; c < 4; ++c) {
+            if (state.paletteJump == c) {
+                jumpTo = totalH - 8.0f;
+            }
+            totalH += shell::kPaletteSectionH + (state.sectionOpen[c] ? counts[c] * shell::kPaletteRowH + 8.0f : 0.0f);
+        }
+        if (jumpTo >= 0.0f) {
+            state.paletteScroll = jumpTo;
+            state.paletteJump = -1;
+        }
+        state.paletteScroll = std::clamp(state.paletteScroll, 0.0f, std::max(0.0f, totalH - listH));
+        float y = list.top + 4.0f - state.paletteScroll;
+        for (int c = 0; c < 4; ++c) {
+            const D2D1_RECT_F sec = D2D1::RectF(list.left + 8.0f, y, list.right - 8.0f, y + shell::kPaletteSectionH);
+            if (inView(sec)) {
+                const Cmd cmd{CmdKind::PaletteSectionToggle, c, -1, 0.0};
+                const uint32_t ink = allowHits && ctx.frame.IsHovered(cmd) ? pal.inkPrimary : pal.inkSecondary;
+                const float cy = (sec.top + sec.bottom) * 0.5f;
+                canvas.TextEx(mask::graph::CategoryLabel(kCategories[c]), GpuCanvas::UiFont::Header,
+                              D2D1::RectF(sec.left + 8.0f, sec.top, sec.right - 24.0f, sec.bottom), ink,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
+                DrawIcon(canvas, state.sectionOpen[c] ? Icon::ChevronDown : Icon::ChevronRight,
+                         D2D1::RectF(sec.right - 19.0f, cy - 5.0f, sec.right - 9.0f, cy + 5.0f), ink, alpha);
+                const D2D1_RECT_F hr = shell::Intersect(sec, list);
+                if (allowHits && shell::IsNonEmpty(hr)) {
+                    ctx.hits.PushClick(hr, cmd, HitCursor::Hand, CategoryTip(kCategories[c]));
                 }
             }
             y += shell::kPaletteSectionH;
-
-            if (isOpen && !items.empty()) {
-                y += 2.0f;
-                for (const mask::graph::NodeDesc* desc : items) {
-                    const D2D1_RECT_F tile = D2D1::RectF(
-                        listRect.left + 8.0f,
-                        y,
-                        listRect.right - 8.0f,
-                        y + shell::kPaletteTileH);
-                    if (tile.bottom > listRect.top && tile.top < listRect.bottom) {
-                        const Cmd tileCmd{CmdKind::PaletteDragBegin, static_cast<int32_t>(desc->kind), -1, 0.0};
-                        const bool hover = allowHits && ctx.frame.IsHovered(tileCmd);
-                        const bool press = allowHits && ctx.frame.IsPressed(tileCmd);
-
-                        canvas.FillRoundRect(tile, metrics::kRadiusControl,
-                                             press ? pal.accentFill : (hover ? pal.surfaceElevated : pal.nodeBody), alpha);
-                        shell::StrokeBorder(canvas, tile, metrics::kRadiusControl,
-                                            hover ? pal.borderHover : pal.borderSubtle, 1.0f, alpha);
-                        if (hover && !press) {
-                            canvas.FillRoundRect(D2D1::RectF(tile.left, tile.top + 3.0f, tile.left + 2.0f, tile.bottom - 3.0f),
-                                                 0.0f, pal.inkPrimary, alpha);
-                        }
-
-                        const uint32_t titleFg = press ? pal.accentInk : pal.inkPrimary;
-                        const uint32_t blurbFg = press ? pal.accentInk : pal.inkMuted;
-                        canvas.TextEx(desc->paletteName != nullptr ? desc->paletteName : L"", GpuCanvas::UiFont::BodyStrong,
-                                      D2D1::RectF(tile.left + 9.0f, tile.top + 3.0f, tile.right - 20.0f, tile.top + 20.0f),
-                                      titleFg, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-                        if (desc->blurb != nullptr && desc->blurb[0] != L'\0') {
-                            canvas.TextEx(desc->blurb, GpuCanvas::UiFont::MonoSmall,
-                                          D2D1::RectF(tile.left + 9.0f, tile.top + 19.0f, tile.right - 8.0f, tile.bottom - 3.0f),
-                                          blurbFg, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, alpha);
-                        }
-                        if (hover) {
-                            DrawIcon(canvas, Icon::Plus,
-                                     D2D1::RectF(tile.right - 17.0f, tile.top + 7.0f, tile.right - 7.0f, tile.top + 17.0f),
-                                     press ? pal.accentInk : pal.inkSecondary, alpha);
-                        }
-
-                        if (allowHits) {
-                            const D2D1_RECT_F hitRect = shell::Intersect(tile, listRect);
-                            if (shell::IsNonEmpty(hitRect)) {
-                                Hit h{};
-                                h.rect = hitRect;
-                                h.cmd = tileCmd;
-                                h.kind = HitKind::DragSource;
-                                h.cursor = HitCursor::SizeAll;
-                                ctx.hits.Push(h);
-                            }
-                        }
-                    }
-                    y += shell::kPaletteTileH + shell::kPaletteTileGap;
-                }
-                y += 2.0f;
+            if (!state.sectionOpen[c]) {
+                continue;
             }
+            for (const auto& d : mask::graph::AllNodeDescs()) {
+                if (shell::CategoryIndex(d.category) != static_cast<size_t>(c)) {
+                    continue;
+                }
+                if (const D2D1_RECT_F r = rowRect(y); inView(r)) {
+                    DrawRow(ctx, d, r, list, alpha, allowHits);
+                }
+                y += shell::kPaletteRowH;
+            }
+            y += 8.0f;
         }
     }
-
-    // Minimal monochrome scrollbar thumb
-    if (maxScroll > 1.0f && listH > 20.0f) {
-        const float thumbH = std::max(24.0f, listH * (listH / totalH));
-        const float thumbY = listRect.top + (listH - thumbH) * (state.paletteScroll / maxScroll);
-        canvas.FillRoundRect(D2D1::RectF(listRect.right - 3.0f, thumbY, listRect.right - 1.0f, thumbY + thumbH),
-                             1.0f, pal.borderHover, alpha * 0.85f);
-    }
+    shell::ScrollThumb(canvas, pal, list, totalH, state.paletteScroll, alpha);
     canvas.PopClip();
-
-    DrawPaletteTelemetry(ctx, state, footer, alpha, allowHits);
 }
 
-void DrawPaletteRail(ViewCtx& ctx, const ShellState& state, const D2D1_RECT_F& panel, float alpha) noexcept {
-    const MonoPalette& pal = ctx.pal;
-    GpuCanvas& canvas = ctx.canvas;
-    const bool allowHits = (state.leftCollapsed && alpha > 0.35f);
-    const float cx = (panel.left + panel.right - 1.0f) * 0.5f;
-
-    // Expand chevron at top
-    const Cmd expandCmd{CmdKind::TogglePalette};
-    const D2D1_RECT_F expRect = D2D1::RectF(cx - 12.0f, panel.top + 4.0f, cx + 12.0f, panel.top + 28.0f);
-    const bool expHover = allowHits && ctx.frame.IsHovered(expandCmd);
-    if (expHover) {
-        canvas.FillRoundRect(expRect, metrics::kRadiusControl, pal.surfaceElevated, alpha);
+void DrawRail(ViewCtx& ctx, const ShellState& state, const D2D1_RECT_F& panel, float alpha) noexcept {
+    if (!state.leftRail || alpha <= 0.35f) {
+        return;
     }
-    DrawIcon(canvas, Icon::ChevronRight, shell::Inset(expRect, 5.0f, 5.0f),
-             expHover ? pal.inkPrimary : pal.inkSecondary, alpha);
-    if (allowHits) {
-        ctx.hits.PushClick(expRect, expandCmd);
-    }
-    shell::HLine(canvas, panel.left + 4.0f, panel.right - 5.0f, panel.top + metrics::kPanelHeaderH - 1.0f, pal.borderSubtle, alpha);
-
-    // 4 compact monochrome category shortcut icons
-    float iy = panel.top + metrics::kPanelHeaderH + 8.0f;
-    for (size_t c = 0; c < 4U; ++c) {
-        const mask::graph::NodeCategory cat = kCategories[c];
-        const Cmd catCmd{CmdKind::PaletteRailCategory, static_cast<int32_t>(cat), -1, 0.0};
-        const D2D1_RECT_F iconBtn = D2D1::RectF(cx - 12.0f, iy, cx + 12.0f, iy + 24.0f);
-        const bool hover = allowHits && ctx.frame.IsHovered(catCmd);
-        if (hover) {
-            canvas.FillRoundRect(iconBtn, metrics::kRadiusControl, pal.surfaceElevated, alpha);
-            shell::StrokeBorder(canvas, iconBtn, metrics::kRadiusControl, pal.borderHover, 1.0f, alpha);
-        }
-        DrawIcon(canvas, shell::CategoryIcon(cat), shell::Inset(iconBtn, 5.0f, 5.0f),
-                 hover ? pal.inkPrimary : pal.inkSecondary, alpha);
-        if (allowHits) {
-            ctx.hits.PushClick(iconBtn, catCmd);
-        }
-        iy += 28.0f;
-    }
-
-    shell::HLine(canvas, panel.left + 6.0f, panel.right - 7.0f, iy + 4.0f, pal.borderSubtle, alpha);
-
-    // Rotated -90deg vertical label "NODES"
-    const float labelTop = iy + 18.0f;
-    const float labelBot = panel.bottom - 16.0f;
-    if (labelBot - labelTop > 48.0f) {
-        const float midY = (labelTop + labelBot) * 0.5f;
-        const float span = std::max(80.0f, labelBot - labelTop);
-        canvas.SetTransform(D2D1::Matrix3x2F::Rotation(-90.0f, D2D1::Point2F(cx, midY)));
-        canvas.TextEx(L"NODES", GpuCanvas::UiFont::Header,
-                      D2D1::RectF(cx - span * 0.5f, midY - 12.0f, cx + span * 0.5f, midY + 12.0f),
-                      pal.inkSecondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                      alpha, metrics::kHeaderLetterSpacingEm);
-        canvas.ResetTransform();
+    const float cx = std::floor((panel.left + panel.right - 1.0f) * 0.5f);
+    const auto at = [&](float y) { return D2D1::RectF(cx - 14.0f, y, cx + 14.0f, y + 28.0f); };
+    IconButton(ctx, at(panel.top + 6.0f), Icon::ChevronRight, Cmd{CmdKind::TogglePalette}, false, L"Show the node list ([)");
+    shell::HLine(ctx.canvas, panel.left, panel.right - 1.0f, panel.top + metrics::kPanelHeaderH - 1.0f, ctx.pal.borderSubtle, alpha);
+    static constexpr Icon kIcons[4]{Icon::CategoryTrigger, Icon::CategoryLogic, Icon::CategoryAction, Icon::CategorySystem};
+    for (int c = 0; c < 4; ++c) {
+        IconButton(ctx, at(panel.top + metrics::kPanelHeaderH + 8.0f + static_cast<float>(c) * 32.0f), kIcons[c],
+                   Cmd{CmdKind::PaletteRailCategory, c, -1, 0.0}, false, CategoryTip(kCategories[c]));
     }
 }
 
@@ -348,24 +191,18 @@ void DrawPaletteRail(ViewCtx& ctx, const ShellState& state, const D2D1_RECT_F& p
 
 void RenderPalette(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) noexcept {
     const D2D1_RECT_F& panel = layout.leftPanel;
-    const MonoPalette& pal = ctx.pal;
-    GpuCanvas& canvas = ctx.canvas;
-
-    canvas.FillRoundRect(panel, 0.0f, pal.panelBg);
+    ctx.canvas.FillRoundRect(panel, 0.0f, ctx.pal.panelBg);
     ctx.hits.PushPassive(panel);
-
-    canvas.PushClip(panel);
+    ctx.canvas.PushClip(panel);
     if (layout.leftContentAlpha > 0.01f) {
-        DrawPaletteExpanded(ctx, state, panel, layout.leftContentAlpha);
+        DrawExpanded(ctx, state, panel, layout.leftContentAlpha);
     }
     if (layout.leftRailAlpha > 0.01f) {
-        DrawPaletteRail(ctx, state, panel, layout.leftRailAlpha);
+        DrawRail(ctx, state, panel, layout.leftRailAlpha);
     }
-    canvas.PopClip();
-
-    shell::VLine(canvas, panel.right - 1.0f, panel.top, panel.bottom, pal.borderSubtle);
-
-    if (!state.leftCollapsed) {
+    ctx.canvas.PopClip();
+    shell::VLine(ctx.canvas, panel.right - 1.0f, panel.top, panel.bottom, ctx.pal.borderSubtle);
+    if (!state.leftRail) {
         shell::PushDividerHit(ctx.hits, layout.leftDivider, 1);
     }
 }

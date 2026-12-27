@@ -77,8 +77,8 @@ struct NodeDesc {
     NodeKind           kind;
     NodeCategory       category;
     const char*        typeKey;      // Stable JSON type, e.g. "mouse_click"
-    const wchar_t*     paletteName;  // "Mouse Click"
-    const wchar_t*     titlePrefix;  // "ACTION" -> card title "ACTION: CLICK LMB"
+    const wchar_t*     paletteName;  // "Mouse click"
+    const wchar_t*     titlePrefix;  // Search keyword only ("ACTION"); never shown on cards
     const wchar_t*     blurb;        // One plain-English line for palette hover / inspector
     const char* const* inputs;
     uint8_t            inputCount;
@@ -112,7 +112,7 @@ enum class LayerModeOpt   : int32_t { Set = 0, HoldWhileTriggerHeld = 1, Toggle 
 enum class FlowOpOpt      : int32_t { Toggle = 0, Enable = 1, Disable = 2 };
 enum class StopScopeOpt   : int32_t { ThisBranch = 0, EntireFlow = 1, AllFlows = 2 };
 enum class AudioBandOpt   : int32_t { Full = 0, Low = 1, Mid = 2, High = 3 };
-// Mouse button options use VK codes: 1 LMB, 2 RMB, 4 MMB, 5 X1, 6 X2.
+// Mouse button options use VK codes: 1 left, 2 right, 4 middle, 5 X1, 6 X2.
 // Jitter options use the percent as value: 0, 5, 10, 20, 35.
 
 // -------------------------------------------------------------------------------------
@@ -171,7 +171,7 @@ inline constexpr uint8_t kLoopInStart = 0, kLoopInReset = 1;    // LoopCount inp
 /// Never null: falls back to the first catalog entry for unknown kinds.
 [[nodiscard]] const NodeDesc& Describe(NodeKind kind) noexcept;
 [[nodiscard]] const NodeDesc* FindNodeDescByTypeKey(std::string_view typeKey) noexcept;
-[[nodiscard]] const wchar_t* CategoryLabel(NodeCategory category) noexcept; // L"TRIGGERS" ...
+[[nodiscard]] const wchar_t* CategoryLabel(NodeCategory category) noexcept; // L"Triggers" ...
 
 [[nodiscard]] std::vector<ParamValue> DefaultParams(NodeKind kind);
 /// Pads/truncates `params` to the catalog size, filling missing entries with defaults and
@@ -197,13 +197,13 @@ void NormalizeParams(NodeKind kind, std::vector<ParamValue>& params);
 //  Human-readable formatting (src/graph/node_format.cpp)
 // -------------------------------------------------------------------------------------
 
-/// "TRIGGER: MOUSE X1", "BRANCH: IF KEY HELD", "ACTION: CLICK LMB".
+/// "Mouse X1", "If key held", "Click left": what the card and the inspector show.
 [[nodiscard]] std::wstring NodeTitle(const GraphNode& node);
-/// One-line readout on the card: "128 TIMES", "18.0 ms", "L-SHIFT".
+/// One-line readout on the card: "128 times", "18.0 ms".
 [[nodiscard]] std::wstring NodeSummary(const GraphNode& node);
-/// Display text for one parameter value ("18.0 ms", "LMB", "Monitor 2").
+/// Display text for one parameter value ("18.0 ms", "Left", "Monitor 2").
 [[nodiscard]] std::wstring FormatParamValue(const NodeDesc& desc, uint16_t idx, const ParamValue& value);
-/// "L-SHIFT", "F8", "MOUSE X1" for a virtual-key code.
+/// "Left Shift", "F8", "Mouse X1" for a virtual-key code.
 [[nodiscard]] std::wstring KeyDisplayName(uint16_t vk);
 /// Zero-padded display id: 1 -> L"01".
 [[nodiscard]] std::wstring NodeDisplayId(NodeId id);

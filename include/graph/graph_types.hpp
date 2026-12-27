@@ -147,7 +147,7 @@ enum class FlowConcurrency : uint8_t {
 
 /// Profile/flow settings shown in the inspector when nothing is selected.
 struct BankSettings {
-    std::string                         name{"Bank 01"};
+    std::string                         name{"Profile 1"};
     std::array<std::string, kLayerCount> layerNames{"Default", "Layer 1", "Layer 2", "Layer 3"};
     uint8_t                             startLayer{0};
     ReleasePolicy                       releasePolicy{ReleasePolicy::FinishRun};

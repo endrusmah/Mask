@@ -137,16 +137,16 @@ void RenderQuickAddPopover(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& 
     ctx.hits.PushPassive(box);
 
     // Popover frame (monochrome elevated surface, crisp 1px border, no shadow).
-    ctx.canvas.FillRoundRect(box, metrics::kRadiusControl, pal.panelBg, 0.98f);
-    ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(box), metrics::kRadiusControl, pal.borderHover, 1.0f, 1.0f);
+    ctx.canvas.FillRoundRect(box, 6.0f, pal.surfaceElevated);
+    ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(box), 6.0f, pal.borderHover, 1.0f, 1.0f);
 
     // Search field.
     const D2D1_RECT_F searchRect = D2D1::RectF(
         box.left + kQuickAddPad, box.top + kQuickAddPad,
         box.right - kQuickAddPad, box.top + kQuickAddSearchH);
     const float iconSize = 12.0f;
-    const D2D1_RECT_F textRect = D2D1::RectF(searchRect.left + 20.0f, searchRect.top, searchRect.right, searchRect.bottom);
-    ctx.canvas.FillRoundRect(searchRect, metrics::kRadiusControl, pal.surfaceElevated, 1.0f);
+    const D2D1_RECT_F textRect = D2D1::RectF(searchRect.left + 26.0f, searchRect.top, searchRect.right, searchRect.bottom);
+    ctx.canvas.FillRoundRect(searchRect, metrics::kRadiusControl, pal.recessBg, 1.0f);
     ctx.canvas.StrokeRoundRect(ctx.canvas.SnapRectForStroke(searchRect), metrics::kRadiusControl,
                                editingSearch ? pal.borderActive : pal.borderSubtle, 1.0f, 1.0f);
     DrawIcon(ctx.canvas, Icon::Search,
@@ -155,8 +155,8 @@ void RenderQuickAddPopover(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& 
              pal.inkSecondary, 1.0f);
 
     const bool empty = activeFilter.empty();
-    ctx.canvas.TextEx(empty ? L"Search nodes..." : activeFilter.c_str(),
-                      GpuCanvas::UiFont::Mono, textRect,
+    ctx.canvas.TextEx(empty ? L"Search nodes" : activeFilter.c_str(),
+                      GpuCanvas::UiFont::Body, textRect,
                       empty ? pal.inkMuted : pal.inkPrimary,
                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
     Hit searchHit{};
@@ -188,29 +188,26 @@ void RenderQuickAddPopover(ViewCtx& ctx, CanvasState& state, const D2D1_RECT_F& 
         const D2D1_RECT_F row = D2D1::RectF(box.left + kQuickAddPad, rowTop, box.right - kQuickAddPad, rowBot);
         const bool isSel = (i == state.quickAdd.selectedIndex);
         if (isSel) {
-            ctx.canvas.FillRoundRect(row, metrics::kRadiusControl, pal.accentFill, 1.0f);
+            ctx.canvas.FillRoundRect(row, metrics::kRadiusControl, pal.selectFill, 1.0f);
         }
 
         const mask::graph::NodeDesc& d = *matches[static_cast<size_t>(i)];
-        const uint32_t mainInk = isSel ? pal.accentInk : pal.inkPrimary;
-        const uint32_t subInk  = isSel ? pal.accentInk : pal.inkMuted;
-
-        const float icSize = 11.0f;
+        const float icSize = 15.0f;
         const float icY = row.top + (kQuickAddRowH - icSize) * 0.5f;
-        DrawIcon(ctx.canvas, CategoryIcon(d.category),
-                 D2D1::RectF(row.left + 6.0f, icY, row.left + 6.0f + icSize, icY + icSize), mainInk, 1.0f);
+        DrawNodeGlyph(ctx.canvas, d.kind, D2D1::RectF(row.left + 8.0f, icY, row.left + 8.0f + icSize, icY + icSize),
+                      isSel ? pal.inkPrimary : pal.inkSecondary);
 
         ctx.canvas.TextEx(d.paletteName != nullptr ? d.paletteName : L"",
                           GpuCanvas::UiFont::Body,
-                          D2D1::RectF(row.left + 23.0f, row.top, row.right - 68.0f, row.bottom),
-                          mainInk, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
+                          D2D1::RectF(row.left + 32.0f, row.top, row.right - 64.0f, row.bottom),
+                          pal.inkPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
 
         ctx.canvas.TextEx(mask::graph::CategoryLabel(d.category),
-                          GpuCanvas::UiFont::MonoSmall,
+                          GpuCanvas::UiFont::Small,
                           D2D1::RectF(row.right - 68.0f, row.top, row.right - 6.0f, row.bottom),
-                          subInk, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
+                          pal.inkMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 1.0f);
 
-        ctx.hits.PushClick(row, Cmd{CmdKind::QuickAddSelect, static_cast<int32_t>(d.kind), -1, 0.0});
+        ctx.hits.PushClick(row, Cmd{CmdKind::QuickAddSelect, static_cast<int32_t>(d.kind), -1, 0.0}, HitCursor::Hand, d.blurb);
     }
     ctx.canvas.PopClip();
 }
@@ -464,7 +461,7 @@ CanvasAction HandleCanvasMouseDown(CanvasState& state, const UiFrame& frame,
                 mask::graph::NodeKind::MouseTrigger, true};
     }
 
-    // 3. Right click: select node/link under cursor or open Quick-Add on empty canvas.
+    // 3. Right click: context menu of the node/link under the cursor, or Quick-Add on empty canvas.
     if (button == 2) {
         const mask::graph::NodeId hitN = HitTestNode(state, doc, rect, x, y);
         if (hitN != mask::graph::kInvalidNode) {
@@ -472,16 +469,15 @@ CanvasAction HandleCanvasMouseDown(CanvasState& state, const UiFrame& frame,
                 selNodes.clear();
                 selNodes.push_back(hitN);
                 selLink = mask::graph::kInvalidLink;
-                return {CanvasActionKind::SelectionChanged, hitN, mask::graph::kInvalidLink,
-                        mask::graph::NodeKind::MouseTrigger, true};
             }
-            return {};
+            return {CanvasActionKind::OpenContextMenu, hitN, mask::graph::kInvalidLink,
+                    mask::graph::NodeKind::MouseTrigger, true};
         }
         const mask::graph::LinkId hitL = HitTestLink(state, doc, rect, x, y);
         if (hitL != mask::graph::kInvalidLink) {
             selNodes.clear();
             selLink = hitL;
-            return {CanvasActionKind::SelectionChanged, mask::graph::kInvalidNode, hitL,
+            return {CanvasActionKind::OpenContextMenu, mask::graph::kInvalidNode, hitL,
                     mask::graph::NodeKind::MouseTrigger, true};
         }
         OpenQuickAdd(state, x, y, ScreenToWorldX(state, rect, x), ScreenToWorldY(state, rect, y));

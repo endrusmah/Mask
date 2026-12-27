@@ -30,6 +30,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mask::ui {
@@ -276,14 +278,17 @@ public:
     // ---------------------------------------------------------------------------------
 
     enum class UiFont : uint8_t {
-        Brand = 0,     // Segoe UI Variable Display Bold 13 (MASK wordmark)
-        Header,        // 11px bold, uppercase tracked section headers
-        Body,          // Segoe UI Variable Text 12
-        BodyStrong,    // Segoe UI Variable Text 12 semibold
-        Mono,          // Cascadia Mono / JetBrains Mono / Consolas 11, tabular figures
-        MonoSmall,     // Mono 10 (port labels, grid readouts)
-        MonoBold,      // Mono 11 bold (node titles, status readouts)
-        MonoLarge,     // Mono 14 semibold (big numeric readouts)
+        Brand = 0,     // Display semibold 15 (wordmark)
+        Header,        // Semibold 12, section and panel headers (sentence case)
+        Body,          // 13, labels and running text
+        BodyStrong,    // 13 semibold, node titles and buttons
+        Small,         // 11.5, hints, units, port labels
+        Title,         // Display semibold 18, dialog and empty-state titles
+        Mono,          // 12, values and key names (tabular figures)
+        MonoSmall,     // Mono 11
+        MonoBold,      // Mono 12 bold
+        MonoLarge,     // Mono 16 semibold (big numeric readouts)
+        Glyph,         // Segoe Fluent Icons 16 (node kind symbols)
         Count
     };
 
@@ -295,6 +300,14 @@ public:
                 DWRITE_PARAGRAPH_ALIGNMENT v = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 float alpha = 1.0f, float letterSpacingEm = 0.0f) noexcept;
     [[nodiscard]] float MeasureTextEx(const wchar_t* text, UiFont font, float letterSpacingEm = 0.0f) const noexcept;
+    /// Scales the glyphs of following TextEx calls (graph canvas zoom). Rects stay in screen DIPs
+    /// and MeasureTextEx stays unscaled. Always restore to 1.
+    void SetTextScale(float scale) noexcept { textScale_ = std::clamp(scale, 0.1f, 8.0f); }
+    [[nodiscard]] float TextScale() const noexcept { return textScale_; }
+    /// Small square dots, one per (x, y) pair, drawn with a single brush set-up (canvas grid).
+    void FillDots(const float* xy, size_t count, float half, UINT32 rgb) noexcept;
+    /// True while the window is fully covered; callers skip rendering until it is visible again.
+    [[nodiscard]] bool IsOccluded() noexcept;
     /// Device-pixel snapping helpers: SnapCoord(x) puts a 1px stroke on a pixel center.
     [[nodiscard]] float SnapCoord(float dip) const noexcept;
     [[nodiscard]] D2D1_RECT_F SnapRectForStroke(const D2D1_RECT_F& r) const noexcept;
@@ -350,6 +363,26 @@ private:
     detail::ComPtr<ID2D1StrokeStyle>  dashedStrokeStyle_{};
     detail::ComPtr<IDWriteTypography> tabularTypography_{};
     std::array<IDWriteTextFormat*, static_cast<size_t>(UiFont::Count)> monoFormats_{};
+
+    // Text layouts and widths are reused between frames; entries unused for a while are dropped.
+    struct CachedLayout {
+        std::wstring                      text{};
+        detail::ComPtr<IDWriteTextLayout> layout{};
+        uint64_t                          lastFrame{0U};
+    };
+    struct CachedWidth {
+        std::wstring text{};
+        float        width{0.0f};
+        uint64_t     lastFrame{0U};
+    };
+    void TrimTextCaches() noexcept;
+    std::unordered_map<uint64_t, CachedLayout>        layoutCache_{};
+    mutable std::unordered_map<uint64_t, CachedWidth> widthCache_{};
+    std::array<detail::ComPtr<IDWriteInlineObject>, static_cast<size_t>(UiFont::Count)> ellipsis_{};
+    uint64_t frameNo_{0U};
+    float    textScale_{1.0f};
+    bool     occluded_{false};
+    HANDLE   frameWaitable_{nullptr};
 
     // Device-dependent resources
     detail::ComPtr<ID3D11Device>         d3dDevice_{};

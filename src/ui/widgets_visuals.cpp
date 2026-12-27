@@ -1,5 +1,4 @@
 // Monochrome visualizations and Single Color Island widgets.
-// Owner: UI-foundation specialist.
 //
 // Owns ColorSwatch, ColorLoupe (the only true-RGB island in the app), PulseWave, and TimingBar.
 
@@ -78,7 +77,7 @@ void ColorLoupe(ViewCtx& ctx, const D2D1_RECT_F& r, const LoupeSample& sample, u
         ctx.canvas.Line(ccx, cCell.bottom + 1.0f, ccx, ccy + chLen, 0xFFFFFFU, 1.0f, 0.90f);
         widgets_detail::DrawCrispRectStroke(ctx.canvas, cCell, 0.0f, 0xFFFFFFU, 1.0f);
     } else if (fullLayout) {
-        ctx.canvas.TextEx(L"NO SAMPLE", GpuCanvas::UiFont::MonoSmall, inner, ctx.pal.inkMuted,
+        ctx.canvas.TextEx(L"No picture", GpuCanvas::UiFont::Small, inner, ctx.pal.inkMuted,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
@@ -95,10 +94,8 @@ void ColorLoupe(ViewCtx& ctx, const D2D1_RECT_F& r, const LoupeSample& sample, u
     }
 
     auto drawColorEntry = [&](float y, const wchar_t* title, uint32_t rgb, bool valid) noexcept {
-        ctx.canvas.TextEx(title, GpuCanvas::UiFont::Header,
-                          D2D1::RectF(colL, y, colR, y + 12.0f), ctx.pal.inkSecondary,
-                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                          1.0f, metrics::kHeaderLetterSpacingEm);
+        ctx.canvas.TextEx(title, GpuCanvas::UiFont::Small,
+                          D2D1::RectF(colL, y - 1.0f, colR, y + 13.0f), ctx.pal.inkSecondary);
         const D2D1_RECT_F swR = D2D1::RectF(colL, y + 14.0f, colL + 16.0f, y + 30.0f);
         if (valid) {
             ColorSwatch(ctx, swR, rgb);
@@ -116,21 +113,21 @@ void ColorLoupe(ViewCtx& ctx, const D2D1_RECT_F& r, const LoupeSample& sample, u
         }
     };
 
-    drawColorEntry(r.top, L"SEEING NOW", sample.centerRgb, sample.valid);
-    drawColorEntry(r.top + 36.0f, L"TARGET COLOR", targetRgb, true);
+    drawColorEntry(r.top, L"Seeing now", sample.centerRgb, sample.valid);
+    drawColorEntry(r.top + 36.0f, L"Target color", targetRgb, true);
 
     const float badgeY = r.top + 72.0f;
     if (badgeY + 18.0f <= r.bottom + 2.0f) {
         const D2D1_RECT_F badgeR = D2D1::RectF(colL, badgeY, std::min(colR, colL + 84.0f), badgeY + 18.0f);
         if (sample.valid && sample.matched) {
             ctx.canvas.FillRoundRect(badgeR, metrics::kRadiusControl, ctx.pal.accentFill, 1.0f);
-            ctx.canvas.TextEx(L"MATCH", GpuCanvas::UiFont::MonoBold, badgeR, ctx.pal.accentInk,
+            ctx.canvas.TextEx(L"Match", GpuCanvas::UiFont::BodyStrong, badgeR, ctx.pal.accentInk,
                               DWRITE_TEXT_ALIGNMENT_CENTER);
         } else {
             ctx.canvas.FillRoundRect(badgeR, metrics::kRadiusControl, ctx.pal.surfaceElevated, 1.0f);
             widgets_detail::DrawCrispRectStroke(ctx.canvas, badgeR, metrics::kRadiusControl,
                                                 sample.valid ? ctx.pal.borderHover : ctx.pal.borderSubtle, 1.0f);
-            ctx.canvas.TextEx(sample.valid ? L"NO MATCH" : L"IDLE", GpuCanvas::UiFont::MonoSmall, badgeR,
+            ctx.canvas.TextEx(sample.valid ? L"No match" : L"Not looking", GpuCanvas::UiFont::Small, badgeR,
                               sample.valid ? ctx.pal.inkSecondary : ctx.pal.inkMuted,
                               DWRITE_TEXT_ALIGNMENT_CENTER);
         }

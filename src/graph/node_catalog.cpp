@@ -39,7 +39,7 @@ constexpr uint32_t Bit(int v) noexcept { return 1U << static_cast<uint32_t>(v); 
 constexpr std::array<EnumOption, 4> kTriggerModes{{
     {L"On press", 0}, {L"On release", 1}, {L"While held", 2}, {L"Toggle", 3}}};
 constexpr std::array<EnumOption, 5> kMouseButtons{{
-    {L"LMB", 1}, {L"RMB", 2}, {L"MMB", 4}, {L"X1", 5}, {L"X2", 6}}};
+    {L"Left", 1}, {L"Right", 2}, {L"Middle", 4}, {L"X1", 5}, {L"X2", 6}}};
 constexpr std::array<EnumOption, 3> kArming{{
     {L"Always active", 0}, {L"While key held", 1}, {L"Toggle key", 2}}};
 constexpr std::array<EnumOption, 3> kAnchors{{
@@ -55,18 +55,18 @@ constexpr std::array<EnumOption, 5> kJitter{{
 constexpr std::array<EnumOption, 4> kClickActions{{
     {L"Click", 0}, {L"Press", 1}, {L"Release", 2}, {L"Double", 3}}};
 constexpr std::array<EnumOption, 2> kClickTiming{{
-    {L"Hold / release", 0}, {L"CPS / duty", 1}}};
+    {L"Hold / release", 0}, {L"Clicks per second", 1}}};
 constexpr std::array<EnumOption, 5> kKeyModes{{
     {L"Tap", 0}, {L"Hold for", 1}, {L"Press", 2}, {L"Release", 3}, {L"Follow trigger", 4}}};
 constexpr std::array<EnumOption, 2> kMoveModes{{
-    {L"Relative", 0}, {L"Absolute", 1}}};
+    {L"By amount", 0}, {L"To a spot", 1}}};
 constexpr std::array<EnumOption, 4> kScrollDirs{{
     {L"Up", 0}, {L"Down", 1}, {L"Left", 2}, {L"Right", 3}}};
 constexpr std::array<EnumOption, 2> kWarpPlace{{
     {L"Center", 0}, {L"Keep relative", 1}}};
 constexpr std::array<EnumOption, 6> kIfChecks{{
     {L"Key held", 0}, {L"Color matches", 1}, {L"Active layer is", 2},
-    {L"State gate is on", 3}, {L"Flow active", 4}, {L"Random chance", 5}}};
+    {L"Switch is on", 3}, {L"Flow active", 4}, {L"Random chance", 5}}};
 constexpr std::array<EnumOption, 5> kGateOps{{
     {L"Toggle", 0}, {L"Set on", 1}, {L"Set off", 2}, {L"Pass if on", 3}, {L"Pass if off", 4}}};
 constexpr std::array<EnumOption, 4> kLayerModes{{
@@ -95,56 +95,56 @@ constexpr const char* kWaitOuts[]  = {"matched", "timeout"};
 // ---- Parameters per kind (order == p::<Kind> enums) --------------------------------------
 
 constexpr ParamDesc kMouseTriggerParams[] = {
-    B("button", L"Button", ParamType::Enum, 5).Opt(kMouseButtons).Sec(L"INPUT"),
+    B("button", L"Button", ParamType::Enum, 5).Opt(kMouseButtons).Sec(L"Input"),
     B("mode", L"Fires", ParamType::Enum, 2).Opt(kTriggerModes),
     B("device", L"Device", ParamType::Device).Txt("any"),
     B("suppress", L"Block original input", ParamType::Bool, 0),
 };
 constexpr ParamDesc kKeyTriggerParams[] = {
-    B("key", L"Key", ParamType::Key, 0x70).Txt("VK_F1").Sec(L"INPUT"),
+    B("key", L"Key", ParamType::Key, 0x70).Txt("VK_F1").Sec(L"Input"),
     B("mode", L"Fires", ParamType::Enum, 0).Opt(kTriggerModes),
     B("device", L"Device", ParamType::Device).Txt("any"),
     B("suppress", L"Block original input", ParamType::Bool, 0),
 };
 constexpr ParamDesc kColorMatchParams[] = {
-    B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).Sec(L"WHERE TO LOOK"),
+    B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).Sec(L"Where to look"),
     B("anchor", L"Spot", ParamType::Enum, 0).Opt(kAnchors),
     B("x", L"X", ParamType::Int, 0, -8192, 8192, 1, L"px").If(1, kSpotMask),
     B("y", L"Y", ParamType::Int, 0, -8192, 8192, 1, L"px").If(1, kSpotMask),
-    B("color", L"Target color", ParamType::Color, 0xFF3232).Sec(L"WHAT TO MATCH"),
+    B("color", L"Target color", ParamType::Color, 0xFF3232).Sec(L"What to match"),
     B("detect", L"Detect", ParamType::Enum, 0).Opt(kDetect),
     B("sampling", L"Sampling", ParamType::Enum, 0).Opt(kSampling),
     B("model", L"Color model", ParamType::Enum, 0).Opt(kColorModels),
     B("tolerance", L"Color leeway", ParamType::Int, 28, 0, 255, 1),
     B("radius", L"Sample radius", ParamType::Int, 2, 0, 15, 1, L"px"),
-    B("confirm_frames", L"Confirm frames", ParamType::Int, 1, 1, 30, 1),
+    B("confirm_frames", L"Checks in a row", ParamType::Int, 1, 1, 30, 1),
     B("reaction_ms", L"Reaction delay", ParamType::Float, 0, 0, 2000, 0.1, L"ms").Fl(kParamSubMs),
-    B("arming", L"Armed", ParamType::Enum, 0).Opt(kArming).Sec(L"ARMING"),
+    B("arming", L"Armed", ParamType::Enum, 0).Opt(kArming).Sec(L"Arming"),
     B("arm_key", L"Arming key", ParamType::Key, 0x06).Txt("VK_XBUTTON2").If(12, kArmKeyMask),
 };
 constexpr ParamDesc kTimerParams[] = {
-    B("interval_ms", L"Every", ParamType::Float, 1000, 1, 3600000, 1, L"ms").Fl(kParamLogScale).Sec(L"TIMING"),
+    B("interval_ms", L"Every", ParamType::Float, 1000, 1, 3600000, 1, L"ms").Fl(kParamLogScale).Sec(L"Timing"),
     B("arming", L"Armed", ParamType::Enum, 0).Opt(kArming),
     B("arm_key", L"Arming key", ParamType::Key, 0x75).Txt("VK_F6").If(1, kArmKeyMask),
 };
 constexpr ParamDesc kInterceptParams[] = {
-    B("key", L"Intercept", ParamType::Key, 0x14).Txt("VK_CAPITAL").Sec(L"INPUT"),
+    B("key", L"Intercept", ParamType::Key, 0x14).Txt("VK_CAPITAL").Sec(L"Input"),
     B("device", L"Device", ParamType::Device).Txt("any"),
     B("suppress", L"Block original input", ParamType::Bool, 1),
     B("layer", L"Only on layer", ParamType::Layer, 0, 0, 3),
 };
 constexpr ParamDesc kAudioParams[] = {
-    B("band", L"Band", ParamType::Enum, 0).Opt(kAudioBands).Sec(L"SOUND"),
+    B("band", L"Band", ParamType::Enum, 0).Opt(kAudioBands).Sec(L"Sound"),
     B("threshold_db", L"Louder than", ParamType::Float, -20, -96, 0, 0.5, L"dB"),
     B("hold_ms", L"For at least", ParamType::Float, 0, 0, 5000, 1, L"ms"),
 };
 
 constexpr ParamDesc kIfElseParams[] = {
-    B("check", L"Check", ParamType::Enum, 0).Opt(kIfChecks).Sec(L"CONDITION"),
-    B("negate", L"NOT (invert result)", ParamType::Bool, 0),
+    B("check", L"Check", ParamType::Enum, 0).Opt(kIfChecks).Sec(L"Condition"),
+    B("negate", L"Invert result", ParamType::Bool, 0),
     B("key", L"Key", ParamType::Key, 0xA0).Txt("VK_LSHIFT").If(0, Bit(0)),
     B("layer", L"Layer", ParamType::Layer, 0, 0, 3).If(0, Bit(2)),
-    B("gate", L"State gate", ParamType::Text).Txt("gate").If(0, Bit(3)),
+    B("gate", L"Switch name", ParamType::Text).Txt("gate").If(0, Bit(3)),
     B("flow", L"Flow", ParamType::NodeRef, 0).If(0, Bit(4)),
     B("chance", L"Chance", ParamType::Int, 50, 0, 100, 1, L"%").If(0, Bit(5)),
     B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).If(0, Bit(1)),
@@ -156,94 +156,94 @@ constexpr ParamDesc kIfElseParams[] = {
     B("radius", L"Sample radius", ParamType::Int, 2, 0, 15, 1, L"px").If(0, Bit(1)),
 };
 constexpr ParamDesc kWhileHeldParams[] = {
-    B("key", L"While held", ParamType::Key, 0).Txt("").Sec(L"LOOP"),  // 0 = the flow's trigger key
+    B("key", L"While held", ParamType::Key, 0).Txt("").Sec(L"Loop"),  // 0 = the flow's trigger key
 };
 constexpr ParamDesc kLoopParams[] = {
-    B("times", L"Repeat", ParamType::Int, 10, 1, 100000, 1, L"times").Fl(kParamLogScale).Sec(L"LOOP"),
+    B("times", L"Repeat", ParamType::Int, 10, 1, 100000, 1, L"times").Fl(kParamLogScale).Sec(L"Loop"),
     B("infinite", L"Repeat forever", ParamType::Bool, 0),
 };
 constexpr ParamDesc kGateParams[] = {
-    B("name", L"Gate name", ParamType::Text).Txt("gate").Sec(L"STATE"),
-    B("op", L"Operation", ParamType::Enum, 0).Opt(kGateOps),
+    B("name", L"Switch name", ParamType::Text).Txt("gate").Sec(L"State"),
+    B("op", L"Do", ParamType::Enum, 0).Opt(kGateOps),
 };
 constexpr ParamDesc kChanceParams[] = {
-    B("percent", L"Chance to pass", ParamType::Int, 50, 0, 100, 1, L"%").Sec(L"ROUTING"),
+    B("percent", L"Chance to pass", ParamType::Int, 50, 0, 100, 1, L"%").Sec(L"Routing"),
 };
 constexpr ParamDesc kCooldownParams[] = {
-    B("duration_ms", L"Cooldown", ParamType::Float, 500, 0, 600000, 1, L"ms").Fl(kParamLogScale).Sec(L"TIMING"),
+    B("duration_ms", L"Cooldown", ParamType::Float, 500, 0, 600000, 1, L"ms").Fl(kParamLogScale).Sec(L"Timing"),
 };
 
 constexpr ParamDesc kMouseClickParams[] = {
-    B("action", L"Action", ParamType::Enum, 0).Opt(kClickActions).Sec(L"CLICK"),
+    B("action", L"Action", ParamType::Enum, 0).Opt(kClickActions).Sec(L"Click"),
     B("button", L"Button", ParamType::Enum, 1).Opt(kMouseButtons),
     B("times", L"Times", ParamType::Int, 1, 0, 1000000, 1).Fl(kParamLogScale), // 0 = until released
-    B("timing", L"Timing", ParamType::Enum, 0).Opt(kClickTiming).Sec(L"TIMING"),
+    B("timing", L"Set as", ParamType::Enum, 0).Opt(kClickTiming).Sec(L"Timing"),
     B("hold_ms", L"Hold time", ParamType::Float, 18, 0, 1000, 0.01, L"ms").If(3, Bit(0)).Fl(kParamSubMs | kParamHazard | kParamLogScale),
     B("release_ms", L"Release delay", ParamType::Float, 32, 0, 1000, 0.01, L"ms").If(3, Bit(0)).Fl(kParamSubMs | kParamHazard | kParamLogScale),
     B("cps", L"Clicks per second", ParamType::Float, 20, 0.1, 100000, 0.1).If(3, Bit(1)).Fl(kParamHazard | kParamLogScale),
-    B("duty", L"Duty", ParamType::Float, 50, 1, 99, 1, L"%").If(3, Bit(1)),
-    B("jitter", L"Timing jitter", ParamType::Enum, 0).Opt(kJitter),
-    B("dx", L"Pointer delta X", ParamType::Int, 0, -500, 500, 1, L"px").Sec(L"POINTER DELTA"),
-    B("dy", L"Pointer delta Y", ParamType::Int, 0, -500, 500, 1, L"px"),
+    B("duty", L"Time held down", ParamType::Float, 50, 1, 99, 1, L"%").If(3, Bit(1)),
+    B("jitter", L"Vary timing", ParamType::Enum, 0).Opt(kJitter),
+    B("dx", L"Nudge X", ParamType::Int, 0, -500, 500, 1, L"px").Sec(L"Move after each click"),
+    B("dy", L"Nudge Y", ParamType::Int, 0, -500, 500, 1, L"px"),
 };
 constexpr ParamDesc kKeystrokeParams[] = {
-    B("key", L"Key", ParamType::Key, 0x45).Txt("VK_E").Sec(L"KEY"),
+    B("key", L"Key", ParamType::Key, 0x45).Txt("VK_E").Sec(L"Key"),
     B("mode", L"Mode", ParamType::Enum, 0).Opt(kKeyModes),
     B("hold_ms", L"Hold time", ParamType::Float, 15, 0, 60000, 0.01, L"ms").If(1, Bit(0) | Bit(1)).Fl(kParamSubMs | kParamHazard | kParamLogScale),
     B("times", L"Times", ParamType::Int, 1, 1, 100000, 1).If(1, Bit(0)),
     B("gap_ms", L"Gap between taps", ParamType::Float, 15, 0, 60000, 0.01, L"ms").If(1, Bit(0)).Fl(kParamSubMs | kParamHazard | kParamLogScale),
-    B("jitter", L"Timing jitter", ParamType::Enum, 0).Opt(kJitter),
+    B("jitter", L"Vary timing", ParamType::Enum, 0).Opt(kJitter),
 };
 constexpr ParamDesc kMouseMoveParams[] = {
-    B("mode", L"Move", ParamType::Enum, 0).Opt(kMoveModes).Sec(L"MOVE"),
-    B("dx", L"Delta X", ParamType::Int, 0, -10000, 10000, 1, L"px").If(0, Bit(0)),
-    B("dy", L"Delta Y", ParamType::Int, 10, -10000, 10000, 1, L"px").If(0, Bit(0)),
+    B("mode", L"Move", ParamType::Enum, 0).Opt(kMoveModes).Sec(L"Move"),
+    B("dx", L"Right / left", ParamType::Int, 0, -10000, 10000, 1, L"px").If(0, Bit(0)),
+    B("dy", L"Down / up", ParamType::Int, 10, -10000, 10000, 1, L"px").If(0, Bit(0)),
     B("abs_x", L"Screen X", ParamType::Int, 0, -16384, 16384, 1, L"px").If(0, Bit(1)),
     B("abs_y", L"Screen Y", ParamType::Int, 0, -16384, 16384, 1, L"px").If(0, Bit(1)),
     B("duration_ms", L"Glide time", ParamType::Float, 0, 0, 5000, 1, L"ms"),
 };
 constexpr ParamDesc kScrollParams[] = {
-    B("direction", L"Direction", ParamType::Enum, 1).Opt(kScrollDirs).Sec(L"SCROLL"),
-    B("ticks", L"Ticks", ParamType::Int, 1, 1, 100, 1),
+    B("direction", L"Direction", ParamType::Enum, 1).Opt(kScrollDirs).Sec(L"Scroll"),
+    B("ticks", L"Notches", ParamType::Int, 1, 1, 100, 1),
 };
 constexpr ParamDesc kDelayParams[] = {
-    B("ms", L"Wait", ParamType::Float, 50, 0, 600000, 0.01, L"ms").Fl(kParamSubMs | kParamLogScale).Sec(L"TIMING"),
-    B("jitter", L"Jitter", ParamType::Enum, 0).Opt(kJitter),
+    B("ms", L"Wait", ParamType::Float, 50, 0, 600000, 0.01, L"ms").Fl(kParamSubMs | kParamLogScale).Sec(L"Timing"),
+    B("jitter", L"Vary", ParamType::Enum, 0).Opt(kJitter),
 };
 constexpr ParamDesc kWaitColorParams[] = {
-    B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).Sec(L"WHERE TO LOOK"),
+    B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).Sec(L"Where to look"),
     B("anchor", L"Spot", ParamType::Enum, 0).Opt(kAnchors),
     B("x", L"X", ParamType::Int, 0, -8192, 8192, 1, L"px").If(1, kSpotMask),
     B("y", L"Y", ParamType::Int, 0, -8192, 8192, 1, L"px").If(1, kSpotMask),
-    B("color", L"Target color", ParamType::Color, 0xFF3232).Sec(L"WHAT TO MATCH"),
+    B("color", L"Target color", ParamType::Color, 0xFF3232).Sec(L"What to match"),
     B("detect", L"Detect", ParamType::Enum, 0).Opt(kDetect),
     B("sampling", L"Sampling", ParamType::Enum, 0).Opt(kSampling),
     B("model", L"Color model", ParamType::Enum, 0).Opt(kColorModels),
     B("tolerance", L"Color leeway", ParamType::Int, 28, 0, 255, 1),
     B("radius", L"Sample radius", ParamType::Int, 2, 0, 15, 1, L"px"),
-    B("timeout_ms", L"Give up after", ParamType::Float, 2000, 0, 600000, 1, L"ms").Fl(kParamLogScale).Sec(L"TIMEOUT"),
+    B("timeout_ms", L"Give up after", ParamType::Float, 2000, 0, 600000, 1, L"ms").Fl(kParamLogScale).Sec(L"Timeout"),
 };
 constexpr ParamDesc kWarpParams[] = {
-    B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).Sec(L"WARP"),
+    B("monitor", L"Screen", ParamType::Monitor, 0, 0, 7).Sec(L"Warp"),
     B("placement", L"Placement", ParamType::Enum, 0).Opt(kWarpPlace),
 };
 constexpr ParamDesc kLaunchParams[] = {
-    B("path", L"Program", ParamType::Path).Txt("").Sec(L"PROGRAM"),
+    B("path", L"Program", ParamType::Path).Txt("").Sec(L"Program"),
     B("args", L"Arguments", ParamType::Text).Txt(""),
 };
 constexpr ParamDesc kRunCmdParams[] = {
-    B("command", L"Command", ParamType::Text).Txt("").Sec(L"COMMAND"),
+    B("command", L"Command", ParamType::Text).Txt("").Sec(L"Command"),
 };
 constexpr ParamDesc kSwitchLayerParams[] = {
-    B("layer", L"Layer", ParamType::Layer, 1, 0, 3).Sec(L"LAYER"),
+    B("layer", L"Layer", ParamType::Layer, 1, 0, 3).Sec(L"Layer"),
     B("mode", L"Mode", ParamType::Enum, 0).Opt(kLayerModes),
 };
 constexpr ParamDesc kToggleFlowParams[] = {
-    B("target", L"Flow", ParamType::NodeRef, 0).Sec(L"TARGET"),
-    B("op", L"Operation", ParamType::Enum, 0).Opt(kFlowOps),
+    B("target", L"Flow", ParamType::NodeRef, 0).Sec(L"Target"),
+    B("op", L"Do", ParamType::Enum, 0).Opt(kFlowOps),
 };
 constexpr ParamDesc kStopParams[] = {
-    B("scope", L"Stop", ParamType::Enum, 0).Opt(kStopScopes).Sec(L"STOP"),
+    B("scope", L"Stop", ParamType::Enum, 0).Opt(kStopScopes).Sec(L"Stop"),
 };
 
 template <size_t N>
@@ -257,40 +257,40 @@ constexpr uint8_t PortCnt(const char* const (&)[N]) noexcept { return static_cas
 
 constexpr NodeDesc kCatalog[] = {
     // ---- Triggers ----
-    {NodeKind::MouseTrigger, NodeCategory::Trigger, "mouse_trigger", L"Mouse Trigger", L"TRIGGER",
+    {NodeKind::MouseTrigger, NodeCategory::Trigger, "mouse_trigger", L"Mouse button", L"TRIGGER",
      L"Starts the flow when a mouse button is pressed, released, held or toggled.",
      MASK_NOPORTS, MASK_PORTS(kOutOnly), MASK_PARAMS(kMouseTriggerParams), NodePreview::None, kNodeIsTrigger},
-    {NodeKind::KeyTrigger, NodeCategory::Trigger, "key_trigger", L"Key Trigger", L"TRIGGER",
+    {NodeKind::KeyTrigger, NodeCategory::Trigger, "key_trigger", L"Key press", L"TRIGGER",
      L"Starts the flow from a keyboard key.",
      MASK_NOPORTS, MASK_PORTS(kOutOnly), MASK_PARAMS(kKeyTriggerParams), NodePreview::None, kNodeIsTrigger},
-    {NodeKind::ColorMatch, NodeCategory::Trigger, "color_match", L"Color Match", L"TRIGGER",
+    {NodeKind::ColorMatch, NodeCategory::Trigger, "color_match", L"Color on screen", L"TRIGGER",
      L"Starts the flow when a spot on screen matches (or changes from) a color.",
      MASK_NOPORTS, MASK_PORTS(kOutOnly), MASK_PARAMS(kColorMatchParams), NodePreview::RoiThumb,
      static_cast<uint8_t>(kNodeIsTrigger | kNodeSamplesScreen)},
-    {NodeKind::TimerInterval, NodeCategory::Trigger, "timer_interval", L"Timer Interval", L"TRIGGER",
+    {NodeKind::TimerInterval, NodeCategory::Trigger, "timer_interval", L"Timer", L"TRIGGER",
      L"Starts the flow on a fixed interval.",
      MASK_NOPORTS, MASK_PORTS(kOutOnly), MASK_PARAMS(kTimerParams), NodePreview::TimingBar, kNodeIsTrigger},
-    {NodeKind::InputIntercept, NodeCategory::Trigger, "input_intercept", L"Input Intercept", L"INTERCEPT",
+    {NodeKind::InputIntercept, NodeCategory::Trigger, "input_intercept", L"Catch and remap", L"INTERCEPT",
      L"Catches a physical key or button, optionally blocking it, to remap it to new output.",
      MASK_NOPORTS, MASK_PORTS(kOutOnly), MASK_PARAMS(kInterceptParams), NodePreview::None, kNodeIsTrigger},
-    {NodeKind::AudioLevel, NodeCategory::Trigger, "audio_level", L"Audio Level", L"TRIGGER",
+    {NodeKind::AudioLevel, NodeCategory::Trigger, "audio_level", L"Sound level", L"TRIGGER",
      L"Starts the flow when system audio gets louder than a threshold.",
      MASK_NOPORTS, MASK_PORTS(kOutOnly), MASK_PARAMS(kAudioParams), NodePreview::None, kNodeIsTrigger},
 
     // ---- Logic ----
-    {NodeKind::IfElse, NodeCategory::Logic, "if_else", L"If / Else Branch", L"BRANCH",
+    {NodeKind::IfElse, NodeCategory::Logic, "if_else", L"If / else", L"BRANCH",
      L"Sends the signal to true or false depending on a check.",
      MASK_PORTS(kInOnly), MASK_PORTS(kIfOuts), MASK_PARAMS(kIfElseParams), NodePreview::None, 0},
-    {NodeKind::WhileHeld, NodeCategory::Logic, "while_held", L"While Held", L"LOOP",
+    {NodeKind::WhileHeld, NodeCategory::Logic, "while_held", L"While held", L"LOOP",
      L"Repeats the body for as long as a key or button stays held.",
      MASK_PORTS(kInOnly), MASK_PORTS(kLoopOuts), MASK_PARAMS(kWhileHeldParams), NodePreview::None, 0},
-    {NodeKind::LoopCount, NodeCategory::Logic, "loop_count", L"Loop Count", L"LOOP",
+    {NodeKind::LoopCount, NodeCategory::Logic, "loop_count", L"Repeat", L"LOOP",
      L"Runs the body a fixed number of times (or forever), then continues from done.",
      MASK_PORTS(kLoopIns), MASK_PORTS(kLoopOuts), MASK_PARAMS(kLoopParams), NodePreview::None, 0},
-    {NodeKind::StateGate, NodeCategory::Logic, "state_gate", L"State Gate", L"STATE",
+    {NodeKind::StateGate, NodeCategory::Logic, "state_gate", L"On/off switch", L"STATE",
      L"A named on/off switch that flows can set, toggle or check.",
      MASK_PORTS(kInOnly), MASK_PORTS(kOutOnly), MASK_PARAMS(kGateParams), NodePreview::None, 0},
-    {NodeKind::RandomChance, NodeCategory::Logic, "random_chance", L"Random Chance", L"CHANCE",
+    {NodeKind::RandomChance, NodeCategory::Logic, "random_chance", L"Random chance", L"CHANCE",
      L"Passes the signal with a set probability.",
      MASK_PORTS(kInOnly), MASK_PORTS(kChanceOuts), MASK_PARAMS(kChanceParams), NodePreview::None, 0},
     {NodeKind::Cooldown, NodeCategory::Logic, "cooldown", L"Cooldown", L"COOLDOWN",
@@ -298,42 +298,42 @@ constexpr NodeDesc kCatalog[] = {
      MASK_PORTS(kInOnly), MASK_PORTS(kOutOnly), MASK_PARAMS(kCooldownParams), NodePreview::TimingBar, 0},
 
     // ---- Actions ----
-    {NodeKind::MouseClick, NodeCategory::Action, "mouse_click", L"Mouse Click", L"ACTION",
+    {NodeKind::MouseClick, NodeCategory::Action, "mouse_click", L"Mouse click", L"ACTION",
      L"Clicks, presses or releases a mouse button, once or rapidly.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kMouseClickParams), NodePreview::PulseWave, 0},
-    {NodeKind::Keystroke, NodeCategory::Action, "keystroke", L"Keystroke", L"ACTION",
+    {NodeKind::Keystroke, NodeCategory::Action, "keystroke", L"Key tap or hold", L"ACTION",
      L"Taps, holds or releases a key.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kKeystrokeParams), NodePreview::PulseWave, 0},
-    {NodeKind::MouseMove, NodeCategory::Action, "mouse_move", L"Mouse Move / Delta", L"ACTION",
-     L"Moves the pointer by a delta or to a screen position.",
+    {NodeKind::MouseMove, NodeCategory::Action, "mouse_move", L"Move mouse", L"ACTION",
+     L"Moves the pointer by an amount or to a spot on screen.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kMouseMoveParams), NodePreview::None, 0},
-    {NodeKind::MouseScroll, NodeCategory::Action, "mouse_scroll", L"Mouse Scroll", L"ACTION",
+    {NodeKind::MouseScroll, NodeCategory::Action, "mouse_scroll", L"Scroll", L"ACTION",
      L"Scrolls the wheel up, down, left or right.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kScrollParams), NodePreview::None, 0},
-    {NodeKind::Delay, NodeCategory::Action, "delay", L"Delay / Wait", L"WAIT",
-     L"Pauses the flow for an exact or jittered time.",
+    {NodeKind::Delay, NodeCategory::Action, "delay", L"Wait", L"WAIT",
+     L"Pauses the flow for a set time, exact or slightly random.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kDelayParams), NodePreview::TimingBar, 0},
-    {NodeKind::WaitForColor, NodeCategory::Action, "wait_for_color", L"Wait For Color", L"WAIT",
+    {NodeKind::WaitForColor, NodeCategory::Action, "wait_for_color", L"Wait for color", L"WAIT",
      L"Holds the flow until a screen spot matches, or gives up after a timeout.",
      MASK_PORTS(kInOnly), MASK_PORTS(kWaitOuts), MASK_PARAMS(kWaitColorParams), NodePreview::RoiThumb, kNodeSamplesScreen},
-    {NodeKind::WarpToMonitor, NodeCategory::Action, "warp_to_monitor", L"Warp To Monitor", L"ACTION",
+    {NodeKind::WarpToMonitor, NodeCategory::Action, "warp_to_monitor", L"Jump to screen", L"ACTION",
      L"Jumps the pointer to another screen.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kWarpParams), NodePreview::None, 0},
-    {NodeKind::LaunchApp, NodeCategory::Action, "launch_app", L"Launch App", L"ACTION",
+    {NodeKind::LaunchApp, NodeCategory::Action, "launch_app", L"Launch app", L"ACTION",
      L"Starts a program.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kLaunchParams), NodePreview::None, kNodeRunsCommand},
-    {NodeKind::RunCommand, NodeCategory::Action, "run_command", L"Run Command", L"ACTION",
+    {NodeKind::RunCommand, NodeCategory::Action, "run_command", L"Run command", L"ACTION",
      L"Runs a shell command.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kRunCmdParams), NodePreview::None, kNodeRunsCommand},
 
     // ---- System ----
-    {NodeKind::SwitchLayer, NodeCategory::System, "switch_layer", L"Switch Layer", L"SYSTEM",
+    {NodeKind::SwitchLayer, NodeCategory::System, "switch_layer", L"Switch layer", L"SYSTEM",
      L"Changes the active layer (L0 to L3).",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kSwitchLayerParams), NodePreview::None, 0},
-    {NodeKind::ToggleFlow, NodeCategory::System, "toggle_flow", L"Toggle Flow", L"SYSTEM",
+    {NodeKind::ToggleFlow, NodeCategory::System, "toggle_flow", L"Turn flow on/off", L"SYSTEM",
      L"Enables or disables another flow.",
      MASK_PORTS(kInOnly), MASK_PORTS(kNextOnly), MASK_PARAMS(kToggleFlowParams), NodePreview::None, 0},
-    {NodeKind::StopHalt, NodeCategory::System, "stop", L"Stop / Halt", L"SYSTEM",
+    {NodeKind::StopHalt, NodeCategory::System, "stop", L"Stop", L"SYSTEM",
      L"Stops this branch, this flow, or everything.",
      MASK_PORTS(kInOnly), MASK_NOPORTS, MASK_PARAMS(kStopParams), NodePreview::None, 0},
 };
@@ -410,12 +410,12 @@ const NodeDesc* FindNodeDescByTypeKey(std::string_view typeKey) noexcept {
 
 const wchar_t* CategoryLabel(NodeCategory category) noexcept {
     switch (category) {
-    case NodeCategory::Trigger: return L"TRIGGERS";
-    case NodeCategory::Logic:   return L"LOGIC";
-    case NodeCategory::Action:  return L"ACTIONS";
-    case NodeCategory::System:  return L"SYSTEM";
+    case NodeCategory::Trigger: return L"Triggers";
+    case NodeCategory::Logic:   return L"Logic";
+    case NodeCategory::Action:  return L"Actions";
+    case NodeCategory::System:  return L"System";
     }
-    return L"NODES";
+    return L"Nodes";
 }
 
 std::vector<ParamValue> DefaultParams(NodeKind kind) {
@@ -540,9 +540,8 @@ float NodeCardHeight(const GraphNode& node) noexcept {
     if (node.collapsed) {
         return kNodeHeaderH + ports + 4.0f;
     }
-    const float preview = d.preview != NodePreview::None ? kNodePreviewH + 6.0f : 0.0f;
-    const float body = kNodeTitleH + kNodeSummaryH;
-    return kNodeHeaderH + std::max(ports, body) + preview + kNodeBottomPad;
+    const float preview = d.preview != NodePreview::None ? kNodePreviewH + 4.0f : 0.0f;
+    return kNodeHeaderH + ports + preview + kNodeBottomPad;
 }
 
 bool NodeHasTimingHazard(const GraphNode& node) noexcept {
