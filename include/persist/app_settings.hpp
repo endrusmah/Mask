@@ -6,6 +6,7 @@
 
 #include "core/core_contracts.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -100,7 +101,19 @@ struct AppSettings {
     bool     simulateOnlyDefault{false};
     uint32_t watchdogTimeoutMs{400};  // 100..5000, default 400
     wchar_t  gamepadProfileId[64]{L"xbox-360"};
+
+    // Added after v3 shipped; a v3 file without them loads with these defaults. Append only.
+    uint8_t  registrationMode{0};     // core::RegistrationMode: 0 = every click counts, 1 = frame-safe
+    uint8_t  frameSafeHoldMs{20};     // 1..100
+    uint8_t  frameSafeGapMs{20};      // 1..100
+    uint8_t  reservedV3{0};
 };
+
+// Size of a v3 file written before registrationMode existed.
+inline constexpr size_t kSettingsV3BaseBytes = offsetof(AppSettings, registrationMode) % 4U == 0U
+    ? offsetof(AppSettings, registrationMode)
+    : offsetof(AppSettings, registrationMode) + 4U - offsetof(AppSettings, registrationMode) % 4U;
+static_assert(kSettingsV3BaseBytes < sizeof(AppSettings), "The added fields must change the file size.");
 
 static_assert(std::is_trivially_copyable_v<AppSettings>, "AppSettings must remain trivially copyable.");
 

@@ -1,5 +1,7 @@
 #include "persist/app_settings.hpp"
 
+#include "core/delivery_stats.hpp"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -143,13 +145,22 @@ static_assert(sizeof(AppSettings) > sizeof(AppSettingsLegacyV1V2),
     const bool sizeOk = GetFileSizeEx(h, &fileSize) != FALSE;
 
     bool ok = false;
-    if (sizeOk && fileSize.QuadPart == static_cast<LONGLONG>(sizeof(AppSettings))) {
+    if (sizeOk && (fileSize.QuadPart == static_cast<LONGLONG>(sizeof(AppSettings)) ||
+                   fileSize.QuadPart == static_cast<LONGLONG>(kSettingsV3BaseBytes))) {
+        const DWORD want = static_cast<DWORD>(fileSize.QuadPart);
         AppSettings loaded{};
         DWORD bytesRead = 0;
-        if (ReadFile(h, &loaded, static_cast<DWORD>(sizeof(AppSettings)), &bytesRead, nullptr) != FALSE &&
-            bytesRead == static_cast<DWORD>(sizeof(AppSettings)) &&
+        if (ReadFile(h, &loaded, want, &bytesRead, nullptr) != FALSE &&
+            bytesRead == want &&
             loaded.magic == kSettingsMagic &&
             loaded.version == kSettingsVersion) {
+            if (want == kSettingsV3BaseBytes) {
+                // The older file's tail padding may have landed on the new fields.
+                const AppSettings fresh{};
+                loaded.registrationMode = fresh.registrationMode;
+                loaded.frameSafeHoldMs  = fresh.frameSafeHoldMs;
+                loaded.frameSafeGapMs   = fresh.frameSafeGapMs;
+            }
             out = loaded;
             ok  = true;
         }
@@ -354,6 +365,12 @@ void SanitizeSettings(AppSettings& s) noexcept {
     if (s.spinPolicy > 2U) {
         s.spinPolicy = 0U;
     }
+    if (s.registrationMode > static_cast<uint8_t>(mask::core::RegistrationMode::FrameSafe)) {
+        s.registrationMode = static_cast<uint8_t>(mask::core::RegistrationMode::EveryClick);
+    }
+    s.frameSafeHoldMs = (std::clamp<uint8_t>)(s.frameSafeHoldMs, 1U, mask::core::kFrameSafeMaxMs);
+    s.frameSafeGapMs  = (std::clamp<uint8_t>)(s.frameSafeGapMs, 1U, mask::core::kFrameSafeMaxMs);
+    s.reservedV3 = 0U;
 
     // Hotkeys & Safety
     s.pauseHotkeyVk            = static_cast<uint16_t>(s.pauseHotkeyVk & 0xFFU);
@@ -556,6 +573,9 @@ void ApplySettingsToSharedState(const AppSettings& s, mask::core::EngineSharedSt
     shared.globalStopAllVk.store(static_cast<uint16_t>(s.stopAllHotkeyVk & 0xFFU), std::memory_order_release);
     shared.armedPollIntervalUs.store(pollIntervalUs, std::memory_order_release);
     shared.spinPolicy.store(effectiveSpin, std::memory_order_release);
+    shared.registrationMode.store(s.registrationMode, std::memory_order_release);
+    shared.frameSafeHoldMs.store(s.frameSafeHoldMs, std::memory_order_release);
+    shared.frameSafeGapMs.store(s.frameSafeGapMs, std::memory_order_release);
     shared.panicChordEnabled.store(s.panicChordEnabled, std::memory_order_release);
     shared.soundFeedbackEnabled.store(s.soundFeedback, std::memory_order_release);
 
@@ -705,6 +725,29 @@ bool RunSettingsMigrationSelfTest() noexcept {
             loaded.shaderQuality != static_cast<uint8_t>(ShaderQuality::Full) ||
             loaded.watchdogTimeoutMs != 100U ||
             std::wcscmp(loaded.gamepadProfileId, L"xbox-360") != 0) {
+            return false;
+        }
+    }
+
+    // Case 4: a v3 file from before registrationMode loads with defaults; the new fields round-trip.
+    {
+        AppSettings v3{};
+        v3.uiScalePct = 110U;
+        v3.registrationMode = 1U;
+        v3.frameSafeHoldMs = 33U;
+        AppSettings loaded{};
+        if (!WriteFileAtomic(path3, &v3, kSettingsV3BaseBytes) || !LoadSettings(path3, loaded) ||
+            loaded.uiScalePct != 110U || loaded.registrationMode != 0U || loaded.frameSafeHoldMs != 20U) {
+            return false;
+        }
+        if (!SaveSettings(path3, v3) || !LoadSettings(path3, loaded) ||
+            loaded.registrationMode != 1U || loaded.frameSafeHoldMs != 33U || loaded.frameSafeGapMs != 20U) {
+            return false;
+        }
+        v3.registrationMode = 9U;
+        v3.frameSafeGapMs = 0U;
+        if (!SaveSettings(path3, v3) || !LoadSettings(path3, loaded) ||
+            loaded.registrationMode != 0U || loaded.frameSafeGapMs != 1U) {
             return false;
         }
     }

@@ -260,9 +260,7 @@ void ParallelRuleScheduler::EvaluateCompositeAndAlwaysActive(
                                                       : (isToggleDynamic ? "Toggle+Cond Rising" : "Hold+Cond Rising"));
             } else {
                 // Held-true completion: re-arm/fire cleanly when no worker is running & cooldown ready
-                if (IsImmediateScreenTap(*activeSnap_, r) &&
-                    sharedState_.spinPolicy.load(std::memory_order_relaxed) == 1U &&
-                    outputHub_.PendingEdges(r.atomicTapVk) >= 8) continue;
+                if (r.isAtomicSingleTap && outputHub_.PendingEdges(r.atomicTapVk) >= mask::hid::kHubPacedBacklog) continue;
                 const bool atomicReleasePending =
                     r.isAtomicSingleTap && HasActiveAuxTimedReleaseForVk(r.atomicTapVk);
                 if (!isContinuousHold &&

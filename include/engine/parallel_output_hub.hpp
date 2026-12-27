@@ -27,6 +27,17 @@ inline constexpr uint8_t kHubWorkerBench        = 59U;
 
 inline constexpr uint8_t kHubUnheldTier         = 0xFFU;
 
+// Lane entries only releases may use, so a full lane can refuse presses but never strands one held.
+inline constexpr size_t  kHubReleaseReserve     = 512U;
+// How far timed and repeating rules may run ahead of the device, in edges.
+inline constexpr uint64_t kHubPacedBacklog      = 8U;
+
+enum class HubSubmit : uint8_t {
+    Ok      = 0,
+    Full    = 1, // no room in the lane, or six keys already down; nothing was sent or changed
+    Refused = 2  // not a usable key, or a higher-priority owner blocks it
+};
+
 enum class HubPriorityTier : uint8_t {
     Low      = 0,
     Normal   = 1,
@@ -63,6 +74,13 @@ public:
     // ---- Priority-Tiered Per-Worker Compositor --------------------------------------
     // Only for zero-duration taps. A held key still uses the tier compositor.
     [[nodiscard]] uint64_t PendingEdges(uint16_t vk) const noexcept;
+
+    // Try* tell "full, try again" from "never", so a caller that can wait loses nothing. The bool
+    // versions below count a refused press in DeliveryStats::rejected.
+    [[nodiscard]] HubSubmit TryTapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept;
+    [[nodiscard]] HubSubmit TryKeyDown(
+        uint8_t workerId, uint8_t tier, uint16_t vk, int32_t ruleIdx = -1, uint64_t benchToken = 0ULL) noexcept;
+    static void CountRejectedPress(uint16_t vk) noexcept;
     bool TapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept;
     bool SetKeyDown(
         uint8_t workerId,
@@ -138,6 +156,8 @@ public:
     [[nodiscard]] static bool RunParallelOutputSelfTest() noexcept;
 
 private:
+    friend class RegistrationRig; // simulated slow device tests (registration_rig.cpp)
+
     struct GamepadContribution {
         bool     active{false};
         uint8_t  tier{0};
@@ -155,6 +175,21 @@ private:
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> enqueuedCount{0ULL};
         std::atomic<bool> laneWaiting{false};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> completedCount{0ULL};
+        // Items before this position are dropped unsent. Set by stop/panic, read while waiting.
+        alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> discardBefore{0ULL};
+
+        // Lane thread only
+        alignas(mask::core::kCacheLineSize) HANDLE waitTimer{nullptr};
+        uint64_t popped{0ULL};
+        uint64_t stallSinceTsc{0ULL};     // first refusal since the last frame that went out
+        bool     stalled{false};          // the device stopped taking reports; do not wait for it
+        bool     resyncPending{false};    // the device missed `resync`, the last state it should be in
+        bool     pairSuppressed{false};
+        bool     inPair{false};
+        mask::core::OutputBatchItem resync{};
+        std::array<uint64_t, 5>     downBits{};    // controls now down on the device
+        std::array<uint64_t, 264>   changeTsc{};   // when each last changed on the device
+        std::array<uint64_t, 264>   changeEnqTsc{};// when the rule asked for that change
     };
 
     static void AcquireSpin(std::atomic_flag& flag) noexcept;
@@ -163,6 +198,15 @@ private:
     [[nodiscard]] static uint8_t HighestOwnerTier(const uint64_t tierBits[kNumPriorityTiers]) noexcept;
 
     void NotifyLaneLocked(DeviceLane& lane, HANDLE wakeEvent, uint64_t count) noexcept;
+    // Takes `guard` once the lane has room for `need` items; waits outside the guard. False = guard not held.
+    [[nodiscard]] bool AcquireWithRoom(
+        std::atomic_flag& guard, DeviceLane& lane, HANDLE wakeEvent, size_t need, bool release, uint8_t workerId) noexcept;
+    uint64_t stallGiveUpUs_{2'000'000ULL}; // device silent this long = its backlog is lost (shorter in tests)
+    [[nodiscard]] bool KeyboardFull(uint16_t extraVk) const noexcept;
+    void StartDiscardLocked(DeviceLane& lane) noexcept;
+    [[nodiscard]] bool WaitForEdgeSpacing(DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept;
+    void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
+    void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
         DeviceLane& lane,
         HANDLE wakeEvent,

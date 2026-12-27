@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/core_contracts.hpp"
+#include "core/delivery_stats.hpp"
+#include "hid/edge_ledger.hpp"
 
 #include <windows.h>
 #include <array>
@@ -217,6 +219,28 @@ struct NativeHidTelemetry {
     uint64_t dryRunSink{0};
 };
 
+// Outcome of one attempt to hand a report to a virtual device.
+enum class SubmitResult : uint8_t {
+    Written     = 0, // in shared memory; the frame before it was delivered first
+    Busy        = 1, // the frame before it is still undelivered: nothing was overwritten, try again
+    Cancelled   = 2, // a stop or panic release took over
+    Unavailable = 3  // no such device attached
+};
+
+// How long an attempt may wait for the frame before it.
+struct SubmitWait {
+    enum class Mode : uint8_t {
+        Normal,    // wait up to the ACK budget, then report Busy
+        Immediate, // do not wait
+        Release,   // stop/panic: brief wait, then overwrite and count what that lost
+        Replace    // no reader is attached: the newest state wins at once (gamepad only)
+    };
+    Mode mode{Mode::Normal};
+    // Cancelled as soon as *discardBefore exceeds index.
+    const std::atomic<uint64_t>* discardBefore{nullptr};
+    uint64_t index{0ULL};
+};
+
 /**
  * @brief 100% Native C++23 UMDF2 HID Shared-Memory Transport (zero .NET/CoreCLR on hot path).
  * Writes lock-free seqlock frames directly to Global\HIDMaestroInput<N> and signals
@@ -290,6 +314,15 @@ public:
         bool waitForAck
     ) noexcept;
 
+    // Output-lane entry. A Busy mouse item keeps the motion that has not been sent yet.
+    [[nodiscard]] SubmitResult SubmitLaneItem(
+        mask::core::OutputBatchItem& item,
+        bool suppress,
+        const SubmitWait& wait
+    ) noexcept;
+    [[nodiscard]] bool SuppressesWrites(
+        const mask::core::OutputBatchItem& item, bool dryRun, bool simulateOnly) const noexcept;
+
     bool SubmitRawPacket(
         HidDeviceRole role,
         const uint8_t* data,
@@ -354,6 +387,17 @@ public:
 
     void QueryTelemetry(NativeHidTelemetry& out) const noexcept;
 
+    // Lock-free; callable from any thread.
+    // When this control last changed as Windows saw it: 0 while the change is still on its way, 1 if it
+    // has arrived as far as Mask can tell but the time is unknown. `code` as in OnWindowsReportedEdge.
+    [[nodiscard]] uint64_t ArrivedTsc(HidDeviceRole role, uint8_t code, bool down) noexcept;
+    [[nodiscard]] mask::core::DeliveryStats QueryDeliveryStats() noexcept;
+    void CountLost(HidDeviceRole role, uint32_t edges) noexcept;
+    void CountRejected(HidDeviceRole role) noexcept;
+    // Windows reported this edge from one of our own virtual devices (Raw Input thread).
+    // Mouse codes are 0..4 (left, right, middle, back, forward); key codes are HID usages.
+    void OnWindowsReportedEdge(HidDeviceRole role, uint8_t code, bool down) noexcept;
+
     void GetActiveHardwareIds(
         uint16_t& outMouseVid,
         uint16_t& outMousePid,
@@ -417,6 +461,8 @@ public:
     [[nodiscard]] static bool RunTransportSelfTest() noexcept;
 
 private:
+    friend class RegistrationRig; // simulated driver + Windows input queue (registration_rig.cpp)
+
     struct alignas(64) SlotChannel {
         std::atomic_flag          spinGuard = ATOMIC_FLAG_INIT;
         std::atomic<bool>         attached{false};
@@ -438,7 +484,30 @@ private:
         uint32_t                  lastOutputSeq{0};
         uint8_t                   cachedLeds{0};
         uint8_t                   dualSenseSeq{0};
+        HANDLE                    waitTimer{nullptr};      // sub-millisecond parking while waiting
+        std::array<uint8_t, 8>    lastState{};             // buttons / modifiers+keys last written
+        bool                      paceLikeLive{false};     // tests: apply live pacing on loopback
+        uint32_t                  paceTokens{0};
+        uint64_t                  paceTsc{0};              // last token refill
+        uint64_t                  lastEdgeTsc{0};
+        uint64_t                  firstEdgeTsc{0};         // first edge Windows should report; starts its grace period
+        uint64_t                  lastWriteTsc{0};
+        std::atomic<uint32_t>     unacceptedEdges{0};      // edges in the frame now in shared memory
+        std::atomic<uint64_t>     sentEdges{0};
+        std::atomic<uint64_t>     acceptedEdges{0};
+        std::atomic<uint64_t>     lostEdges{0};
+        std::atomic<uint64_t>     rejectedPresses{0};
+        EdgeLedger                ledger{};
         ProvisionedDeviceInfo     info{};
+    };
+
+    // Button/key changes one frame makes relative to the frame before it.
+    struct EdgeSet {
+        struct Edge { uint8_t code; bool down; };
+        std::array<Edge, 32>   edges{};     // those Windows can report back
+        uint32_t               confirmable{0};
+        uint32_t               total{0};
+        std::array<uint8_t, 8> state{};
     };
 
     static void AcquireSpin(std::atomic_flag& flag) noexcept;
@@ -453,19 +522,31 @@ private:
 
     void CalibrateTscFallback() noexcept;
 
-    bool WriteSlotFrameLocked(
+    void OpenSlotCountersLocked(SlotChannel& slot, size_t roleIdx) noexcept;
+    [[nodiscard]] static EdgeSet DiffEdges(
+        const SlotChannel& slot, size_t roleIdx, const uint8_t* ext, int32_t extLen, const uint8_t* data, int32_t dataLen) noexcept;
+    [[nodiscard]] bool PreviousDelivered(const SlotChannel& slot) const noexcept;
+    [[nodiscard]] bool PaceAllows(SlotChannel& slot, const EdgeSet& edges, uint64_t nowTsc) noexcept;
+    [[nodiscard]] SubmitResult WaitForRoomLocked(SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait) noexcept;
+    [[nodiscard]] SubmitResult SubmitItemLocked(
+        SlotChannel& slot, mask::core::OutputBatchItem& item, bool waitForAck, const SubmitWait& wait) noexcept;
+
+    SubmitResult WriteSlotFrameLocked(
         SlotChannel& slot,
         const uint8_t* data,
         int32_t dataLen,
         const uint8_t* gipData,
         const uint8_t* extData,
         int32_t extLen,
-        bool waitForAck = false
+        bool waitForAck,
+        const SubmitWait& wait
     ) noexcept;
 
-    bool SubmitMouseLocked(SlotChannel& slot, const NativeMouseReport& report, bool waitForAck = false) noexcept;
-    bool SubmitKeyboardLocked(SlotChannel& slot, const NativeKeyboardReport& report, bool waitForAck = false) noexcept;
-    bool SubmitGamepadLocked(SlotChannel& slot, const NativeGamepadReport& report, bool waitForAck = false) noexcept;
+    // Deducts the motion it managed to write from `report`, so a retry never repeats it.
+    SubmitResult SubmitMouseLocked(SlotChannel& slot, NativeMouseReport& report, bool waitForAck, const SubmitWait& wait) noexcept;
+    SubmitResult SubmitKeyboardLocked(SlotChannel& slot, const NativeKeyboardReport& report, bool waitForAck, const SubmitWait& wait) noexcept;
+    SubmitResult SubmitGamepadLocked(SlotChannel& slot, const NativeGamepadReport& report, bool waitForAck, const SubmitWait& wait) noexcept;
+    SubmitResult SubmitNeutralLocked(SlotChannel& slot, size_t roleIdx) noexcept;
 
     uint8_t RefreshKeyboardLeds(SlotChannel& kbSlot) const noexcept;
 
@@ -485,6 +566,9 @@ private:
     std::atomic<bool>     ackWaitEnabled_{false};
     std::atomic<uint64_t> tscTicksPerUs_{3000ULL};
     std::atomic<uint32_t> ackTimeoutUs_{8000U};
+    uint64_t              edgeLostAfterUs_{1'000'000ULL}; // unreported this long = lost (shorter in tests)
+    std::atomic<uint32_t> releasePending_{0}; // stop/panic wants a slot: waiters give way
+    bool                  legacyOverwrite_{false}; // tests only: the old "time out, then overwrite"
     std::atomic<bool>     tscFreqExplicitlySet_{false};
     mutable std::atomic<bool> driverInstalledCached_{false};
 

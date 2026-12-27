@@ -48,6 +48,7 @@ target_compile_definitions(MaskEngine PRIVATE
 
 target_compile_options(MaskEngine PRIVATE
     /utf-8       # source and execution character sets are UTF-8, whatever the PC's code page
+    /MP          # compile this target's sources in parallel
     /W4
     /wd4324
     /WX
@@ -72,6 +73,7 @@ target_link_options(MaskEngine PRIVATE
 target_link_libraries(MaskEngine PRIVATE
     ole32
     setupapi
+    cfgmgr32
     comdlg32
     avrt
     d3d11

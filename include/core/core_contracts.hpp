@@ -777,6 +777,14 @@ public:
         return enough();
     }
 
+    // Producer-only: space for `n` more items right now.
+    [[nodiscard]] bool has_room(size_t n) noexcept {
+        const auto t = tail_.load(std::memory_order_relaxed);
+        const auto enough = [&] { return ((headCache_ - t - 1) & kIndexMask) >= n; };
+        if (!enough()) headCache_ = head_.load(std::memory_order_acquire);
+        return enough();
+    }
+
     [[nodiscard]] bool try_push_pair(const T& first, const T& second) noexcept {
         if (!can_push_pair()) return false;
         const auto t = tail_.load(std::memory_order_relaxed);
@@ -956,6 +964,9 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<bool>     lowPowerUiMode{false};
     std::atomic<uint32_t> armedPollIntervalUs{1000};
     std::atomic<uint32_t> spinPolicy{0};              // 0=Auto, 1=MaxPrecision, 2=Eco
+    std::atomic<uint8_t>  registrationMode{0};        // core::RegistrationMode
+    std::atomic<uint8_t>  frameSafeHoldMs{20};        // FrameSafe: shortest press
+    std::atomic<uint8_t>  frameSafeGapMs{20};         // FrameSafe: shortest gap before the same press again
     std::atomic<bool>     panicChordEnabled{true};
     std::atomic<bool>     soundFeedbackEnabled{false};
 

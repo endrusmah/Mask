@@ -806,6 +806,7 @@ void AudioTriggerEngine::ClearPublishedAudioState() noexcept {
 }
 
 DWORD WINAPI AudioTriggerEngine::WorkerThreadProc(LPVOID param) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask audio");
     auto* self = static_cast<AudioTriggerEngine*>(param);
     if (self != nullptr) {
         self->WorkerLoop();

@@ -144,6 +144,7 @@ void Watchdog::InstallCrashAndConsoleFailSafeHandlers() noexcept {
 }
 
 void Watchdog::WatchdogThreadMain() noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask watchdog");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     const HANDLE wakeEvent = mask::input::GameInputGlobalContext::watchdogWakeEvent;

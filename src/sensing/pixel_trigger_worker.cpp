@@ -124,6 +124,7 @@ void PixelTriggerEngine::PublishPreview(const ColorTriggerPreviewSnapshot& snap)
 }
 
 DWORD WINAPI PixelTriggerEngine::WorkerThreadProc(LPVOID param) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask screen");
     auto* self = static_cast<PixelTriggerEngine*>(param);
     if (self != nullptr) {
         self->WorkerLoop();

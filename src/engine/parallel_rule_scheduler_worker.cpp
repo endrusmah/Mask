@@ -11,6 +11,7 @@ namespace mask::runtime {
 // =====================================================================================
 
 void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask rule worker");
     auto& slot = workers_[slotIdx];
     uint32_t seenCmdGen = 0U;
     HANDLE mmcss = nullptr;
@@ -201,31 +202,62 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         return a.vkCode && a.vkCode < 256U && !a.downNs && !a.upNs &&
                !mask::input::InputDispatcher::IsWheelVirtualKey(a.vkCode);
     };
+    // Timed and repeating output never runs more than a few edges ahead of the device: otherwise a slow
+    // device keeps clicking long after the rule stopped. Waits outside the compositor lock.
+    auto waitForBacklog = [&](uint16_t vk, uint64_t limit, bool checkHold) noexcept {
+        const uint64_t nap = timingEngine_.MicrosecondsToTsc(200ULL);
+        const uint64_t start = mask::timing::TimingEngine::ReadTsc();
+        for (unsigned spins = 0; outputHub_.PendingEdges(vk) + 2ULL > limit; ++spins) {
+            if (isCancelled() || !outputHub_.IsRunning()) return false;
+            if (checkHold && !IsPhysicallyHeld(triggerVk)) return false;
+            if ((spins & 63U) != 63U) {
+                _mm_pause();
+            } else {
+                const uint64_t now = mask::timing::TimingEngine::ReadTsc();
+                if (now - start > nap && !WaitPhaseLocked(slot, now + nap, myCancelGen)) return false;
+            }
+        }
+        return true;
+    };
+    // Keeps offering a press the lane cannot take yet. Gives up (counted as refused) after a second,
+    // for example when six other keys stay down. Returns false only when the rule should stop.
+    auto offer = [&](uint16_t vk, auto&& attempt) noexcept {
+        const uint64_t start = mask::timing::TimingEngine::ReadTsc();
+        while (attempt() == mask::hid::HubSubmit::Full) {
+            if (isCancelled() || !outputHub_.IsRunning()) return false;
+            const uint64_t now = mask::timing::TimingEngine::ReadTsc();
+            if (now - start > timingEngine_.MicrosecondsToTsc(1'000'000ULL)) {
+                mask::hid::ParallelOutputHub::CountRejectedPress(vk);
+                return true;
+            }
+            if (!WaitPhaseLocked(slot, now + timingEngine_.MicrosecondsToTsc(500ULL), myCancelGen)) return false;
+        }
+        return true;
+    };
+    auto press = [&](uint8_t owner, uint16_t vk) noexcept {
+        return offer(vk, [&]() noexcept { return outputHub_.TryKeyDown(owner, tier, vk, ruleIdxInt); });
+    };
+    auto pacedPress = [&](uint16_t vk) noexcept {
+        return waitForBacklog(vk, mask::hid::kHubPacedBacklog, false) && press(workerId, vk);
+    };
+    auto tapOnce = [&](uint16_t vk) noexcept {
+        return offer(vk, [&]() noexcept { return outputHub_.TryTapInstant(workerId, tier, vk, ruleIdxInt); });
+    };
     auto repeatInstant = [&](uint16_t vk, uint32_t count, bool checkHold) noexcept {
         const bool forever = !count;
-        // Bound queued work and wait outside the compositor lock. Recheck
-        // the shared depth only after using up this worker's local allowance.
-        const uint64_t limit = (forever || checkHold || rule.releaseToAbort) ? 8 : 128;
+        const uint64_t limit = (forever || checkHold || rule.releaseToAbort) ? mask::hid::kHubPacedBacklog : 128ULL;
+        // Recheck the shared depth only after using up this worker's local allowance.
         uint64_t allowance = 0;
         do {
             if (!allowance) {
-                unsigned spins = 0;
-                for (;;) {
-                    const auto pending = outputHub_.PendingEdges(vk);
-                    if (pending + 2 <= limit) {
-                        allowance = (limit - pending) / 2;
-                        break;
-                    }
-                    if (isCancelled() || !outputHub_.IsRunning()) return false;
-                    if (checkHold && !IsPhysicallyHeld(triggerVk)) return true;
-                    if (++spins == 256) { SwitchToThread(); spins = 0; }
-                    else _mm_pause();
-                }
+                if (!waitForBacklog(vk, limit, checkHold)) return false;
+                const auto pending = outputHub_.PendingEdges(vk);
+                allowance = pending + 2 <= limit ? (limit - pending) / 2 : 1;
             }
             --allowance;
             if (isCancelled()) return false;
             if (checkHold && !IsPhysicallyHeld(triggerVk)) return true;
-            if (!outputHub_.TapInstant(workerId, tier, vk, ruleIdxInt)) return false;
+            if (!tapOnce(vk)) return false;
         } while (forever || --count);
         return true;
     };
@@ -244,12 +276,12 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
                 if (mode == mask::rules::KeyActionMode::Tap) {
                     if (instantTap(act)) {
-                        if (!outputHub_.TapInstant(workerId, tier, act.vkCode, ruleIdxInt)) return;
+                        if (!tapOnce(act.vkCode)) return;
                         ++pc;
                         break;
                     }
-                    if (act.vkCode != 0U) {
-                        (void)outputHub_.SetKeyDown(workerId, tier, act.vkCode, ruleIdxInt);
+                    if (act.vkCode != 0U && !pacedPress(act.vkCode)) {
+                        return;
                     }
                     const uint64_t downTsc = ApplyJitterAndSpeedTsc(
                         act.downNs,
@@ -274,14 +306,18 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                     }
                 } else if (mode == mask::rules::KeyActionMode::HoldWhileHeld) {
                     if (act.vkCode != 0U) {
-                        (void)outputHub_.SetKeyDown(workerId, tier, act.vkCode, ruleIdxInt);
+                        if (!press(workerId, act.vkCode)) {
+                            return;
+                        }
                         if (!mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {
                             heldAnyKey = true;
                         }
                     }
                 } else if (mode == mask::rules::KeyActionMode::DownOnly) {
                     if (act.vkCode != 0U) {
-                        (void)outputHub_.SetKeyDown(kCoordinatorWorkerId, tier, act.vkCode, ruleIdxInt);
+                        if (!press(kCoordinatorWorkerId, act.vkCode)) {
+                            return;
+                        }
                     }
                 } else if (mode == mask::rules::KeyActionMode::UpOnly) {
                     if (act.vkCode != 0U) {
@@ -321,8 +357,8 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                         triggerVk != 0U && !IsPhysicallyHeld(triggerVk)) {
                         return;
                     }
-                    if (act.vkCode != 0U) {
-                        (void)outputHub_.SetKeyDown(workerId, tier, act.vkCode, ruleIdxInt);
+                    if (act.vkCode != 0U && !pacedPress(act.vkCode)) {
+                        return;
                     }
                     if (act.deltaX != 0 || act.deltaY != 0) {
                         (void)outputHub_.SetMouseDelta(workerId, tier, act.deltaX, act.deltaY, 0, 0, ruleIdxInt);

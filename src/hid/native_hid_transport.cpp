@@ -429,6 +429,8 @@ void NativeHidTransport::CloseSlotLocked(SlotChannel& slot) noexcept {
     if (slot.inputView != nullptr) { UnmapViewOfFile(slot.inputView); slot.inputView = nullptr; }
     if (slot.inputMapping != nullptr) { CloseHandle(slot.inputMapping); slot.inputMapping = nullptr; }
 
+    if (slot.waitTimer != nullptr) { CloseHandle(slot.waitTimer); slot.waitTimer = nullptr; }
+
     slot.isLoopback    = false;
     slot.localSeqNo    = 0U;
     slot.reportTag.store(0ULL, std::memory_order_relaxed);
@@ -552,6 +554,7 @@ bool NativeHidTransport::AttachSharedSlot(HidDeviceRole role, const ProvisionedD
         slot.lastOutputSeq = 0U;
     }
 
+    OpenSlotCountersLocked(slot, roleIdx);
     slot.attached.store(true, std::memory_order_release);
     ReleaseSpin(slot.spinGuard);
     return true;
@@ -643,6 +646,7 @@ bool NativeHidTransport::InitializeLoopbackBench(bool enableAck) noexcept {
         slot.info.deliversEveryReport = enableAck;
         slot.info.gpWireMode      = (role == HidDeviceRole::Gamepad) ? GamepadWireMode::Xbox360Companion : GamepadWireMode::Auto;
         wcsncpy_s(slot.info.profileId, profId, _TRUNCATE);
+        OpenSlotCountersLocked(slot, idx);
         slot.attached.store(true, std::memory_order_release);
         ReleaseSpin(slot.spinGuard);
         return true;
@@ -1161,6 +1165,7 @@ void NativeHidTransport::Shutdown(bool sweepEverything) noexcept {
 
 void NativeHidTransport::EmergencyTeardown(bool sweepEverything) noexcept {
     controllersLive_.store(false, std::memory_order_release);
+    releasePending_.fetch_add(1U, std::memory_order_seq_cst);
 
     // Best-effort bounded neutral zeroing directly in shared memory before tearing down handles.
     for (size_t i = 0U; i < slots_.size(); ++i) {
@@ -1168,20 +1173,15 @@ void NativeHidTransport::EmergencyTeardown(bool sweepEverything) noexcept {
         if (!slot.attached.load(std::memory_order_acquire)) {
             continue;
         }
-        if (TryAcquireSpinBounded(slot.spinGuard, 20000U)) {
+        if (TryAcquireSpinBounded(slot.spinGuard, 200000U)) {
             if (slot.attached.load(std::memory_order_acquire)) {
-                if (i == static_cast<size_t>(HidDeviceRole::Mouse)) {
-                    (void)SubmitMouseLocked(slot, NativeMouseReport{}, false);
-                } else if (i == static_cast<size_t>(HidDeviceRole::Keyboard)) {
-                    (void)SubmitKeyboardLocked(slot, NativeKeyboardReport{}, false);
-                } else if (i == static_cast<size_t>(HidDeviceRole::Gamepad)) {
-                    (void)SubmitGamepadLocked(slot, NativeGamepadReport{}, false);
-                }
+                (void)SubmitNeutralLocked(slot, i);
             }
             ReleaseSpin(slot.spinGuard);
         }
     }
 
+    releasePending_.fetch_sub(1U, std::memory_order_seq_cst);
     Shutdown(sweepEverything);
 }
 

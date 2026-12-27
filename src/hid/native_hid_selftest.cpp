@@ -35,6 +35,7 @@ bool NativeHidTransport::RunDeliveryProbe(uint32_t count, double& rate) noexcept
     slot.localSeqNo = input.seqNo = ack.deliveredSeq = seed;
     const auto initialEpoch = slot.tagEpoch;
     probe.SetAckWaitEnabled(true, 50U);
+    slot.lastWriteTsc = 1ULL; // the seeded sequence stands for a frame already written
     const auto deadline = GetTickCount64() + 10000ULL;
     std::atomic<bool> failed{false};
     std::atomic<bool> ready{false};
@@ -256,7 +257,8 @@ bool NativeHidTransport::RunTransportSelfTest() noexcept {
         if (!mSlot.ackView) return false;
         auto& ack = *const_cast<HIDMaestroSharedAck*>(mSlot.ackView);
         const auto timeouts = telem.ackTimeouts;
-        if (!testTransport.SubmitSingleItem(items[0], true, false, true)) return false;
+        const uint32_t held = mSlot.localSeqNo;
+        if (testTransport.SubmitSingleItem(items[0], true, false, true) || mSlot.localSeqNo != held) return false;
         testTransport.QueryTelemetry(telem);
         if (telem.ackTimeouts != timeouts + 1) return false;
         std::atomic_ref<uint32_t>(ack.deliveredSeq).store(mSlot.localSeqNo, std::memory_order_release);

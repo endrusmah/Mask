@@ -131,18 +131,19 @@ inline void WriteLe16(uint8_t* dst, uint16_t val) noexcept {
 //  Seqlock Frame Writer & Signal Handoff
 // =====================================================================================
 
-bool NativeHidTransport::WriteSlotFrameLocked(
+SubmitResult NativeHidTransport::WriteSlotFrameLocked(
     SlotChannel& slot,
     const uint8_t* data,
     int32_t dataLen,
     const uint8_t* gipData,
     const uint8_t* extData,
     int32_t extLen,
-    bool waitForAck
+    bool waitForAck,
+    const SubmitWait& wait
 ) noexcept {
     HIDMaestroSharedInput* const shm = slot.inputView;
     if (shm == nullptr) {
-        return false;
+        return SubmitResult::Unavailable;
     }
 
     const int32_t clampedData = (data != nullptr && dataLen > 0)
@@ -153,50 +154,15 @@ bool NativeHidTransport::WriteSlotFrameLocked(
         : 0;
 
     const auto previous = slot.localSeqNo;
-    if (slot.ackView && previous != 0U &&
-        (waitForAck || ackWaitEnabled_.load(std::memory_order_relaxed)) &&
-        (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered)) {
-        const std::atomic_ref<const uint32_t> delivered(slot.ackView->deliveredSeq);
-        auto ready = [&]() noexcept {
-            return HasDelivered(delivered.load(std::memory_order_acquire), previous);
-        };
-        // Most late ACKs arrive during the next few cache-line probes.
-        for (unsigned i = 0; i < 4 && !ready(); ++i) _mm_pause();
-        if (!ready()) {
-            const auto ticks = tscTicksPerUs_.load(std::memory_order_relaxed);
-            const auto budget = ticks * ackTimeoutUs_.load(std::memory_order_relaxed);
-            unsigned aux = 0;
-            const auto start = __rdtscp(&aux);
-            bool nudge = slot.signalView && slot.inputEvent;
-            // Poll the ACK cache line directly. Amortize serializing clock reads
-            // across several polls, and park only while a full millisecond fits.
-            for (;;) {
-                for (unsigned n = 0; n < 16 && !ready(); ++n) _mm_pause();
-                if (ready()) break;
-                const auto elapsed = __rdtscp(&aux) - start;
-                if (elapsed >= budget) {
-                    // Keep releases possible if the driver has stopped responding.
-                    if (!ready()) {
-                        ackTimeouts_.fetch_add(1ULL, std::memory_order_relaxed);
-                        // A verification reader must never race a payload overwrite.
-                        if (slot.isLoopback && ackWaitEnabled_.load(std::memory_order_relaxed)) return false;
-                    }
-                    break;
-                }
-                if (elapsed < 150ULL * ticks) continue;
-                if (nudge) {
-                    // A parked reader may have missed the fast handoff. Wake it
-                    // once without reissuing the relative motion or changing seq.
-                    nudge = false;
-                    auto& handoff = slot.signalView->inputHandoff;
-                    if (std::atomic_ref<uint32_t>(handoff).load(std::memory_order_acquire) == previous &&
-                        !ready()) (void)SetEvent(slot.inputEvent);
-                }
-                if (slot.ackEvent && budget - elapsed >= 1000ULL * ticks) {
-                    (void)WaitForSingleObject(slot.ackEvent, 1U);
-                }
-            }
-        }
+    const size_t roleIdx = static_cast<size_t>(&slot - slots_.data());
+    const EdgeSet edges = DiffEdges(slot, roleIdx, extData, clampedExt, data, clampedData);
+
+    // The section holds one frame. On live hardware every write waits for the one before it; a
+    // loopback with no reader waits only when asked to.
+    if (!slot.isLoopback || slot.paceLikeLive ||
+        (slot.ackView && (waitForAck || ackWaitEnabled_.load(std::memory_order_relaxed)))) {
+        const SubmitResult room = WaitForRoomLocked(slot, edges, wait);
+        if (room != SubmitResult::Written) return room;
     }
 
     // 1. Transition SeqNo to ODD (write in progress).
@@ -225,6 +191,22 @@ bool NativeHidTransport::WriteSlotFrameLocked(
         slot.tagEpoch = NextTagEpoch(slot.tagEpoch, static_cast<size_t>(&slot - slots_.data()));
     }
     slot.reportTag.store((static_cast<uint64_t>(slot.tagEpoch) << 32) | evenSeq, std::memory_order_release);
+    const uint64_t writeTsc = __rdtsc();
+    slot.lastWriteTsc = writeTsc;
+    if (slot.paceTokens != 0U && (edges.confirmable == 0U || !slot.ledger.Heard())) --slot.paceTokens;
+    if (edges.total != 0U) {
+        slot.lastEdgeTsc = writeTsc;
+        // Before the frame is visible, so a report from Windows always finds its entry.
+        if (edges.confirmable != 0U && (!slot.isLoopback || slot.paceLikeLive)) {
+            if (slot.firstEdgeTsc == 0ULL) slot.firstEdgeTsc = writeTsc;
+            for (uint32_t i = 0; i < edges.confirmable; ++i) {
+                slot.ledger.OnSent(edges.edges[i].code, edges.edges[i].down, evenSeq, writeTsc);
+            }
+        }
+        slot.lastState = edges.state;
+        slot.sentEdges.fetch_add(edges.total, std::memory_order_relaxed);
+        slot.unacceptedEdges.store(edges.total, std::memory_order_relaxed);
+    }
     std::atomic_ref<uint32_t>(slot.localSeqNo).store(evenSeq, std::memory_order_release);
     std::atomic_ref<uint32_t>(shm->seqNo).store(evenSeq, std::memory_order_release);
 
@@ -272,7 +254,7 @@ bool NativeHidTransport::WriteSlotFrameLocked(
     }
 
     submittedPackets_.fetch_add(1ULL, std::memory_order_release);
-    return true;
+    return SubmitResult::Written;
 }
 
 // =====================================================================================
@@ -465,7 +447,8 @@ void NativeHidTransport::EncodeGamepadDualSenseExtended64(
 //  Hot-Path Report Writers
 // =====================================================================================
 
-bool NativeHidTransport::SubmitMouseLocked(SlotChannel& slot, const NativeMouseReport& report, bool waitForAck) noexcept {
+SubmitResult NativeHidTransport::SubmitMouseLocked(
+    SlotChannel& slot, NativeMouseReport& report, bool waitForAck, const SubmitWait& wait) noexcept {
     int32_t remX = report.dx;
     int32_t remY = report.dy;
     int32_t remW = report.wheel;
@@ -489,15 +472,21 @@ bool NativeHidTransport::SubmitMouseLocked(SlotChannel& slot, const NativeMouseR
         }
 
         // Matches HMController::SubmitMouse -> WriteKbmFrame -> ExtendedReportData[0..7]
-        if (!WriteSlotFrameLocked(slot, nullptr, 0, nullptr, frame, frameLen, waitForAck)) {
-            return false;
+        const SubmitResult r = WriteSlotFrameLocked(slot, nullptr, 0, nullptr, frame, frameLen, waitForAck, wait);
+        if (r != SubmitResult::Written) {
+            return r;
         }
+        report.dx = remX;
+        report.dy = remY;
+        report.wheel = remW;
+        report.pan = remP;
     } while (remX != 0 || remY != 0 || remW != 0 || remP != 0);
 
-    return true;
+    return SubmitResult::Written;
 }
 
-bool NativeHidTransport::SubmitKeyboardLocked(SlotChannel& slot, const NativeKeyboardReport& report, bool waitForAck) noexcept {
+SubmitResult NativeHidTransport::SubmitKeyboardLocked(
+    SlotChannel& slot, const NativeKeyboardReport& report, bool waitForAck, const SubmitWait& wait) noexcept {
     uint8_t frame[9]{};
     const bool hasReportId = (slot.info.reportId != 0U);
     const int32_t frameLen = hasReportId ? 9 : 8;
@@ -510,27 +499,28 @@ bool NativeHidTransport::SubmitKeyboardLocked(SlotChannel& slot, const NativeKey
     }
 
     // Matches HMController::SubmitKeyboard -> WriteKbmFrame -> ExtendedReportData[0..7]
-    return WriteSlotFrameLocked(slot, nullptr, 0, nullptr, frame, frameLen, waitForAck);
+    return WriteSlotFrameLocked(slot, nullptr, 0, nullptr, frame, frameLen, waitForAck, wait);
 }
 
-bool NativeHidTransport::SubmitGamepadLocked(SlotChannel& slot, const NativeGamepadReport& report, bool waitForAck) noexcept {
+SubmitResult NativeHidTransport::SubmitGamepadLocked(
+    SlotChannel& slot, const NativeGamepadReport& report, bool waitForAck, const SubmitWait& wait) noexcept {
     switch (slot.info.gpWireMode) {
         case GamepadWireMode::DualSenseExtended: {
             uint8_t ext[64]{};
             EncodeGamepadDualSenseExtended64(report, slot.dualSenseSeq++, ext);
-            return WriteSlotFrameLocked(slot, nullptr, 0, nullptr, ext, 64, waitForAck);
+            return WriteSlotFrameLocked(slot, nullptr, 0, nullptr, ext, 64, waitForAck, wait);
         }
         case GamepadWireMode::XboxSeriesXInputHid: {
             uint8_t data[17]{};
             EncodeGamepadXboxSeriesData17(report, data);
-            return WriteSlotFrameLocked(slot, data, 17, nullptr, nullptr, 0, waitForAck);
+            return WriteSlotFrameLocked(slot, data, 17, nullptr, nullptr, 0, waitForAck, wait);
         }
         case GamepadWireMode::XInputCanonical12: {
             const mask::core::OutputBatchItem tmp = mask::core::OutputBatchItem::MakeGamepad(
                 report.buttons, report.lt, report.rt, report.lx, report.ly, report.rx, report.ry);
             uint8_t payload[12]{};
             tmp.FillGamepadXInputPayload12(payload);
-            return WriteSlotFrameLocked(slot, payload, 12, nullptr, nullptr, 0, waitForAck);
+            return WriteSlotFrameLocked(slot, payload, 12, nullptr, nullptr, 0, waitForAck, wait);
         }
         case GamepadWireMode::Xbox360Companion:
         case GamepadWireMode::Auto:
@@ -538,9 +528,49 @@ bool NativeHidTransport::SubmitGamepadLocked(SlotChannel& slot, const NativeGame
             uint8_t data[18]{};
             uint8_t gip[14]{};
             EncodeGamepadXbox360Data18(report, data, gip);
-            return WriteSlotFrameLocked(slot, data, 18, gip, nullptr, 0, waitForAck);
+            return WriteSlotFrameLocked(slot, data, 18, gip, nullptr, 0, waitForAck, wait);
         }
     }
+}
+
+SubmitResult NativeHidTransport::SubmitNeutralLocked(SlotChannel& slot, size_t roleIdx) noexcept {
+    const SubmitWait wait{SubmitWait::Mode::Release, nullptr, 0ULL};
+    if (roleIdx == static_cast<size_t>(HidDeviceRole::Mouse)) {
+        NativeMouseReport neutral{};
+        return SubmitMouseLocked(slot, neutral, false, wait);
+    }
+    if (roleIdx == static_cast<size_t>(HidDeviceRole::Keyboard)) {
+        return SubmitKeyboardLocked(slot, NativeKeyboardReport{}, false, wait);
+    }
+    return SubmitGamepadLocked(slot, NativeGamepadReport{}, false, wait);
+}
+
+SubmitResult NativeHidTransport::SubmitItemLocked(
+    SlotChannel& slot, mask::core::OutputBatchItem& item, bool waitForAck, const SubmitWait& wait) noexcept {
+    if (item.IsMouse()) {
+        NativeMouseReport rpt{ item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, item.deviceSlot };
+        const SubmitResult r = SubmitMouseLocked(slot, rpt, waitForAck, wait);
+        item.dx = rpt.dx;
+        item.dy = rpt.dy;
+        item.wheel = rpt.wheel;
+        item.pan = rpt.pan;
+        return r;
+    }
+    if (item.IsKeyboard()) {
+        NativeKeyboardReport rpt{};
+        rpt.modifiersMask = item.modifiersMask;
+        rpt.keyCount      = (item.keyCount <= 6U) ? item.keyCount : 6U;
+        rpt.deviceSlot    = item.deviceSlot;
+        std::memcpy(rpt.hidKeyCodes, item.hidKeyCodes, 6U);
+        return SubmitKeyboardLocked(slot, rpt, waitForAck, wait);
+    }
+    if (item.IsGamepad()) {
+        const NativeGamepadReport rpt{
+            item.gpButtons, item.gpLt, item.gpRt, item.gpLx, item.gpLy, item.gpRx, item.gpRy, 0xFFU, item.deviceSlot
+        };
+        return SubmitGamepadLocked(slot, rpt, waitForAck, wait);
+    }
+    return SubmitResult::Unavailable;
 }
 
 bool NativeHidTransport::SubmitMouseAdaptive(const NativeMouseReport& report, bool waitForAck) noexcept {
@@ -563,7 +593,9 @@ bool NativeHidTransport::SubmitMouseAdaptive(const NativeMouseReport& report, bo
     }
 
     AcquireSpin(slot.spinGuard);
-    const bool ok = slot.attached.load(std::memory_order_acquire) && SubmitMouseLocked(slot, report, waitForAck);
+    NativeMouseReport rest = report;
+    const bool ok = slot.attached.load(std::memory_order_acquire) &&
+                    SubmitMouseLocked(slot, rest, waitForAck, SubmitWait{}) == SubmitResult::Written;
     ReleaseSpin(slot.spinGuard);
     if (ok) {
         submittedBatches_.fetch_add(1ULL, std::memory_order_release);
@@ -602,7 +634,8 @@ bool NativeHidTransport::SubmitKeyboardAdaptive(const NativeKeyboardReport& repo
     }
 
     AcquireSpin(slot.spinGuard);
-    const bool ok = slot.attached.load(std::memory_order_acquire) && SubmitKeyboardLocked(slot, report, waitForAck);
+    const bool ok = slot.attached.load(std::memory_order_acquire) &&
+                    SubmitKeyboardLocked(slot, report, waitForAck, SubmitWait{}) == SubmitResult::Written;
     ReleaseSpin(slot.spinGuard);
     if (ok) {
         submittedBatches_.fetch_add(1ULL, std::memory_order_release);
@@ -647,7 +680,8 @@ bool NativeHidTransport::SubmitGamepadAdaptive(const NativeGamepadReport& report
     }
 
     AcquireSpin(slot.spinGuard);
-    const bool ok = slot.attached.load(std::memory_order_acquire) && SubmitGamepadLocked(slot, report, waitForAck);
+    const bool ok = slot.attached.load(std::memory_order_acquire) &&
+                    SubmitGamepadLocked(slot, report, waitForAck, SubmitWait{}) == SubmitResult::Written;
     ReleaseSpin(slot.spinGuard);
     if (ok) {
         submittedBatches_.fetch_add(1ULL, std::memory_order_release);
@@ -689,30 +723,46 @@ bool NativeHidTransport::SubmitSingleItem(
     }
 
     AcquireSpin(slot.spinGuard);
-    bool ok = false;
-    if (slot.attached.load(std::memory_order_acquire)) {
-        if (item.IsMouse()) {
-            const NativeMouseReport rpt{ item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, item.deviceSlot };
-            ok = SubmitMouseLocked(slot, rpt, waitForAck);
-        } else if (item.IsKeyboard()) {
-            NativeKeyboardReport rpt{};
-            rpt.modifiersMask = item.modifiersMask;
-            rpt.keyCount      = (item.keyCount <= 6U) ? item.keyCount : 6U;
-            rpt.deviceSlot    = item.deviceSlot;
-            std::memcpy(rpt.hidKeyCodes, item.hidKeyCodes, 6U);
-            ok = SubmitKeyboardLocked(slot, rpt, waitForAck);
-        } else if (item.IsGamepad()) {
-            const NativeGamepadReport rpt{
-                item.gpButtons, item.gpLt, item.gpRt, item.gpLx, item.gpLy, item.gpRx, item.gpRy, 0xFFU, item.deviceSlot
-            };
-            ok = SubmitGamepadLocked(slot, rpt, waitForAck);
-        }
-    }
+    mask::core::OutputBatchItem rest = item;
+    const bool ok = slot.attached.load(std::memory_order_acquire) &&
+                    SubmitItemLocked(slot, rest, waitForAck, SubmitWait{}) == SubmitResult::Written;
     ReleaseSpin(slot.spinGuard);
     if (ok) {
         submittedBatches_.fetch_add(1ULL, std::memory_order_release);
     }
     return ok;
+}
+
+bool NativeHidTransport::SuppressesWrites(
+    const mask::core::OutputBatchItem& item, bool dryRun, bool simulateOnly) const noexcept {
+    return item.IsSimulated() || simulateOnly || simulateOnly_.load(std::memory_order_acquire) ||
+           (dryRun && !loopbackActive_.load(std::memory_order_acquire));
+}
+
+SubmitResult NativeHidTransport::SubmitLaneItem(
+    mask::core::OutputBatchItem& item, bool suppress, const SubmitWait& wait) noexcept {
+    if (item.kind >= slots_.size()) {
+        return SubmitResult::Unavailable;
+    }
+    if (suppress) {
+        dryRunSink_.fetch_xor(SimulateOutputItem(item), std::memory_order_relaxed);
+        simulatedPackets_.fetch_add(1ULL, std::memory_order_relaxed);
+        return SubmitResult::Written;
+    }
+    SlotChannel& slot = slots_[item.kind];
+    if (!slot.attached.load(std::memory_order_acquire) ||
+        (!controllersLive_.load(std::memory_order_acquire) && !loopbackActive_.load(std::memory_order_acquire))) {
+        return SubmitResult::Unavailable;
+    }
+    AcquireSpin(slot.spinGuard);
+    const SubmitResult r = slot.attached.load(std::memory_order_acquire)
+        ? SubmitItemLocked(slot, item, true, wait)
+        : SubmitResult::Unavailable;
+    ReleaseSpin(slot.spinGuard);
+    if (r == SubmitResult::Written) {
+        submittedBatches_.fetch_add(1ULL, std::memory_order_release);
+    }
+    return r;
 }
 
 bool NativeHidTransport::SubmitRawPacket(
@@ -739,7 +789,7 @@ bool NativeHidTransport::SubmitRawPacket(
     const bool waitAck = ackWaitEnabled_.load(std::memory_order_relaxed);
     AcquireSpin(slot.spinGuard);
     const bool ok = slot.attached.load(std::memory_order_acquire) &&
-                    WriteSlotFrameLocked(slot, data, dataLen, gipData, extData, extLen, waitAck);
+                    WriteSlotFrameLocked(slot, data, dataLen, gipData, extData, extLen, waitAck, SubmitWait{}) == SubmitResult::Written;
     ReleaseSpin(slot.spinGuard);
     if (ok) {
         submittedBatches_.fetch_add(1ULL, std::memory_order_release);
@@ -809,48 +859,18 @@ int32_t NativeHidTransport::SubmitBatch(
             continue;
         }
 
-        if (item.IsMouse()) {
-            SlotChannel& mSlot = slots_[static_cast<size_t>(HidDeviceRole::Mouse)];
-            if ((!isLive && !isLoopback) || !mSlot.attached.load(std::memory_order_acquire)) {
-                ++failedCount;
-                continue;
-            }
-            const NativeMouseReport rpt{ item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, item.deviceSlot };
-            if (!SubmitMouseLocked(mSlot, rpt, itemWaitAck)) {
-                ++failedCount;
-            } else {
-                ++batchWritten;
-            }
-        } else if (item.IsKeyboard()) {
-            SlotChannel& kSlot = slots_[static_cast<size_t>(HidDeviceRole::Keyboard)];
-            if ((!isLive && !isLoopback) || !kSlot.attached.load(std::memory_order_acquire)) {
-                ++failedCount;
-                continue;
-            }
-            NativeKeyboardReport rpt{};
-            rpt.modifiersMask = item.modifiersMask;
-            rpt.keyCount      = (item.keyCount <= 6U) ? item.keyCount : 6U;
-            rpt.deviceSlot    = item.deviceSlot;
-            std::memcpy(rpt.hidKeyCodes, item.hidKeyCodes, 6U);
-            if (!SubmitKeyboardLocked(kSlot, rpt, itemWaitAck)) {
-                ++failedCount;
-            } else {
-                ++batchWritten;
-            }
-        } else if (item.IsGamepad()) {
-            SlotChannel& gSlot = slots_[static_cast<size_t>(HidDeviceRole::Gamepad)];
-            if ((!isLive && !isLoopback) || !gSlot.attached.load(std::memory_order_acquire)) {
-                ++failedCount;
-                continue;
-            }
-            const NativeGamepadReport rpt{
-                item.gpButtons, item.gpLt, item.gpRt, item.gpLx, item.gpLy, item.gpRx, item.gpRy, 0xFFU, item.deviceSlot
-            };
-            if (!SubmitGamepadLocked(gSlot, rpt, itemWaitAck)) {
-                ++failedCount;
-            } else {
-                ++batchWritten;
-            }
+        if (item.kind >= 3U) {
+            ++failedCount;
+            continue;
+        }
+        SlotChannel& slot = slots_[item.kind];
+        if ((!isLive && !isLoopback) || !slot.attached.load(std::memory_order_acquire)) {
+            ++failedCount;
+            continue;
+        }
+        mask::core::OutputBatchItem rest = item;
+        if (SubmitItemLocked(slot, rest, itemWaitAck, SubmitWait{}) == SubmitResult::Written) {
+            ++batchWritten;
         } else {
             ++failedCount;
         }
@@ -875,26 +895,20 @@ int32_t NativeHidTransport::SubmitBatch(
 
 bool NativeHidTransport::ReleaseAllNeutral() noexcept {
     bool allOk = true;
-    const bool waitAck = ackWaitEnabled_.load(std::memory_order_relaxed);
+    releasePending_.fetch_add(1U, std::memory_order_seq_cst);
     for (size_t i = 0U; i < slots_.size(); ++i) {
         SlotChannel& slot = slots_[i];
         if (!slot.attached.load(std::memory_order_acquire)) {
             continue;
         }
         AcquireSpin(slot.spinGuard);
-        if (slot.attached.load(std::memory_order_acquire)) {
-            bool ok = true;
-            if (i == static_cast<size_t>(HidDeviceRole::Mouse)) {
-                ok = SubmitMouseLocked(slot, NativeMouseReport{}, waitAck);
-            } else if (i == static_cast<size_t>(HidDeviceRole::Keyboard)) {
-                ok = SubmitKeyboardLocked(slot, NativeKeyboardReport{}, waitAck);
-            } else if (i == static_cast<size_t>(HidDeviceRole::Gamepad)) {
-                ok = SubmitGamepadLocked(slot, NativeGamepadReport{}, waitAck);
-            }
-            if (!ok) allOk = false;
+        if (slot.attached.load(std::memory_order_acquire) &&
+            SubmitNeutralLocked(slot, i) != SubmitResult::Written) {
+            allOk = false;
         }
         ReleaseSpin(slot.spinGuard);
     }
+    releasePending_.fetch_sub(1U, std::memory_order_seq_cst);
     return allOk;
 }
 

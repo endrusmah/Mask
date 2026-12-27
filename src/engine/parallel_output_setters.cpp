@@ -38,69 +38,130 @@ uint64_t ParallelOutputHub::PendingEdges(uint16_t vk) const noexcept {
     return sent > done ? sent - done : 0;
 }
 
+// A worker has only its own rule to delay, so it sits out a full lane for up to ~250 ms (32 ms a try).
+constexpr int kFullLaneRetries = 7;
+
+void ParallelOutputHub::CountRejectedPress(uint16_t vk) noexcept {
+    NativeHidTransport::Instance().CountRejected(
+        mask::input::InputDispatcher::IsMouseVirtualKey(vk) ? HidDeviceRole::Mouse : HidDeviceRole::Keyboard);
+}
+
+bool ParallelOutputHub::AcquireWithRoom(
+    std::atomic_flag& guard, DeviceLane& lane, HANDLE wakeEvent, size_t need, bool release, uint8_t workerId) noexcept {
+    const size_t want = need + (release ? 0U : kHubReleaseReserve);
+    AcquireSpin(guard);
+    if (lane.fifo.has_room(want)) [[likely]] return true;
+
+    // Wait without the guard: a stop must be able to take it at any moment. The coordinator serves
+    // every rule, so it only waits briefly for a press.
+    const uint64_t limitUs = release ? 32'000ULL : (workerId >= kHubWorkerLegacyCoord ? 500ULL : 32'000ULL);
+    const uint64_t start = mask::timing::TimingEngine::ReadTsc();
+    const uint64_t limit = timingEngine_.MicrosecondsToTsc(limitUs);
+    for (;;) {
+        ReleaseSpin(guard);
+        if (wakeEvent != nullptr && lane.laneWaiting.load(std::memory_order_acquire)) (void)SetEvent(wakeEvent);
+        if (!running_.load(std::memory_order_acquire) ||
+            mask::timing::TimingEngine::ReadTsc() - start >= limit) return false;
+        for (unsigned i = 0; i < 64U; ++i) _mm_pause();
+        (void)SwitchToThread();
+        AcquireSpin(guard);
+        if (lane.fifo.has_room(want)) return true;
+    }
+}
+
+// Everything queued so far is dropped, and the lane thread stops waiting for the device.
+void ParallelOutputHub::StartDiscardLocked(DeviceLane& lane) noexcept {
+    lane.discardBefore.store(lane.enqueuedCount.load(std::memory_order_relaxed), std::memory_order_seq_cst);
+}
+
+// The boot report carries six ordinary keys. A seventh would push one of them out, which the target
+// sees as a release nobody asked for.
+bool ParallelOutputHub::KeyboardFull(uint16_t extraVk) const noexcept {
+    const auto ordinary = [](uint16_t vk) noexcept {
+        const uint16_t packed = kVkToHidAndMod[vk & 0xFFU];
+        return (packed >> 8U) == 0U && (packed & 0xFFU) != 0U;
+    };
+    if (!ordinary(extraVk)) return false;
+    uint32_t held = 0U;
+    for (size_t w = 0U; w < 4U; ++w) {
+        for (uint64_t bits = heldKbVkBits_[w]; bits != 0ULL; bits &= bits - 1ULL) {
+            if (ordinary(static_cast<uint16_t>((w << 6U) | FirstSetBitIndex64(bits)))) ++held;
+        }
+    }
+    return held >= 6U;
+}
+
 bool ParallelOutputHub::TapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept {
+    HubSubmit r = TryTapInstant(worker, tier, vk, ruleIdx);
+    for (int i = 0; i < kFullLaneRetries && r == HubSubmit::Full && worker < kHubWorkerLegacyCoord; ++i) {
+        r = TryTapInstant(worker, tier, vk, ruleIdx);
+    }
+    if (r == HubSubmit::Full) CountRejectedPress(vk);
+    return r == HubSubmit::Ok;
+}
+
+HubSubmit ParallelOutputHub::TryTapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept {
     using mask::input::InputDispatcher;
     using mask::core::OutputBatchItem;
     if (worker >= kMaxHubWorkers || !vk || vk > 255U || InputDispatcher::IsWheelVirtualKey(vk))
-        return false;
+        return HubSubmit::Refused;
     const bool mouse = InputDispatcher::IsMouseVirtualKey(vk);
     const uint32_t bit = mouse ? mask::bridge::hm::VkToHMMouseButtonBit(vk) : 0U;
-    if (mouse && !bit) return false;
+    if (mouse && !bit) return HubSubmit::Refused;
     auto& guard = mouse ? mouseGuard_ : kbGuard_;
     auto& lane = mouse ? mouseLane_ : kbLane_;
     const HANDLE event = mouse ? mouseWakeEvent_ : kbWakeEvent_;
-    AcquireSpin(guard);
-    if (activeTier_[vk] != kHubUnheldTier) {
+    if (!AcquireWithRoom(guard, lane, event, 2U, false, worker)) return HubSubmit::Full;
+
+    // Tapping something already held: let go and press again, so the target sees one more press and
+    // the hold carries on. A higher-priority hold still wins.
+    const bool held = activeTier_[vk] != kHubUnheldTier;
+    if (held && ClampTier(tier) < activeTier_[vk]) {
         ReleaseSpin(guard);
-        return SetKeyDown(worker, tier, vk, ruleIdx) && SetKeyUp(worker, tier, vk, ruleIdx);
+        return HubSubmit::Ok;
     }
-    if (!lane.fifo.can_push_pair()) [[unlikely]] {
-        if (event) (void)SetEvent(event);
-        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(32);
-        do {
-            if (!running_.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= limit) {
-                ReleaseSpin(guard);
-                return false;
-            }
-            for (unsigned spin = 0; spin < 128 && !lane.fifo.can_push_pair(); ++spin) _mm_pause();
-            if (!lane.fifo.can_push_pair()) SwitchToThread();
-        } while (!lane.fifo.can_push_pair());
+    if (!held && !mouse && KeyboardFull(vk)) {
+        ReleaseSpin(guard);
+        return HubSubmit::Full;
     }
     const auto now = mask::timing::TimingEngine::ReadTsc();
     const bool sim = sharedState_.simulateOnly.load(std::memory_order_acquire);
     OutputBatchItem down{}, up{};
     if (mouse) {
         down = OutputBatchItem::MakeMouse(activeMouseButtons_ | bit, 0, 0, 0, 0, now, 0, ruleIdx, 0, sim);
-        up = OutputBatchItem::MakeMouse(activeMouseButtons_, 0, 0, 0, 0, now, 0, ruleIdx, 0, sim);
+        up = OutputBatchItem::MakeMouse(activeMouseButtons_ & ~bit, 0, 0, 0, 0, now, 0, ruleIdx, 0, sim);
     } else {
         const uint64_t exclude[4]{};
         auto& word = heldKbVkBits_[vk >> 6U];
         const auto saved = word;
         word |= 1ULL << (vk & 63U);
         down = BuildKeyboardBatchItemLocked(exclude, now, 0, ruleIdx, sim);
-        word = saved;
+        word &= ~(1ULL << (vk & 63U));
         up = BuildKeyboardBatchItemLocked(exclude, now, 0, ruleIdx, sim);
+        word = saved;
     }
-    down.SetTransition(true);
-    up.SetTransition(true);
-    up.SetRequireAck(true);
+    OutputBatchItem& first = held ? up : down;
+    OutputBatchItem& second = held ? down : up;
+    first.SetTransition(true);
+    second.SetTransition(true);
+    second.SetRequireAck(true);
     if (!sim) {
-        InputDispatcher::StampVirtualEchoToken(sharedState_, vk, true);
-        InputDispatcher::StampVirtualEchoToken(sharedState_, vk, false);
+        InputDispatcher::StampVirtualEchoToken(sharedState_, vk, !held);
+        InputDispatcher::StampVirtualEchoToken(sharedState_, vk, held);
         sharedState_.lastSyntheticHardwareWriteTsc.store(now, std::memory_order_release);
     }
-    down.simulatedFlag |= kPairStart;
-    const bool ok = lane.fifo.try_push_pair(down, up);
-    down.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
+    first.simulatedFlag |= kPairStart;
+    const bool ok = lane.fifo.try_push_pair(first, second);
+    first.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
     if (ok) {
         NotifyLaneLocked(lane, event, 2);
-        if (sharedState_.inspectorEnabled.load(std::memory_order_acquire)) {
-            PushInspectorEvent(down);
-            PushInspectorEvent(up);
-        }
     }
     ReleaseSpin(guard);
-    return ok;
+    if (ok && sharedState_.inspectorEnabled.load(std::memory_order_acquire)) {
+        PushInspectorEvent(first);
+        PushInspectorEvent(second);
+    }
+    return ok ? HubSubmit::Ok : HubSubmit::Full;
 }
 
 bool ParallelOutputHub::PushToLaneLocked(
@@ -109,12 +170,16 @@ bool ParallelOutputHub::PushToLaneLocked(
     const mask::core::OutputBatchItem& item
 ) noexcept {
     if (!lane.fifo.try_push(item)) [[unlikely]] {
-        // The lane consumer never takes the compositor guard. Keep FIFO order
-        // across competing producers, but bound stalls if the consumer stops.
+        // Callers reserve room first, so this is a stop frame meeting a full lane that has just been
+        // told to discard its backlog, or a release after the reserve ran out.
         if (wakeEvent) (void)SetEvent(wakeEvent);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(32);
+        const uint64_t start = mask::timing::TimingEngine::ReadTsc();
+        const uint64_t limit = timingEngine_.MicrosecondsToTsc(32'000ULL);
         do {
-            if (!running_.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline) {
+            if (!running_.load(std::memory_order_acquire) || mask::timing::TimingEngine::ReadTsc() - start >= limit) {
+                if (item.IsTransition() && !item.IsGamepad()) {
+                    NativeHidTransport::Instance().CountLost(static_cast<HidDeviceRole>(item.kind), 1U);
+                }
                 return false;
             }
             for (unsigned i = 0; i < 32; ++i) _mm_pause();
@@ -275,12 +340,27 @@ bool ParallelOutputHub::SetKeyDown(
     int32_t ruleIdx,
     uint64_t benchToken
 ) noexcept {
+    HubSubmit r = TryKeyDown(workerId, tier, vk, ruleIdx, benchToken);
+    for (int i = 0; i < kFullLaneRetries && r == HubSubmit::Full && workerId < kHubWorkerLegacyCoord; ++i) {
+        r = TryKeyDown(workerId, tier, vk, ruleIdx, benchToken);
+    }
+    if (r == HubSubmit::Full) CountRejectedPress(NormalizeHubVk(vk));
+    return r == HubSubmit::Ok;
+}
+
+HubSubmit ParallelOutputHub::TryKeyDown(
+    uint8_t workerId,
+    uint8_t tier,
+    uint16_t vk,
+    int32_t ruleIdx,
+    uint64_t benchToken
+) noexcept {
     if (workerId >= kMaxHubWorkers) {
-        return false;
+        return HubSubmit::Refused;
     }
     const uint16_t normVk = NormalizeHubVk(vk);
     if (normVk == 0U) {
-        return false;
+        return HubSubmit::Refused;
     }
     const uint8_t clampedTier = ClampTier(tier);
     const uint64_t workerBit  = (1ULL << workerId);
@@ -288,13 +368,13 @@ bool ParallelOutputHub::SetKeyDown(
     const bool isSim          = sharedState_.simulateOnly.load(std::memory_order_acquire);
 
     if (mask::input::InputDispatcher::IsMouseVirtualKey(normVk)) {
-        AcquireSpin(mouseGuard_);
+        if (!AcquireWithRoom(mouseGuard_, mouseLane_, mouseWakeEvent_, 2U, false, workerId)) return HubSubmit::Full;
 
         if (mask::input::InputDispatcher::IsWheelVirtualKey(normVk)) {
             const uint8_t highestLockTier = HighestOwnerTier(mouseLockOwners_);
             if (highestLockTier != kHubUnheldTier && highestLockTier > clampedTier) {
                 ReleaseSpin(mouseGuard_);
-                return false;
+                return HubSubmit::Refused;
             }
             if (!isSim) {
                 sharedState_.lastSyntheticHardwareWriteTsc.store(nowTsc, std::memory_order_release);
@@ -304,13 +384,13 @@ bool ParallelOutputHub::SetKeyDown(
                 activeMouseButtons_, 0, 0, wheelDelta, 0, nowTsc, benchToken, ruleIdx, 0U, isSim);
             const bool ok = PushToLaneLocked(mouseLane_, mouseWakeEvent_, wheelItem);
             ReleaseSpin(mouseGuard_);
-            return ok;
+            return ok ? HubSubmit::Ok : HubSubmit::Full;
         }
 
         const uint32_t btnBit = mask::bridge::hm::VkToHMMouseButtonBit(normVk);
         if (btnBit == 0U) {
             ReleaseSpin(mouseGuard_);
-            return false;
+            return HubSubmit::Refused;
         }
 
         const uint8_t prevTier = activeTier_[normVk];
@@ -350,12 +430,16 @@ bool ParallelOutputHub::SetKeyDown(
         }
 
         ReleaseSpin(mouseGuard_);
-        return ok;
+        return ok ? HubSubmit::Ok : HubSubmit::Full;
     }
 
     // Keyboard lane
-    AcquireSpin(kbGuard_);
+    if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, false, workerId)) return HubSubmit::Full;
     const uint8_t prevTier = activeTier_[normVk];
+    if (prevTier == kHubUnheldTier && KeyboardFull(normVk)) {
+        ReleaseSpin(kbGuard_);
+        return HubSubmit::Full;
+    }
     tierOwners_[normVk][clampedTier] |= workerBit;
 
     bool ok = true;
@@ -399,7 +483,7 @@ bool ParallelOutputHub::SetKeyDown(
     }
 
     ReleaseSpin(kbGuard_);
-    return ok;
+    return ok ? HubSubmit::Ok : HubSubmit::Full;
 }
 
 bool ParallelOutputHub::SetKeyUp(
@@ -431,7 +515,7 @@ bool ParallelOutputHub::SetKeyUp(
             return false;
         }
 
-        AcquireSpin(mouseGuard_);
+        if (!AcquireWithRoom(mouseGuard_, mouseLane_, mouseWakeEvent_, 2U, true, workerId)) AcquireSpin(mouseGuard_);
         const uint8_t prevTier = activeTier_[normVk];
         tierOwners_[normVk][clampedTier] &= ~workerBit;
         const uint8_t newHighestTier = HighestOwnerTier(tierOwners_[normVk]);
@@ -476,7 +560,7 @@ bool ParallelOutputHub::SetKeyUp(
     }
 
     // Keyboard lane
-    AcquireSpin(kbGuard_);
+    if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, true, workerId)) AcquireSpin(kbGuard_);
     const uint8_t prevTier = activeTier_[normVk];
     tierOwners_[normVk][clampedTier] &= ~workerBit;
     const uint8_t newHighestTier = HighestOwnerTier(tierOwners_[normVk]);
@@ -548,7 +632,7 @@ bool ParallelOutputHub::SetMouseDelta(
     const uint64_t nowTsc     = mask::timing::TimingEngine::ReadTsc();
     const bool isSim          = sharedState_.simulateOnly.load(std::memory_order_acquire);
 
-    AcquireSpin(mouseGuard_);
+    if (!AcquireWithRoom(mouseGuard_, mouseLane_, mouseWakeEvent_, 1U, false, workerId)) return false;
     const uint8_t highestLockTier = HighestOwnerTier(mouseLockOwners_);
     if (highestLockTier != kHubUnheldTier && highestLockTier > clampedTier) {
         ReleaseSpin(mouseGuard_);
@@ -689,7 +773,7 @@ bool ParallelOutputHub::SetSeamlessSwap(
             return false;
         }
 
-        AcquireSpin(mouseGuard_);
+        if (!AcquireWithRoom(mouseGuard_, mouseLane_, mouseWakeEvent_, 2U, true, workerId)) AcquireSpin(mouseGuard_);
         uint32_t edgeMask = 0U;
 
         if (!relWheel) {
@@ -760,7 +844,21 @@ bool ParallelOutputHub::SetSeamlessSwap(
     }
 
     // Both keyboard on same device (atomic single-frame swap for SOCD)
-    AcquireSpin(kbGuard_);
+    if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, true, workerId)) AcquireSpin(kbGuard_);
+    {
+        // The released key frees its slot only if nobody else holds it.
+        const uint64_t relBit = 1ULL << (relVk & 63U);
+        const uint64_t saved  = heldKbVkBits_[relVk >> 6U];
+        heldKbVkBits_[relVk >> 6U] &= ~relBit;
+        const bool full = activeTier_[prsVk] == kHubUnheldTier && KeyboardFull(prsVk);
+        heldKbVkBits_[relVk >> 6U] = saved;
+        if (full) {
+            ReleaseSpin(kbGuard_);
+            (void)SetKeyUp(workerId, tier, relVk, ruleIdx);
+            CountRejectedPress(prsVk);
+            return false;
+        }
+    }
     uint64_t edgeExclude[4]{};
     bool needPreEdge = false;
 
@@ -851,7 +949,7 @@ bool ParallelOutputHub::SetGamepadContribution(
     const uint64_t nowTsc     = mask::timing::TimingEngine::ReadTsc();
     const bool isSim          = sharedState_.simulateOnly.load(std::memory_order_acquire);
 
-    AcquireSpin(gamepadGuard_);
+    if (!AcquireWithRoom(gamepadGuard_, gamepadLane_, gamepadWakeEvent_, 1U, !active, workerId)) return false;
     GamepadContribution& slot = gamepadSlots_[workerId];
     if (active) {
         slot.active  = true;

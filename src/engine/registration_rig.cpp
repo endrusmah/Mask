@@ -1,0 +1,523 @@
+// RegistrationRig: a simulated HID driver (one-frame section, optional ACK) feeding a simulated
+// Windows class queue (100 entries, drops when full) with its own reader. Test and bench code only.
+
+#include "engine/registration_rig.hpp"
+
+#include "parallel_output_internal.hpp"
+
+#include <mutex>
+#include <vector>
+
+namespace mask::hid {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct RigEdge {
+    uint8_t code{0};
+    bool    down{false};
+    double  atMs{0.0};
+};
+
+struct RigConfig {
+    bool     keyboard{false};
+    bool     ack{true};
+    bool     confirm{true};
+    bool     oldPolicy{false};
+    bool     typematic{false};      // Windows repeats every make it reports
+    uint32_t driverUs{2};           // per frame
+    uint32_t readerUs{2};           // per queue entry
+    uint32_t stallAtFrame{0};       // the driver sleeps before this frame (1-based)
+    uint32_t stallMs{0};
+    uint32_t dropFrom{0};           // the reader discards entries [dropFrom, dropFrom + dropCount)
+    uint32_t dropCount{0};
+    uint32_t lostAfterMs{1'000};    // as in the app; shortened where a test waits for it
+    uint32_t giveUpMs{2'000};
+};
+
+void BusyWaitUs(uint32_t us) noexcept {
+    const auto until = Clock::now() + std::chrono::microseconds(us);
+    while (Clock::now() < until) _mm_pause();
+}
+
+constexpr std::array<uint16_t, 3> kButtons{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+constexpr std::array<uint16_t, 3> kKeys{'A', 'S', VK_LSHIFT};
+
+} // namespace
+
+class RegistrationRig {
+public:
+    explicit RegistrationRig(const RigConfig& cfg) : cfg_(cfg) {}
+    ~RegistrationRig() { Stop(); }
+    RegistrationRig(const RegistrationRig&) = delete;
+    RegistrationRig& operator=(const RegistrationRig&) = delete;
+
+    [[nodiscard]] bool Start() {
+        auto& t = NativeHidTransport::Instance();
+        if (!t.InitializeLoopbackBench(cfg_.ack)) return false;
+        t.legacyOverwrite_ = cfg_.oldPolicy;
+        t.edgeLostAfterUs_ = cfg_.lostAfterMs * 1'000ULL;
+        slot_ = &t.slots_[cfg_.keyboard ? 1U : 0U];
+        slot_->paceLikeLive = !cfg_.oldPolicy;
+        before_ = Lane();
+        state = std::make_unique<mask::core::EngineSharedState>();
+        timing_ = std::make_unique<mask::timing::TimingEngine>();
+        hub = std::make_unique<ParallelOutputHub>(*state, *timing_);
+        previousHub_ = ParallelOutputHub::s_activeHub_.load();
+        hub->stallGiveUpUs_ = cfg_.giveUpMs * 1'000ULL;
+        hub->Start();
+        start_ = Clock::now();
+        driver_ = std::thread([this] { DriverMain(); });
+        reader_ = std::thread([this] { ReaderMain(); });
+        return true;
+    }
+
+    void Stop() {
+        if (!hub) return;
+        hub->Shutdown();
+        stop_.store(true);
+        if (driver_.joinable()) driver_.join();
+        if (reader_.joinable()) reader_.join();
+        ParallelOutputHub::s_activeHub_.store(previousHub_);
+        NativeHidTransport::Instance().legacyOverwrite_ = false;
+        NativeHidTransport::Instance().edgeLostAfterUs_ = 1'000'000ULL;
+        NativeHidTransport::Instance().Shutdown(false);
+        hub.reset();
+    }
+
+    [[nodiscard]] uint16_t Vk(uint32_t i) const noexcept { return cfg_.keyboard ? kKeys[i % 3U] : kButtons[i % 3U]; }
+    [[nodiscard]] uint8_t Code(uint32_t i) const noexcept {
+        constexpr uint8_t kUsage[3]{4U, 22U, 225U};
+        return cfg_.keyboard ? kUsage[i % 3U] : static_cast<uint8_t>(i % 3U);
+    }
+
+    // Taps button/key i % 3, waiting for room as a rule worker does.
+    [[nodiscard]] bool Tap(uint32_t i) {
+        const auto until = Clock::now() + std::chrono::seconds(3);
+        HubSubmit r = HubSubmit::Full;
+        while ((r = hub->TryTapInstant(kHubWorkerBench, 1U, Vk(i), -1)) == HubSubmit::Full && Clock::now() < until) {
+            SwitchToThread();
+        }
+        return r == HubSubmit::Ok;
+    }
+
+    // Everything queued has left the hub, the driver and the simulated Windows queue.
+    [[nodiscard]] bool Drain(uint32_t timeoutMs) {
+        if (!hub->FlushAndDrainForTest(timeoutMs)) return false;
+        const auto until = Clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (Clock::now() < until) {
+            if (seen_.load() == slot_->localSeqNo) {
+                const std::lock_guard lock(queueLock_);
+                if (queue_.empty() && !readerBusy_) return true;
+            }
+            SwitchToThread();
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::vector<RigEdge> Received() { const std::lock_guard lock(queueLock_); return received_; }
+    [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
+    [[nodiscard]] uint32_t Seen() const noexcept { return seen_.load(); }
+
+    [[nodiscard]] mask::core::LaneDelivery Lane() const {
+        const auto s = NativeHidTransport::Instance().QueryDeliveryStats();
+        return cfg_.keyboard ? s.keyboard : s.mouse;
+    }
+    [[nodiscard]] uint64_t LostDelta() const { return Lane().lost - before_.lost; }
+    [[nodiscard]] uint64_t SentDelta() const { return Lane().sent - before_.sent; }
+    [[nodiscard]] uint64_t ConfirmedDelta() const { return Lane().confirmed - before_.confirmed; }
+    [[nodiscard]] uint64_t RejectedDelta() const { return Lane().rejected - before_.rejected; }
+
+    // Exactly taps 0..n-1, each a press then its release, in order.
+    [[nodiscard]] bool ReceivedExactly(uint32_t taps) {
+        const auto got = Received();
+        if (got.size() != 2ULL * taps) return false;
+        for (uint32_t i = 0; i < taps; ++i) {
+            if (got[2U * i].code != Code(i) || !got[2U * i].down ||
+                got[2U * i + 1U].code != Code(i) || got[2U * i + 1U].down) return false;
+        }
+        return true;
+    }
+
+    std::unique_ptr<mask::core::EngineSharedState> state{};
+    std::unique_ptr<ParallelOutputHub> hub{};
+
+private:
+    // As the real driver: reads whatever the section holds now, then tells HID class.
+    void DriverMain() {
+        // The real driver host and Windows' input thread both outrank ordinary threads.
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        uint32_t frames = 0;
+        std::array<uint8_t, 8> last{};
+        while (!stop_.load(std::memory_order_acquire)) {
+            auto& in = *slot_->inputView;
+            const uint32_t seq = std::atomic_ref<uint32_t>(in.seqNo).load(std::memory_order_acquire);
+            if (seq == seen_.load(std::memory_order_relaxed) || (seq & 1U) != 0U) {
+                _mm_pause();
+                continue;
+            }
+            ++frames;
+            if (frames == cfg_.stallAtFrame) {
+                // Sleep(1) may take 15 ms: go by the clock.
+                const auto until = Clock::now() + std::chrono::milliseconds(cfg_.stallMs);
+                while (Clock::now() < until && !stop_.load()) Sleep(1);
+                continue; // look again: the section may hold a newer frame by now
+            }
+            std::array<uint8_t, 8> now{};
+            std::memcpy(now.data(), in.extendedReportData, 8U);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (std::atomic_ref<uint32_t>(in.seqNo).load(std::memory_order_relaxed) != seq) continue;
+            BusyWaitUs(cfg_.driverUs);
+            Enqueue(last, now);
+            last = now;
+            seen_.store(seq, std::memory_order_release);
+            if (cfg_.ack) {
+                auto& ack = *const_cast<HIDMaestroSharedAck*>(slot_->ackView);
+                std::atomic_ref<uint32_t>(ack.deliveredSeq).store(seq, std::memory_order_release);
+            }
+        }
+    }
+
+    void Enqueue(const std::array<uint8_t, 8>& last, const std::array<uint8_t, 8>& now) {
+        const std::lock_guard lock(queueLock_);
+        const auto add = [&](uint8_t code, bool down) {
+            if (queue_.size() - queueHead_ < 100U) queue_.push_back({code, down}); // else gone, silently
+        };
+        if (!cfg_.keyboard) {
+            for (uint8_t b = 0; b < 5U; ++b) {
+                if (((last[0] ^ now[0]) >> b) & 1U) add(b, ((now[0] >> b) & 1U) != 0U);
+            }
+            return;
+        }
+        const auto has = [](const std::array<uint8_t, 8>& s, uint8_t k) {
+            return std::find(s.begin() + 2, s.end(), k) != s.end();
+        };
+        for (size_t i = 2; i < 8U; ++i) if (last[i] != 0U && !has(now, last[i])) add(last[i], false);
+        for (uint8_t b = 0; b < 8U; ++b) {
+            if (((last[0] ^ now[0]) >> b) & 1U) add(static_cast<uint8_t>(224U + b), ((now[0] >> b) & 1U) != 0U);
+        }
+        for (size_t i = 2; i < 8U; ++i) if (now[i] != 0U && !has(last, now[i])) add(now[i], true);
+    }
+
+    void ReaderMain() {
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        uint32_t entry = 0;
+        auto& transport = NativeHidTransport::Instance();
+        while (!stop_.load(std::memory_order_acquire)) {
+            RigEdge e{};
+            {
+                const std::lock_guard lock(queueLock_);
+                if (queueHead_ == queue_.size()) {
+                    queue_.clear();
+                    queueHead_ = 0;
+                    readerBusy_ = false;
+                } else {
+                    e = queue_[queueHead_++];
+                    readerBusy_ = true;
+                }
+            }
+            if (!readerBusy_) {
+                BusyWaitUs(1);
+                continue;
+            }
+            BusyWaitUs(cfg_.readerUs);
+            ++entry;
+            if (entry > cfg_.dropFrom && entry <= cfg_.dropFrom + cfg_.dropCount) {
+                droppedByReader_.fetch_add(1);
+                continue;
+            }
+            e.atMs = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+            {
+                const std::lock_guard lock(queueLock_);
+                received_.push_back(e);
+            }
+            if (cfg_.confirm) {
+                const auto role = cfg_.keyboard ? HidDeviceRole::Keyboard : HidDeviceRole::Mouse;
+                for (int n = (cfg_.typematic && e.down) ? 3 : 1; n > 0; --n) transport.OnWindowsReportedEdge(role, e.code, e.down);
+            }
+        }
+    }
+
+    RigConfig cfg_{};
+    NativeHidTransport::SlotChannel* slot_{nullptr};
+    std::unique_ptr<mask::timing::TimingEngine> timing_{};
+    ParallelOutputHub* previousHub_{nullptr};
+    mask::core::LaneDelivery before_{};
+    Clock::time_point start_{};
+    std::thread driver_{};
+    std::thread reader_{};
+    std::atomic<bool> stop_{false};
+    std::atomic<uint32_t> seen_{0};
+    std::atomic<uint64_t> droppedByReader_{0};
+    std::mutex queueLock_{};
+    std::vector<RigEdge> queue_{};
+    size_t queueHead_{0};
+    std::atomic<bool> readerBusy_{false};
+    std::vector<RigEdge> received_{};
+};
+
+namespace {
+
+// Under the new policy every edge arrives exactly once, in order, and nothing is reported lost. Under the old
+// one the same scenario must lose edges, or it proves nothing.
+[[nodiscard]] bool NothingLost(const char* name, RigConfig cfg, uint32_t taps) {
+    for (const bool oldPolicy : {false, true}) {
+        cfg.oldPolicy = oldPolicy;
+        RegistrationRig rig(cfg);
+        bool ok = rig.Start();
+        for (uint32_t i = 0; ok && i < taps; ++i) ok = rig.Tap(i);
+        ok = ok && rig.Drain(4000U);
+        const bool exact = ok && rig.ReceivedExactly(taps);
+        const auto got = rig.Received().size();
+        const bool good = oldPolicy
+            ? (ok && !exact)
+            : (exact && rig.LostDelta() == 0ULL && rig.SentDelta() == 2ULL * taps &&
+               (!cfg.confirm || rig.ConfirmedDelta() == 2ULL * taps));
+        if (!good) {
+            std::printf("    [%s/%s/%s] ok=%d received=%zu of %u lost=%llu confirmed=%llu\n", name,
+                cfg.keyboard ? "keys" : "mouse", oldPolicy ? "old policy should lose" : "new policy", ok ? 1 : 0, got, 2U * taps,
+                static_cast<unsigned long long>(rig.LostDelta()), static_cast<unsigned long long>(rig.ConfirmedDelta()));
+            return false;
+        }
+    }
+    return true;
+}
+
+// With no confirmation from Windows, Mask can only pace itself: a reader Windows does not schedule for
+// long enough can still miss an edge, unseen. Holds the pacing to losing far less than the old policy.
+[[nodiscard]] bool PacedBlind(const char* name, RigConfig cfg, uint32_t taps) {
+    size_t missing[2]{};
+    cfg.confirm = false;
+    for (int attempt = 0; attempt < 3; ++attempt) { // a starved PC can stop the reader itself
+        for (const bool oldPolicy : {false, true}) {
+            cfg.oldPolicy = oldPolicy;
+            RegistrationRig rig(cfg);
+            bool ok = rig.Start();
+            for (uint32_t i = 0; ok && i < taps; ++i) ok = rig.Tap(i);
+            if (!ok || !rig.Drain(4000U)) return false;
+            missing[oldPolicy ? 1 : 0] = 2ULL * taps - (std::min<size_t>)(2ULL * taps, rig.Received().size());
+        }
+        if (missing[1] != 0U && missing[0] * 4U <= missing[1]) return true;
+    }
+    std::printf("    [%s/%s] missing %zu, old policy %zu\n", name, cfg.keyboard ? "keys" : "mouse", missing[0], missing[1]);
+    return false;
+}
+
+[[nodiscard]] bool Fail(const char* what, bool keyboard) {
+    std::printf("    [%s] %s\n", keyboard ? "keys" : "mouse", what);
+    return false;
+}
+
+// A stop during a dead driver returns at once, drops the queue, and ends with everything up.
+[[nodiscard]] bool StopDuringStall(bool keyboard) {
+    RigConfig cfg{};
+    cfg.keyboard = keyboard;
+    cfg.stallAtFrame = 21U;
+    cfg.stallMs = 300U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("stop: start", keyboard);
+    bool ok = rig.hub->SetKeyDown(1U, 1U, rig.Vk(1)); // held across the stop
+    for (uint32_t i = 0; i < 600U && ok; ++i) ok = rig.Tap(i * 3U);
+    Sleep(20U);
+    const auto t0 = Clock::now();
+    ParallelOutputHub::ReleaseActiveHubNeutral();
+    const bool direct = NativeHidTransport::Instance().ReleaseAllNeutral();
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    ok = ok && direct && rig.Drain(1000U);
+    const auto got = rig.Received();
+    std::array<bool, 256> down{};
+    for (const auto& e : got) down[e.code] = e.down;
+    const bool allUp = std::find(down.begin(), down.end(), true) == down.end();
+    if (!ok || ms > 150.0 /* a few ms on an idle PC */ || !allUp || got.size() > 60U) {
+        std::printf("    stop took %.1f ms, received %zu, all up %d, ok %d\n", ms, got.size(), allUp ? 1 : 0, ok ? 1 : 0);
+        return Fail("stop during a stall", keyboard);
+    }
+    return true;
+}
+
+// Windows discards edges it was given (as with a touchpad's typing filter): each one is counted.
+[[nodiscard]] bool SilentDropIsCounted(bool keyboard) {
+    RigConfig cfg{};
+    cfg.keyboard = keyboard;
+    cfg.dropFrom = 20U;
+    cfg.dropCount = 24U;
+    cfg.lostAfterMs = 100U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("drop: start", keyboard);
+    bool ok = true;
+    for (uint32_t i = 0; i < 100U && ok; ++i) ok = rig.Tap(i);
+    ok = ok && rig.Drain(3000U);
+    Sleep(150U);
+    if (!ok || rig.DroppedByReader() != 24U || rig.LostDelta() != 24U || rig.ConfirmedDelta() != 176U) {
+        std::printf("    dropped %llu, reported lost %llu\n", static_cast<unsigned long long>(rig.DroppedByReader()),
+            static_cast<unsigned long long>(rig.LostDelta()));
+        return Fail("edges Windows discarded must be counted", keyboard);
+    }
+    return true;
+}
+
+// FrameSafe stretches instant taps; EveryClick keeps a rule's own hold even when the driver stalls.
+[[nodiscard]] bool HoldTimes(bool keyboard) {
+    for (const bool frameSafe : {true, false}) {
+        RigConfig cfg{};
+        cfg.keyboard = keyboard;
+        cfg.stallAtFrame = frameSafe ? 0U : 2U;
+        cfg.stallMs = 40U;
+        RegistrationRig rig(cfg);
+        if (!rig.Start()) return Fail("hold: start", keyboard);
+        bool ok = true;
+        size_t want = 0;
+        if (frameSafe) {
+            rig.state->registrationMode.store(1U);
+            rig.state->frameSafeHoldMs.store(12U);
+            rig.state->frameSafeGapMs.store(8U);
+            for (int i = 0; i < 4 && ok; ++i) ok = rig.Tap(0);
+            want = 8;
+        } else {
+            ok = rig.Tap(1);
+            ok = ok && rig.hub->SetKeyDown(1U, 1U, rig.Vk(0));
+            Sleep(20U);
+            ok = ok && rig.hub->SetKeyUp(1U, 1U, rig.Vk(0));
+            want = 4;
+        }
+        ok = ok && rig.Drain(1000U);
+        const auto got = rig.Received();
+        if (!ok || got.size() != want) return Fail("hold: count", keyboard);
+        for (size_t i = frameSafe ? 1U : 3U; i < got.size(); ++i) {
+            const double gap = got[i].atMs - got[i - 1U].atMs;
+            const double need = frameSafe ? (got[i].down ? 8.0 : 12.0) : 15.0;
+            if (gap < need - 0.5) {
+                std::printf("    %s %.2f ms, needs %.2f\n", got[i].down ? "gap" : "hold", gap, need);
+                return Fail("hold or gap too short", keyboard);
+            }
+        }
+    }
+    return true;
+}
+
+// Room runs out while the driver is stuck: a press is refused whole and counted, never half sent.
+[[nodiscard]] bool RefusedWhole(bool keyboard) {
+    RigConfig cfg{};
+    cfg.keyboard = keyboard;
+    cfg.stallAtFrame = 2U;
+    cfg.stallMs = 60U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("full: start", keyboard);
+    uint32_t taken = 0;
+    uint32_t refused = 0;
+    for (uint32_t i = 0; i < 2'200U; ++i) {
+        // The coordinator's path: it cannot wait, and always sends the release.
+        if (rig.hub->SetKeyDown(kHubWorkerLegacyCoord, 1U, rig.Vk(0))) ++taken; else ++refused;
+        if (!rig.hub->SetKeyUp(kHubWorkerLegacyCoord, 1U, rig.Vk(0))) return Fail("full: release refused", keyboard);
+    }
+    if (!rig.Drain(4000U)) return Fail("full: drain", keyboard);
+    const auto got = rig.Received();
+    bool alternates = got.size() == 2ULL * taken;
+    for (size_t i = 0; i < got.size() && alternates; ++i) alternates = got[i].down == ((i & 1U) == 0U);
+    if (refused == 0U || !alternates || rig.RejectedDelta() != refused || rig.LostDelta() != 0U) {
+        std::printf("    taken %u refused %u received %zu\n", taken, refused, got.size());
+        return Fail("a full lane must refuse whole presses", keyboard);
+    }
+    return true;
+}
+
+// Seven keys: the seventh is refused and counted, and none of the six is disturbed.
+[[nodiscard]] bool SeventhKey() {
+    RigConfig cfg{};
+    cfg.keyboard = true;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("seven: start", true);
+    bool ok = true;
+    for (uint16_t vk = 'B'; vk <= 'G'; ++vk) ok = ok && rig.hub->SetKeyDown(1U, 1U, vk);
+    ok = ok && rig.hub->TryKeyDown(1U, 1U, 'A') == HubSubmit::Full && !rig.hub->SetKeyDown(1U, 1U, 'A') &&
+        rig.hub->TryTapInstant(2U, 1U, 'A', -1) == HubSubmit::Full;
+    ok = ok && rig.hub->SetKeyDown(1U, 1U, VK_LCONTROL); // modifiers have their own bits
+    ok = ok && rig.hub->SetKeyUp(1U, 1U, 'B') && rig.hub->SetKeyDown(1U, 1U, 'A');
+    rig.hub->ReleaseAllOwnedByWorker(1U);
+    ok = ok && rig.Drain(1000U);
+    return (ok && rig.Received().size() == 16U && rig.RejectedDelta() == 1U) ? true : Fail("seventh key", true);
+}
+
+// A device that takes nothing for seconds: the backlog is counted, and the device ends in the right state.
+[[nodiscard]] bool LongOutage() {
+    RigConfig cfg{};
+    cfg.stallAtFrame = 2U;
+    cfg.stallMs = 300U;
+    cfg.giveUpMs = 100U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("outage: start", false);
+    bool ok = true;
+    for (uint32_t i = 0; i < 20U && ok; ++i) ok = rig.Tap(i);
+    ok = ok && rig.hub->SetKeyDown(1U, 1U, VK_LBUTTON);
+    Sleep(380U);
+    ok = ok && rig.Drain(1000U);
+    const auto got = rig.Received();
+    // Frame 1 arrived, frame 2 was waiting in the section, the rest was given up; then the held button.
+    return (ok && got.size() == 3U && got.back().down && got.back().code == 0U && rig.LostDelta() == 39U)
+        ? true : Fail("long outage", false);
+}
+
+} // namespace
+
+bool RunRegistrationSelfTest() noexcept {
+    if (!EdgeLedger::RunEdgeLedgerSelfTest()) {
+        std::printf("    edge ledger\n");
+        return false;
+    }
+    try {
+        for (const bool keyboard : {false, true}) {
+            RigConfig base{};
+            base.keyboard = keyboard;
+            base.typematic = keyboard;
+
+            RigConfig stall = base;       // driver stops for longer than one ACK wait (8 ms)
+            stall.driverUs = 20U;
+            stall.stallAtFrame = 50U;
+            stall.stallMs = 40U;
+            RigConfig slowWindows = base; // driver accepts at once, Windows reads slowly
+            slowWindows.readerUs = 100U;
+            RigConfig noAck = base;
+            noAck.ack = false;
+            noAck.driverUs = 100U;
+            RigConfig full = base;
+            full.stallAtFrame = 500U;
+            full.stallMs = 60U;
+            if (!NothingLost("driver stall", stall, 200U) ||
+                !NothingLost("slow Windows queue", slowWindows, 400U) ||
+                !PacedBlind("slow queue, no confirmation", slowWindows, 200U) ||
+                !NothingLost("driver without ACK", noAck, 60U) ||
+                !PacedBlind("no ACK, no confirmation", noAck, 60U) ||
+                !NothingLost("full lane", full, 2'500U) ||
+                !StopDuringStall(keyboard) || !SilentDropIsCounted(keyboard) ||
+                !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
+        }
+        return SeventhKey() && LongOutage();
+    } catch (...) {
+        return false;
+    }
+}
+
+RegistrationBenchResult RunRegistrationBench(bool keyboard, bool oldPolicy, uint32_t taps) noexcept {
+    RegistrationBenchResult out{};
+    try {
+        RigConfig cfg{};
+        cfg.keyboard = keyboard;
+        cfg.oldPolicy = oldPolicy;
+        cfg.driverUs = 5U;
+        cfg.readerUs = 20U;
+        RegistrationRig rig(cfg);
+        if (!rig.Start()) return out;
+        const auto t0 = Clock::now();
+        for (uint32_t i = 0; i < taps; ++i) if (rig.Tap(i)) out.sent += 2U;
+        (void)rig.Drain(10'000U);
+        out.seconds  = std::chrono::duration<double>(Clock::now() - t0).count();
+        out.received = rig.Received().size();
+        out.lost     = rig.LostDelta();
+    } catch (...) {
+        out = {};
+    }
+    return out;
+}
+
+} // namespace mask::hid

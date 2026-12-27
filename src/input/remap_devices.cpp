@@ -864,6 +864,7 @@ void RemapEngine::ShutdownHooks() noexcept {
 }
 
 DWORD WINAPI RemapEngine::HookThreadEntry(LPVOID param) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask input hooks");
     auto* self = static_cast<RemapEngine*>(param);
     if (self != nullptr) {
         self->HookThreadLoop();

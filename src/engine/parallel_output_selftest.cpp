@@ -276,7 +276,7 @@ bool ParallelOutputHub::RunParallelOutputSelfTest() noexcept {
         const auto before = transport.SubmittedPackets();
         if (!hub.SetKeyDown(2,1,'K') || !hub.TapInstant(3,1,'K',-1) ||
             !hub.TapInstant(3,1,'J',-1) || !hub.TapInstant(3,1,VK_LBUTTON,-1) ||
-            !hub.FlushAndDrainForTest(1000) || transport.SubmittedPackets() != before + 5 ||
+            !hub.FlushAndDrainForTest(1000) || transport.SubmittedPackets() != before + 7 || // a tap on a held key is a release and a press
             !state.syntheticHeldState['K'].load() || state.syntheticHeldState['J'].load() ||
             state.activeMouseButtonMask.load() || !hub.SetKeyUp(2,1,'K') ||
             !hub.FlushAndDrainForTest(1000)) fail();

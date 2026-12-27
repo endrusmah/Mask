@@ -57,6 +57,10 @@ void ParallelOutputHub::Start() noexcept {
     kbWakeEvent_      = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     gamepadWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
+    for (DeviceLane* lane : {&mouseLane_, &kbLane_, &gamepadLane_}) {
+        lane->waitTimer = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
     mouseLane_.laneWaiting.store(false, std::memory_order_relaxed);
     kbLane_.laneWaiting.store(false, std::memory_order_relaxed);
     gamepadLane_.laneWaiting.store(false, std::memory_order_relaxed);
@@ -85,6 +89,10 @@ void ParallelOutputHub::Shutdown() noexcept {
     if (keyboardThread_.joinable()) keyboardThread_.join();
     if (gamepadThread_.joinable())  gamepadThread_.join();
 
+    for (DeviceLane* lane : {&mouseLane_, &kbLane_, &gamepadLane_}) {
+        if (lane->waitTimer != nullptr) CloseHandle(lane->waitTimer);
+        lane->waitTimer = nullptr;
+    }
     if (mouseWakeEvent_ != nullptr) {
         CloseHandle(mouseWakeEvent_);
         mouseWakeEvent_ = nullptr;
@@ -112,23 +120,147 @@ void ParallelOutputHub::PushInspectorEvent(const mask::core::OutputBatchItem& it
     ev.simulated      = item.IsSimulated();
     ev.batchCount     = 1U;
 
-    char buf[48]{};
-    const char* prefix = ev.simulated ? "Sim" : "Out";
+    // Hand-rolled: this runs on the output path, where printf's locale machinery is far too slow.
+    char buf[64]{};
+    char* p = buf;
+    const auto text = [&](const char* t) noexcept { while (*t != '\0') *p++ = *t++; };
+    const auto dec = [&](int32_t v) noexcept { p = std::to_chars(p, buf + sizeof(buf) - 1, v).ptr; };
+    const auto hex = [&](uint32_t v, int digits) noexcept {
+        for (int i = digits - 1; i >= 0; --i) *p++ = "0123456789ABCDEF"[(v >> (4 * i)) & 0xFU];
+    };
+    text(ev.simulated ? "Sim" : "Out");
     if (item.IsMouse()) {
-        std::snprintf(buf, sizeof(buf), "%s Mouse btn=0x%X (%d,%d)",
-                      prefix, static_cast<unsigned>(item.buttonsMask), item.dx, item.dy);
+        text(" Mouse btn=0x"); hex(item.buttonsMask, item.buttonsMask > 0xFU ? 4 : 1);
+        text(" ("); dec(item.dx); text(","); dec(item.dy); text(")");
     } else if (item.IsKeyboard()) {
-        std::snprintf(buf, sizeof(buf), "%s Kbd mod=0x%02X keys=%u",
-                      prefix, static_cast<unsigned>(item.modifiersMask), static_cast<unsigned>(item.keyCount));
+        text(" Kbd mod=0x"); hex(item.modifiersMask, 2);
+        text(" keys="); dec(item.keyCount);
     } else if (item.IsGamepad()) {
-        std::snprintf(buf, sizeof(buf), "%s Pad btn=0x%04X lt=%u rt=%u",
-                      prefix, static_cast<unsigned>(item.gpButtons),
-                      static_cast<unsigned>(item.gpLt), static_cast<unsigned>(item.gpRt));
+        text(" Pad btn=0x"); hex(item.gpButtons, 4);
+        text(" lt="); dec(item.gpLt); text(" rt="); dec(item.gpRt);
     } else {
-        std::snprintf(buf, sizeof(buf), "%s Lane kind=%u", prefix, static_cast<unsigned>(item.kind));
+        text(" Lane kind="); dec(item.kind);
     }
     ev.SetSummaryAscii(buf);
     sharedState_.TryPushInspectorEvent(ev);
+}
+
+namespace {
+
+constexpr uint64_t kStallGiveUpGamepadUs = 100'000ULL; // no game reading the pad is normal
+constexpr uint64_t kStallGiveUpExitUs    = 100'000ULL;
+constexpr uint64_t kSettleLimitUs        = 250'000ULL;
+constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
+
+// Every control an item can hold down: mouse buttons, HID key usages + modifiers, or pad buttons.
+[[nodiscard]] std::array<uint64_t, 5> ControlsOf(const mask::core::OutputBatchItem& item) noexcept {
+    std::array<uint64_t, 5> bits{};
+    if (item.IsMouse()) {
+        bits[0] = item.buttonsMask;
+    } else if (item.IsKeyboard()) {
+        for (uint8_t i = 0; i < item.keyCount && i < 6U; ++i) {
+            const uint8_t k = item.hidKeyCodes[i];
+            if (k != 0U) bits[k >> 6U] |= 1ULL << (k & 63U);
+        }
+        bits[4] = item.modifiersMask;
+    } else {
+        bits[0] = item.gpButtons;
+    }
+    return bits;
+}
+
+} // namespace
+
+// Holds a transition back until the control it changes has been in its current state long enough: the
+// time the rule asked for (a stall must not squash a 20 ms press into nothing) and, in FrameSafe mode,
+// the minimum hold and gap. Order never changes. Returns false if a stop cancelled the item.
+bool ParallelOutputHub::WaitForEdgeSpacing(
+    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept {
+    const auto now = ControlsOf(item);
+    if (now == lane.downBits) return true;
+    const bool frameSafe = sharedState_.registrationMode.load(std::memory_order_relaxed) ==
+        static_cast<uint8_t>(mask::core::RegistrationMode::FrameSafe);
+    const uint64_t minHold = frameSafe
+        ? timingEngine_.NanosecondsToTsc(sharedState_.frameSafeHoldMs.load(std::memory_order_relaxed) * 1'000'000ULL) : 0ULL;
+    const uint64_t minGap = frameSafe
+        ? timingEngine_.NanosecondsToTsc(sharedState_.frameSafeGapMs.load(std::memory_order_relaxed) * 1'000'000ULL) : 0ULL;
+
+    uint64_t due = 0ULL;
+    uint64_t base = 0ULL;
+    uint8_t  dueCode = 0U;
+    bool     dueWasDown = false;
+    for (size_t w = 0; w < now.size(); ++w) {
+        for (uint64_t diff = now[w] ^ lane.downBits[w]; diff != 0ULL; diff &= diff - 1ULL) {
+            const uint32_t bit = FirstSetBitIndex64(diff);
+            const size_t c = w * 64U + bit;
+            if (lane.changeTsc[c] == 0ULL) continue;
+            const bool press = ((now[w] >> bit) & 1ULL) != 0ULL;
+            uint64_t need = press ? minGap : minHold;
+            if (!press && item.enqueueTsc > lane.changeEnqTsc[c]) {
+                need = (std::max)(need, item.enqueueTsc - lane.changeEnqTsc[c]);
+            }
+            if (lane.changeTsc[c] + need > due) {
+                due        = lane.changeTsc[c] + need;
+                base       = lane.changeTsc[c];
+                dueCode    = static_cast<uint8_t>(c < 256U ? c : 224U + (c - 256U));
+                dueWasDown = !press;
+            }
+        }
+    }
+    const uint64_t slack = timingEngine_.MicrosecondsToTsc(kSpacingSlackUs);
+    // The target's clock starts when the change arrives, not when it was sent.
+    bool settling = due > base + slack && !item.IsGamepad();
+    bool waited = false;
+    const uint64_t settleBy = mask::timing::TimingEngine::ReadTsc() + timingEngine_.MicrosecondsToTsc(kSettleLimitUs);
+    for (;;) {
+        const uint64_t t = mask::timing::TimingEngine::ReadTsc();
+        if (settling) {
+            const uint64_t at = NativeHidTransport::Instance().ArrivedTsc(
+                static_cast<HidDeviceRole>(item.kind), dueCode, dueWasDown);
+            if (at != 0ULL || t >= settleBy) {
+                settling = false;
+                const uint64_t arrived = (at > 1ULL) ? at : (waited ? t : base);
+                if (arrived > base) due += arrived - base;
+            }
+            waited = true;
+        }
+        if (!settling && t + slack >= due) return true;
+        if (lane.discardBefore.load(std::memory_order_acquire) > index) return false;
+        if (!running_.load(std::memory_order_acquire)) return true;
+        const uint64_t leftNs = due > t ? timingEngine_.TscToNanoseconds(due - t) : 0ULL;
+        LARGE_INTEGER wake{};
+        wake.QuadPart = -static_cast<LONGLONG>((std::clamp<uint64_t>)(leftNs, 100'000ULL, 1'000'000ULL) / 100ULL);
+        if (lane.waitTimer != nullptr && SetWaitableTimer(lane.waitTimer, &wake, 0, nullptr, nullptr, FALSE)) {
+            (void)WaitForSingleObject(lane.waitTimer, 20U);
+        } else {
+            (void)SwitchToThread();
+        }
+    }
+}
+
+void ParallelOutputHub::NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
+    const auto now = ControlsOf(item);
+    if (now == lane.downBits) return;
+    const uint64_t t = mask::timing::TimingEngine::ReadTsc();
+    for (size_t w = 0; w < now.size(); ++w) {
+        for (uint64_t diff = now[w] ^ lane.downBits[w]; diff != 0ULL; diff &= diff - 1ULL) {
+            const size_t c = w * 64U + FirstSetBitIndex64(diff);
+            lane.changeTsc[c]    = t;
+            lane.changeEnqTsc[c] = item.enqueueTsc;
+        }
+    }
+    lane.downBits = now;
+}
+
+// The device came back after dropping behind: give it the state it should be in now.
+void ParallelOutputHub::RetryResync(DeviceLane& lane) noexcept {
+    const SubmitWait wait{lane.resync.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate, nullptr, 0ULL};
+    const SubmitResult r = NativeHidTransport::Instance().SubmitLaneItem(lane.resync, false, wait);
+    if (r == SubmitResult::Busy || r == SubmitResult::Cancelled) return;
+    if (r == SubmitResult::Written) NoteEdges(lane, lane.resync);
+    lane.resyncPending = false;
+    lane.stalled       = false;
+    lane.stallSinceTsc = 0ULL;
 }
 
 bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
@@ -136,29 +268,82 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
     if (!lane.fifo.try_pop(item)) {
         return false;
     }
+    const uint64_t index = lane.popped++;
+    const auto complete = [&]() noexcept {
+        lane.completedCount.store(lane.popped, std::memory_order_release);
+        return true;
+    };
+
+    const bool neutral = (item.simulatedFlag & kNeutral) != 0U;
+    const bool pairStart = (item.simulatedFlag & kPairStart) != 0U;
+    item.simulatedFlag &= static_cast<uint8_t>(~(kPairStart | kNeutral));
+
+    if (!neutral && lane.discardBefore.load(std::memory_order_acquire) > index) {
+        lane.inPair = false;
+        return complete();
+    }
 
     auto& transport = NativeHidTransport::Instance();
     const bool dryRun  = sharedState_.benchDryRunOutput.load(std::memory_order_relaxed);
     const bool simOnly = sharedState_.simulateOnly.load(std::memory_order_acquire);
 
-    // Preserve a pair across simulation changes and concurrent direct
-    // submissions. Both reports use the same transport guard and mode.
-    const bool paired = (item.simulatedFlag & kPairStart) != 0;
-    bool ok = false;
-    if (paired) {
-        item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
-        mask::core::OutputBatchItem pair[2]{item, {}};
-        if (lane.fifo.try_pop(pair[1])) {
-            pair[0].SetRequireAck(true);
-            pair[1].SetRequireAck(true);
-            ok = transport.SubmitBatch(pair, 2, dryRun, simOnly) == 0;
+    // Both halves of a pair go the same way, even if simulation is switched between them. A stop frame
+    // is real whenever the device still has something down, whatever the mode is now.
+    bool suppress = transport.SuppressesWrites(item, dryRun, simOnly);
+    if (lane.inPair) suppress = lane.pairSuppressed;
+    if (neutral && lane.downBits != std::array<uint64_t, 5>{}) suppress = false;
+    lane.inPair         = pairStart;
+    lane.pairSuppressed = suppress;
+
+    const mask::core::OutputBatchItem whole = item;
+    SubmitResult result = SubmitResult::Cancelled;
+    if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, index)) {
+        const auto role = static_cast<HidDeviceRole>(item.kind);
+        SubmitWait wait{SubmitWait::Mode::Normal, &lane.discardBefore, index};
+        if (neutral) wait = SubmitWait{SubmitWait::Mode::Release, nullptr, 0ULL};
+        for (;;) {
+            if (lane.stalled && !neutral) {
+                wait.mode = item.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate;
+            }
+            result = transport.SubmitLaneItem(item, suppress, wait);
+            if (result == SubmitResult::Cancelled && lane.discardBefore.load(std::memory_order_acquire) <= index) {
+                (void)SwitchToThread(); // a direct neutral release has the device for a moment
+                continue;
+            }
+            if (result != SubmitResult::Busy) break;
+
+            const uint64_t now = mask::timing::TimingEngine::ReadTsc();
+            if (lane.stallSinceTsc == 0ULL) lane.stallSinceTsc = now;
+            const uint64_t limitUs = !running_.load(std::memory_order_acquire) ? kStallGiveUpExitUs
+                : (item.IsGamepad() ? kStallGiveUpGamepadUs : stallGiveUpUs_);
+            if (now - lane.stallSinceTsc < timingEngine_.MicrosecondsToTsc(limitUs)) continue;
+            if (item.IsGamepad() && !lane.stalled) {
+                lane.stalled = true;
+                continue;
+            }
+            // The device has taken nothing for seconds. Clicks that arrive much later would be worse
+            // than lost ones: count them, and remember only the final state.
+            lane.stalled = true;
+            break;
         }
-    } else {
-        ok = transport.SubmitSingleItem(item, dryRun, simOnly, true);
+        if (result == SubmitResult::Busy || result == SubmitResult::Unavailable) {
+            if (item.IsTransition() && !item.IsGamepad()) transport.CountLost(role, 1U);
+        }
+        if (result == SubmitResult::Busy) {
+            lane.resync = whole;
+            lane.resync.dx = lane.resync.dy = lane.resync.wheel = lane.resync.pan = 0;
+            lane.resyncPending = true;
+        }
     }
 
-    if (ok) {
-        sharedState_.benchTotalBatches.fetch_add(paired ? 2ULL : 1ULL, std::memory_order_release);
+    if (result == SubmitResult::Written) {
+        if (!suppress) {
+            NoteEdges(lane, whole);
+            lane.stallSinceTsc = 0ULL;
+            lane.resyncPending = false;
+            if (!item.IsGamepad()) lane.stalled = false;
+        }
+        sharedState_.benchTotalBatches.fetch_add(1ULL, std::memory_order_release);
         if (item.benchToken != 0ULL) {
             sharedState_.benchLastCompleteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
             sharedState_.benchLastCompleteToken.store(item.benchToken, std::memory_order_release);
@@ -167,20 +352,19 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
         if (sharedState_.outputFailureStreak.load(std::memory_order_relaxed) != 0U) {
             sharedState_.outputFailureStreak.store(0U, std::memory_order_relaxed);
         }
-    } else if (!dryRun && !simOnly && !item.IsSimulated() &&
+    } else if (result != SubmitResult::Cancelled && !dryRun && !simOnly && !item.IsSimulated() &&
                (item.IsMouse() || item.IsKeyboard()) && transport.AreControllersLive()) {
         const uint32_t prev = sharedState_.outputFailureStreak.load(std::memory_order_relaxed);
         if (prev < 1'000'000U) {
             sharedState_.outputFailureStreak.store(prev + 1U, std::memory_order_relaxed);
         }
     }
-
-    lane.completedCount.store(lane.completedCount.load(std::memory_order_relaxed) + (paired ? 2ULL : 1ULL),
-                              std::memory_order_release);
-    return true;
+    return complete();
 }
 
 void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), &lane == &mouseLane_ ? L"Mask mouse output"
+        : &lane == &kbLane_ ? L"Mask key output" : L"Mask pad output");
     HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
 
     for (;;) {
@@ -205,8 +389,9 @@ void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexc
             break;
         }
 
+        if (lane.resyncPending) RetryResync(lane);
         if (wakeEvent != nullptr) {
-            (void)WaitForSingleObject(wakeEvent, 50U);
+            (void)WaitForSingleObject(wakeEvent, lane.resyncPending ? 5U : INFINITE);
         } else {
             Sleep(1U);
         }
@@ -233,7 +418,7 @@ void ParallelOutputHub::ReleaseAllOwnedByWorker(uint8_t workerId) noexcept {
             VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2
         };
 
-        AcquireSpin(mouseGuard_);
+        if (!AcquireWithRoom(mouseGuard_, mouseLane_, mouseWakeEvent_, 2U, true, workerId)) AcquireSpin(mouseGuard_);
         for (size_t t = 0U; t < kNumPriorityTiers; ++t) {
             mouseLockOwners_[t] &= ~workerBit;
         }
@@ -296,7 +481,7 @@ void ParallelOutputHub::ReleaseAllOwnedByWorker(uint8_t workerId) noexcept {
 
     // 2. Keyboard lane: clear all keyboard VKs owned by workerId
     {
-        AcquireSpin(kbGuard_);
+        if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, true, workerId)) AcquireSpin(kbGuard_);
         bool anyReleased = false;
         bool anyRestored = false;
         uint64_t restoreExclude[4]{};
@@ -365,7 +550,7 @@ void ParallelOutputHub::ReleaseAllOwnedByWorker(uint8_t workerId) noexcept {
 
     // 3. Gamepad lane: clear workerId contribution and emit consolidated update/neutral
     {
-        AcquireSpin(gamepadGuard_);
+        if (!AcquireWithRoom(gamepadGuard_, gamepadLane_, gamepadWakeEvent_, 2U, true, workerId)) AcquireSpin(gamepadGuard_);
         const bool wasSlotActive = gamepadSlots_[workerId].active;
         gamepadSlots_[workerId] = GamepadContribution{};
         if (wasSlotActive) {
@@ -413,6 +598,8 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
             0U, 0, 0, 0, 0, nowTsc, 0ULL, -1, 0U, isSim);
         neutralMouse.SetTransition(true);
         neutralMouse.SetRequireAck(true);
+        neutralMouse.simulatedFlag |= kNeutral;
+        StartDiscardLocked(mouseLane_);
         (void)PushToLaneLocked(mouseLane_, mouseWakeEvent_, neutralMouse);
         ReleaseSpin(mouseGuard_);
     }
@@ -443,6 +630,8 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
             0U, nullptr, 0U, nowTsc, 0ULL, -1, 0U, isSim);
         neutralKb.SetTransition(true);
         neutralKb.SetRequireAck(true);
+        neutralKb.simulatedFlag |= kNeutral;
+        StartDiscardLocked(kbLane_);
         (void)PushToLaneLocked(kbLane_, kbWakeEvent_, neutralKb);
         ReleaseSpin(kbGuard_);
     }
@@ -457,6 +646,8 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
             0U, 0U, 0U, 0, 0, 0, 0, nowTsc, 0ULL, -1, 0U, isSim);
         neutralGp.SetTransition(true);
         neutralGp.SetRequireAck(true);
+        neutralGp.simulatedFlag |= kNeutral;
+        StartDiscardLocked(gamepadLane_);
         (void)PushToLaneLocked(gamepadLane_, gamepadWakeEvent_, neutralGp);
         ReleaseSpin(gamepadGuard_);
     }
@@ -473,25 +664,25 @@ bool ParallelOutputHub::EnqueueDirectBatchItem(const mask::core::OutputBatchItem
     mask::core::OutputBatchItem item = rawItem;
     const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire) || item.IsSimulated();
     item.SetSimulated(isSim);
-    item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
+    item.simulatedFlag &= static_cast<uint8_t>(~(kPairStart | kNeutral));
     if (item.enqueueTsc == 0ULL) {
         item.enqueueTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     if (item.IsMouse()) {
-        AcquireSpin(mouseGuard_);
+        if (!AcquireWithRoom(mouseGuard_, mouseLane_, mouseWakeEvent_, 1U, true, kHubWorkerLegacyCoord)) return false;
         const bool ok = PushToLaneLocked(mouseLane_, mouseWakeEvent_, item);
         ReleaseSpin(mouseGuard_);
         return ok;
     }
     if (item.IsKeyboard()) {
-        AcquireSpin(kbGuard_);
+        if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 1U, true, kHubWorkerLegacyCoord)) return false;
         const bool ok = PushToLaneLocked(kbLane_, kbWakeEvent_, item);
         ReleaseSpin(kbGuard_);
         return ok;
     }
     if (item.IsGamepad()) {
-        AcquireSpin(gamepadGuard_);
+        if (!AcquireWithRoom(gamepadGuard_, gamepadLane_, gamepadWakeEvent_, 1U, true, kHubWorkerLegacyCoord)) return false;
         const bool ok = PushToLaneLocked(gamepadLane_, gamepadWakeEvent_, item);
         ReleaseSpin(gamepadGuard_);
         return ok;

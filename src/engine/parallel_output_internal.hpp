@@ -8,6 +8,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -18,7 +19,9 @@ namespace mask::hid::output_hub_internal {
 
 // Private FIFO marker. Never passed through to HID or the inspector.
 inline constexpr uint8_t kPairStart = 0x08U;
-static_assert((kPairStart & (mask::core::kOutputFlagTransition | mask::core::kOutputFlagSimulated |
+// Stop/panic frame: skips spacing and simulation, and may replace an undelivered frame.
+inline constexpr uint8_t kNeutral   = 0x10U;
+static_assert(((kPairStart | kNeutral) & (mask::core::kOutputFlagTransition | mask::core::kOutputFlagSimulated |
                             mask::core::kOutputFlagRequireAck)) == 0);
 
 [[nodiscard]] inline uint32_t FirstSetBitIndex64(uint64_t mask) noexcept {

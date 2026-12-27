@@ -152,6 +152,7 @@ DWORD WINAPI AsyncLaunchWorker(LPVOID param) noexcept {
 } // namespace
 
 DWORD WINAPI ComplexSequenceEngine::ThreadEntry(LPVOID param) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask sequences");
     auto* self = static_cast<ComplexSequenceEngine*>(param);
     if (self != nullptr) {
         self->WorkerLoop();

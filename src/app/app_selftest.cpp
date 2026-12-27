@@ -1,4 +1,6 @@
 #include "app/app.hpp"
+
+#include "engine/registration_rig.hpp"
 #include "persist/profile_json.hpp"
 #include "persist/profile_json_v3.hpp"
 #include "graph/graph_document.hpp"
@@ -504,6 +506,9 @@ int App::RunSelfTest() noexcept {
     RunCheck("ParallelOutputHub::RunParallelOutputSelfTest (3-Lane MMCSS, Compositor, Preemption, Mouse Lock)",
              []() noexcept { return mask::hid::ParallelOutputHub::RunParallelOutputSelfTest(); },
              passed, total, logOut);
+    RunCheck("Registration (Slow/Stalled Device, Full Queues, Stop, No ACK: Every Press and Release Arrives or Is Counted)",
+             []() noexcept { return mask::hid::RunRegistrationSelfTest(); },
+             passed, total, logOut);
 
     RunCheck("ParallelRuleScheduler::RunParallelSchedulerSelfTest (32 Workers, Composite Hold+ROI, Re-Trigger, Jitter)",
              []() noexcept { return mask::runtime::ParallelRuleScheduler::RunParallelSchedulerSelfTest(); },
@@ -809,6 +814,16 @@ int App::RunBenchmark() noexcept {
         if (!mask::hid::NativeHidTransport::RunDeliveryProbe(20000U, rate)) {
             std::printf("FAILED: independent loopback receiver verification.\n");
             return 1;
+        }
+        for (const bool keyboard : {false, true}) {
+            for (const bool oldPolicy : {true, false}) {
+                const auto r = mask::hid::RunRegistrationBench(keyboard, oldPolicy, 5'000U);
+                std::printf("  Registration, slow reader, %s, %s: sent=%llu received=%llu missing=%llu reported lost=%llu (%.0f clicks/s)\n",
+                    keyboard ? "keys " : "mouse", oldPolicy ? "old policy" : "now       ",
+                    static_cast<unsigned long long>(r.sent), static_cast<unsigned long long>(r.received),
+                    static_cast<unsigned long long>(r.sent - (std::min)(r.sent, r.received)),
+                    static_cast<unsigned long long>(r.lost), r.seconds > 0.0 ? r.received / 2.0 / r.seconds : 0.0);
+            }
         }
         std::printf("  Independent loopback reader: 20000/20000 reports verified in order (%.0f reports/sec)\n", rate);
     }

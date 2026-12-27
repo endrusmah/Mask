@@ -91,6 +91,7 @@ void App::RunStartupPacingSelfTest() noexcept {
 // =====================================================================================
 
 void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask engine");
     EnsureWakeEventsInitialized();
 
     DWORD mmcssTaskIdx = 0;
@@ -269,6 +270,7 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
 // =====================================================================================
 
 void App::GameInputThreadMain(std::atomic<bool>* inputReadyFlag) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask input poll");
     EnsureWakeEventsInitialized();
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);

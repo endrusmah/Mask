@@ -4,6 +4,8 @@
 
 #include "input_pipeline_internal.hpp"
 
+#include <cfgmgr32.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -739,7 +741,34 @@ struct RawDeviceEntry {
     uint16_t vendorId{0};
     uint16_t productId{0};
     bool     pathNamesHidMaestro{false};
+    bool     softwareEnumerated{false}; // sits under ROOT, as our virtual devices do; no real USB device does
 };
+
+// A physical mouse of the same model has the same VID/PID, so confirmation also needs the device tree.
+[[nodiscard]] bool IsSoftwareEnumerated(const wchar_t* rawPath) noexcept {
+    // \\?\HID#VID_046D&PID_C08B#7&1a2b&0&0000#{guid} -> HID\VID_046D&PID_C08B\7&1a2b&0&0000
+    wchar_t id[MAX_DEVICE_ID_LEN]{};
+    const wchar_t* src = rawPath;
+    if (std::wcsncmp(src, L"\\\\?\\", 4) == 0) src += 4;
+    size_t n = 0;
+    for (; src[n] != L'\0' && n + 1 < std::size(id); ++n) {
+        if (src[n] == L'#' && src[n + 1] == L'{') break;
+        id[n] = (src[n] == L'#') ? L'\\' : src[n];
+    }
+    id[n] = L'\0';
+    DEVINST node = 0;
+    if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return false;
+    for (int depth = 0; depth < 4; ++depth) {
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS ||
+            CM_Get_Device_IDW(parent, id, static_cast<ULONG>(std::size(id)), 0) != CR_SUCCESS) return false;
+        if (_wcsnicmp(id, L"HTREE\\", 6) == 0) return false;
+        if (_wcsnicmp(id, L"USB\\", 4) == 0 || _wcsnicmp(id, L"BTH", 3) == 0 || _wcsnicmp(id, L"ACPI\\", 5) == 0) return false;
+        if (_wcsnicmp(id, L"ROOT\\", 5) == 0 || _wcsnicmp(id, L"SWD\\", 4) == 0) return true;
+        node = parent;
+    }
+    return false;
+}
 
 std::array<RawDeviceEntry, 32> g_rawDevices{};
 size_t                         g_rawDeviceNext{0};
@@ -822,6 +851,8 @@ void ForgetRawDevice(HANDLE hDevice) noexcept {
         }
     }
 
+    entry.softwareEnumerated = IsSoftwareEnumerated(path);
+
     AcquireSRWLockExclusive(&g_rawDeviceLock);
     g_rawDevices[g_rawDeviceNext] = entry;
     g_rawDeviceNext = (g_rawDeviceNext + 1U) % g_rawDevices.size();
@@ -862,6 +893,55 @@ void ForgetRawDevice(HANDLE hDevice) noexcept {
         }
     }
     return false;
+}
+
+/// Set-1 scan code (E0-prefixed codes have bit 7 set) to HID usage, for the keys whose edges are matched up.
+[[nodiscard]] constexpr std::array<uint8_t, 256> BuildScanToUsage() noexcept {
+    std::array<uint8_t, 256> t{};
+    // Usages 4..99 in order; 0 = not matched.
+    constexpr uint8_t kScan[96] = {
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, // A..M
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, // N..Z
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,                   // 1..0
+        0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0,                // Enter..backslash, non-US #
+        0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A,                                     // ; ' ` , . / Caps
+        0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,       // F1..F12
+        0, 0x46, 0,                                                                   // PrintScreen, Scroll, Pause
+        0xD2, 0xC7, 0xC9, 0xD3, 0xCF, 0xD1, 0xCD, 0xCB, 0xD0, 0xC8,                   // Ins..Up
+        0x45, 0xB5, 0x37, 0x4A, 0x4E, 0x9C, 0x4F, 0x50, 0x51,                         // Num / * - + Enter 1 2 3
+        0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53                                // 4..9 0 .
+    };
+    for (size_t i = 0; i < 96U; ++i) if (kScan[i] != 0U) t[kScan[i]] = static_cast<uint8_t>(4U + i);
+    t[0xDD] = 101U;                                                   // Menu
+    for (uint8_t i = 0; i < 11U; ++i) t[0x64U + i] = static_cast<uint8_t>(104U + i); // F13..F23
+    t[0xC5] = 83U;                                                    // Num Lock, as some layers flag it
+    t[0x76] = 115U;                                                   // F24
+    t[0x1D] = 224U; t[0x2A] = 225U; t[0x38] = 226U; t[0xDB] = 227U;   // left Ctrl Shift Alt Win
+    t[0x9D] = 228U; t[0x36] = 229U; t[0xB8] = 230U; t[0xDC] = 231U;   // right
+    return t;
+}
+constexpr auto kScanToUsage = BuildScanToUsage();
+static_assert(kScanToUsage[0x53] == 99U && kScanToUsage[0x1C] == 40U && kScanToUsage[0x58] == 69U &&
+              kScanToUsage[0xC8] == 82U && kScanToUsage[0x45] == 83U && kScanToUsage[0x3A] == 57U);
+
+/// Tells the transport what Windows made of our own virtual device's reports.
+void ReportOwnDeviceEdges(const RAWINPUT& raw) noexcept {
+    auto& transport = mask::hid::NativeHidTransport::Instance();
+    if (raw.header.dwType == RIM_TYPEKEYBOARD) {
+        const RAWKEYBOARD& kb = raw.data.keyboard;
+        if ((kb.Flags & RI_KEY_E1) != 0U || kb.MakeCode == 0U || kb.MakeCode > 0x7FU) return;
+        const size_t scan = kb.MakeCode | (((kb.Flags & RI_KEY_E0) != 0U) ? 0x80U : 0U);
+        if (kScanToUsage[scan] == 0U) return;
+        transport.OnWindowsReportedEdge(
+            mask::hid::HidDeviceRole::Keyboard, kScanToUsage[scan], (kb.Flags & RI_KEY_BREAK) == 0U);
+        return;
+    }
+    // Flag pairs are down, up for left, right, middle, back, forward from bit 0 up.
+    const USHORT flags = raw.data.mouse.usButtonFlags;
+    for (uint8_t b = 0; b < 5U; ++b) {
+        if ((flags & (1U << (2U * b))) != 0U) transport.OnWindowsReportedEdge(mask::hid::HidDeviceRole::Mouse, b, true);
+        if ((flags & (2U << (2U * b))) != 0U) transport.OnWindowsReportedEdge(mask::hid::HidDeviceRole::Mouse, b, false);
+    }
 }
 
 /// Registers the sink window for keyboard and mouse Raw Input unless a live window in this process (normally
@@ -953,6 +1033,7 @@ LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 }
 
 DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
+    (void)SetThreadDescription(GetCurrentThread(), L"Mask raw input");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     MSG msg{};
@@ -1017,7 +1098,11 @@ void ProcessRawInputData(const RAWINPUT& raw) noexcept {
         return; // movement only (the bulk of mouse traffic): nothing to do
     }
     RawDeviceEntry dev{};
-    if (!LookupRawDevice(raw.header.hDevice, dev) || IsVirtualRawDevice(dev)) {
+    if (!LookupRawDevice(raw.header.hDevice, dev)) {
+        return;
+    }
+    if (IsVirtualRawDevice(dev)) {
+        if (dev.softwareEnumerated || dev.pathNamesHidMaestro) ReportOwnDeviceEdges(raw);
         return;
     }
 
