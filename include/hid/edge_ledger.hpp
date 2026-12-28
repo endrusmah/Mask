@@ -14,7 +14,9 @@ class EdgeLedger {
 public:
     static constexpr uint32_t kCapacity = 256U;
 
-    void Reset(bool ignoreRepeats) noexcept;
+    // `repeatFloorTsc`: Windows starts repeating a held key no sooner than this after its press. 0 for a
+    // device whose controls never repeat.
+    void Reset(uint64_t repeatFloorTsc) noexcept;
 
     // Writer side. `seq` is the frame that carries the edge (even, wraps past 0 to 2).
     void OnSent(uint8_t code, bool down, uint32_t seq, uint64_t nowTsc) noexcept;
@@ -22,9 +24,12 @@ public:
     // Windows side. Returns false for an edge nothing was waiting for (such as a typematic repeat).
     bool OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept;
 
-    // When Windows last reported this control going down (or up); 0 while such an edge is on its way,
-    // 1 if none was ever reported.
-    [[nodiscard]] uint64_t ArrivedTsc(uint8_t code, bool down) noexcept;
+    struct Arrival {
+        uint64_t tsc{0};      // last report of this change; 0 while one is on its way, 1 if never reported
+        uint64_t usualTsc{0}; // how long a report normally takes
+        uint64_t lateTsc{0};  // longer than this is out of the ordinary; 0 until anything was measured
+    };
+    [[nodiscard]] Arrival ArrivalOf(uint8_t code, bool down) noexcept;
     // Edges still unconfirmed after `maxAgeTsc` are counted as lost, or forgotten if Windows has never
     // reported anything from this device (then nothing is listening, which says nothing about loss).
     void Expire(uint64_t nowTsc, uint64_t maxAgeTsc) noexcept;
@@ -65,9 +70,12 @@ private:
     void LoseLocked(Entry& e, bool mayStillArrive) noexcept;
     void GiveUpLocked(Entry& e) noexcept;
     void TrimLocked() noexcept;
+    void MeasureLocked(uint64_t delayTsc) noexcept;
 
     alignas(64) std::atomic_flag guard_ = ATOMIC_FLAG_INIT;
-    bool     ignoreRepeats_{false};
+    uint64_t repeatFloorTsc_{0};
+    uint64_t usualTsc_{0};  // running mean of the report delay, and of its deviation
+    uint64_t spreadTsc_{0};
     bool     deaf_{false}; // gave up on an edge and has heard nothing since
     uint32_t head_{0};
     uint32_t tail_{0};

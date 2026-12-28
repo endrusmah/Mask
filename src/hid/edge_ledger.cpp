@@ -2,14 +2,16 @@
 
 #include "hid/edge_ledger.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <new>
 
 namespace mask::hid {
 
-void EdgeLedger::Reset(bool ignoreRepeats) noexcept {
+void EdgeLedger::Reset(uint64_t repeatFloorTsc) noexcept {
     const Guard g(guard_);
-    ignoreRepeats_ = ignoreRepeats;
+    repeatFloorTsc_ = repeatFloorTsc;
+    usualTsc_ = spreadTsc_ = 0ULL;
     deaf_ = false;
     head_ = tail_ = 0U;
     ring_.fill(Entry{});
@@ -46,6 +48,20 @@ void EdgeLedger::TrimLocked() noexcept {
     while (head_ != tail_ && !ring_[head_ % kCapacity].open) ++head_;
 }
 
+void EdgeLedger::MeasureLocked(uint64_t delayTsc) noexcept {
+    const uint64_t d = (std::max<uint64_t>)(delayTsc, 1ULL);
+    if (usualTsc_ == 0ULL) {
+        usualTsc_ = d;
+        spreadTsc_ = d / 2U;
+        return;
+    }
+    // One stall must not teach that stalls are normal.
+    const uint64_t sample = (std::min)(d, 2U * (usualTsc_ + 4U * spreadTsc_) + 1U);
+    const uint64_t off = sample > usualTsc_ ? sample - usualTsc_ : usualTsc_ - sample;
+    spreadTsc_ = spreadTsc_ - spreadTsc_ / 4U + off / 4U;
+    usualTsc_ = usualTsc_ - usualTsc_ / 8U + sample / 8U;
+}
+
 void EdgeLedger::OnSent(uint8_t code, bool down, uint32_t seq, uint64_t nowTsc) noexcept {
     const Guard g(guard_);
     if (tail_ - head_ == kCapacity) {
@@ -64,7 +80,12 @@ bool EdgeLedger::OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept {
     heard_.store(true, std::memory_order_release);
     quietSinceTsc_.store(nowTsc, std::memory_order_relaxed);
     deaf_ = false;
-    if (ignoreRepeats_ && down && osDown_[code]) return false; // typematic repeat, not another press
+    if (repeatFloorTsc_ != 0ULL && down && osDown_[code] &&
+        nowTsc - arrivedTsc_[code * 2U + 1U] >= repeatFloorTsc_) {
+        return false; // typematic repeat, not another press
+    }
+    // Sooner than a repeat can come, this is a new press whose release was never reported. Taking it for
+    // a repeat would leave every later edge matched one tap late.
     osDown_[code] = down;
     arrivedTsc_[code * 2U + (down ? 1U : 0U)] = nowTsc;
 
@@ -77,6 +98,7 @@ bool EdgeLedger::OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept {
             Entry& old = ring_[j % kCapacity];
             if (old.open && old.seq != hit.seq) LoseLocked(old, false);
         }
+        MeasureLocked(nowTsc - hit.tsc);
         CloseLocked(hit);
         confirmed_.fetch_add(1ULL, std::memory_order_relaxed);
         TrimLocked();
@@ -90,13 +112,14 @@ bool EdgeLedger::OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept {
     return true;
 }
 
-uint64_t EdgeLedger::ArrivedTsc(uint8_t code, bool down) noexcept {
+EdgeLedger::Arrival EdgeLedger::ArrivalOf(uint8_t code, bool down) noexcept {
     const Guard g(guard_);
+    Arrival out{arrivedTsc_[code * 2U + (down ? 1U : 0U)], usualTsc_, usualTsc_ + 4U * spreadTsc_};
     for (uint32_t i = head_; i != tail_; ++i) {
         const Entry& e = ring_[i % kCapacity];
-        if (e.open && e.code == code && e.down == down) return 0ULL;
+        if (e.open && e.code == code && e.down == down) out.tsc = 0ULL;
     }
-    return arrivedTsc_[code * 2U + (down ? 1U : 0U)];
+    return out;
 }
 
 void EdgeLedger::Expire(uint64_t nowTsc, uint64_t maxAgeTsc) noexcept {
@@ -123,7 +146,7 @@ bool EdgeLedger::RunEdgeLedgerSelfTest() noexcept {
     const auto is = [&](uint64_t confirmed, uint64_t lost, uint32_t open) {
         return l.Confirmed() == confirmed && l.Lost() == lost && l.Outstanding() == open;
     };
-    l.Reset(true);
+    l.Reset(5);
     // Nobody listening: old edges are forgotten, not called lost.
     l.OnSent(3, true, 2, 1);
     l.Expire(100, 20);
@@ -132,7 +155,7 @@ bool EdgeLedger::RunEdgeLedgerSelfTest() noexcept {
     l.OnSent(4, true, 2, 10);
     l.OnSent(4, false, 4, 11);
     l.OnSent(4, true, 6, 12);
-    if (!l.OnObserved(4, true, 20) || l.OnObserved(4, true, 21) || l.OnObserved(4, true, 22) || !is(1, 0, 2)) return false;
+    if (!l.OnObserved(4, true, 15) || l.OnObserved(4, true, 20) || l.OnObserved(4, true, 22) || !is(1, 0, 2)) return false;
     if (!l.OnObserved(4, false, 23) || !l.OnObserved(4, true, 24) || !is(3, 0, 0)) return false;
     // A later frame arriving proves the older one was dropped.
     l.OnSent(5, true, 8, 30);
@@ -151,7 +174,14 @@ bool EdgeLedger::RunEdgeLedgerSelfTest() noexcept {
     if (l.OnObserved(9, false, 91) || !is(7, 1, 0)) return false; // nobody sent this
     // Overfilling drops the oldest into "lost", never out of the count.
     for (uint32_t i = 0; i < kCapacity + 4U; ++i) l.OnSent(1, (i & 1U) == 0U, 100U + 2U * i, 100U);
-    return is(7, 5, kCapacity) && l.Confirmable() == 7U + 1U + kCapacity + 4U;
+    if (!is(7, 5, kCapacity) || l.Confirmable() != 7U + 1U + kCapacity + 4U) return false;
+    // A release report goes missing: the next press is a press, not a repeat, and nothing stays shifted.
+    l.Reset(5);
+    l.OnSent(4, true, 2, 10);
+    l.OnSent(4, false, 4, 11);
+    l.OnSent(4, true, 6, 12);
+    return l.OnObserved(4, true, 13) && l.OnObserved(4, true, 15) && l.Outstanding() == 0U && l.Lost() == 6U &&
+        l.ArrivalOf(4, true).tsc == 15U;
 }
 
 } // namespace mask::hid

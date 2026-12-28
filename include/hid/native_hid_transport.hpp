@@ -388,9 +388,13 @@ public:
     void QueryTelemetry(NativeHidTelemetry& out) const noexcept;
 
     // Lock-free; callable from any thread.
-    // When this control last changed as Windows saw it: 0 while the change is still on its way, 1 if it
-    // has arrived as far as Mask can tell but the time is unknown. `code` as in OnWindowsReportedEdge.
-    [[nodiscard]] uint64_t ArrivedTsc(HidDeviceRole role, uint8_t code, bool down) noexcept;
+    // When this control last changed as Windows saw it: tsc is 0 while the change is still on its way, 1 if
+    // it has arrived as far as Mask can tell but the time is unknown. `code` as in OnWindowsReportedEdge.
+    struct EdgeArrival {
+        EdgeLedger::Arrival report{};
+        bool taken{false}; // the driver has the change
+    };
+    [[nodiscard]] EdgeArrival ArrivalOf(HidDeviceRole role, uint8_t code, bool down) noexcept;
     [[nodiscard]] mask::core::DeliveryStats QueryDeliveryStats() noexcept;
     void CountLost(HidDeviceRole role, uint32_t edges) noexcept;
     void CountRejected(HidDeviceRole role) noexcept;

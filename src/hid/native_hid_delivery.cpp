@@ -22,6 +22,7 @@ constexpr uint32_t kTokenBurst        = 32U;
 constexpr uint64_t kNoAckSpacingUs    = 1'000ULL;
 constexpr uint64_t kReleaseWaitUs     = 2'000ULL;
 constexpr uint64_t kSpinBeforeParkUs  = 150ULL;
+constexpr uint64_t kRepeatFloorUs     = 200'000ULL; // Windows waits at least 250 ms before repeating a key
 constexpr LONGLONG kParkSlice100Ns    = 5'000LL; // 500 us
 
 // HID usages the Windows keyboard driver reports as one ordinary make and one ordinary break.
@@ -42,7 +43,8 @@ void NativeHidTransport::OpenSlotCountersLocked(SlotChannel& slot, size_t roleId
     slot.firstEdgeTsc = 0ULL;
     slot.lastWriteTsc = 0ULL;
     slot.unacceptedEdges.store(0U, std::memory_order_relaxed);
-    slot.ledger.Reset(roleIdx == static_cast<size_t>(HidDeviceRole::Keyboard));
+    slot.ledger.Reset(roleIdx == static_cast<size_t>(HidDeviceRole::Keyboard)
+        ? kRepeatFloorUs * tscTicksPerUs_.load(std::memory_order_relaxed) : 0ULL);
 }
 
 NativeHidTransport::EdgeSet NativeHidTransport::DiffEdges(
@@ -222,18 +224,18 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
     return SubmitResult::Written;
 }
 
-uint64_t NativeHidTransport::ArrivedTsc(HidDeviceRole role, uint8_t code, bool down) noexcept {
+NativeHidTransport::EdgeArrival NativeHidTransport::ArrivalOf(HidDeviceRole role, uint8_t code, bool down) noexcept {
     SlotChannel& slot = slots_[static_cast<size_t>(role)];
-    if (!TryAcquireSpinBounded(slot.spinGuard, 64U)) return 0ULL;
-    uint64_t out = 1ULL;
+    if (!TryAcquireSpinBounded(slot.spinGuard, 64U)) return {};
+    EdgeArrival out{{1ULL, 0ULL, 0ULL}, true};
     if (slot.attached.load(std::memory_order_acquire) && (!slot.isLoopback || slot.paceLikeLive)) {
         const bool acked = slot.ackView != nullptr &&
             (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;
         const uint64_t quiet = silentAfterUs_ * tscTicksPerUs_.load(std::memory_order_relaxed);
         if (acked && !PreviousDelivered(slot)) {
-            out = 0ULL;
+            out = {};
         } else if (slot.ledger.Heard() && !slot.ledger.Silent(__rdtsc(), quiet)) {
-            out = slot.ledger.ArrivedTsc(code, down);
+            out.report = slot.ledger.ArrivalOf(code, down);
         }
     }
     ReleaseSpin(slot.spinGuard);

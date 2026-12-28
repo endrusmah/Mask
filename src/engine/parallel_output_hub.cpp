@@ -149,7 +149,10 @@ namespace {
 
 constexpr uint64_t kStallGiveUpGamepadUs = 100'000ULL; // no game reading the pad is normal
 constexpr uint64_t kStallGiveUpExitUs    = 100'000ULL;
-constexpr uint64_t kSettleLimitUs        = 250'000ULL;
+constexpr uint64_t kSettleLimitUs        = 250'000ULL;  // a driver that does not take the change
+constexpr uint64_t kOverdueLimitUs       = 20'000ULL;   // a report that should have come by now
+constexpr uint64_t kReportMarginUs       = 2'000ULL;    // ordinary unevenness of reports
+constexpr uint64_t kCatchUpUs            = 200ULL;
 constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
 
 // Every control an item can hold down: mouse buttons, HID key usages + modifiers, or pad buttons.
@@ -197,7 +200,9 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
             const bool press = ((now[w] >> bit) & 1ULL) != 0ULL;
             uint64_t need = press ? minGap : minHold;
             if (!press && item.enqueueTsc > lane.changeEnqTsc[c]) {
-                need = (std::max)(need, item.enqueueTsc - lane.changeEnqTsc[c]);
+                // Give back a little of an earlier delay per hold, or each one would slow the rule for good.
+                const uint64_t asked = item.enqueueTsc - lane.changeEnqTsc[c];
+                need = (std::max)(need, asked - (std::min)(asked / 16U, timingEngine_.MicrosecondsToTsc(kCatchUpUs)));
             }
             if (lane.changeTsc[c] + need > due) {
                 due        = lane.changeTsc[c] + need;
@@ -208,28 +213,46 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
         }
     }
     const uint64_t slack = timingEngine_.MicrosecondsToTsc(kSpacingSlackUs);
-    // The target's clock starts when the change arrives, not when it was sent.
+    // The target's clock starts when the change arrives, not when it was sent. This change will take about
+    // as long to get there, so only a change that is later than usual moves the next one.
     bool settling = due > base + slack && !item.IsGamepad();
-    bool waited = false;
+    const uint64_t need = due - base;
+    const uint64_t margin = timingEngine_.MicrosecondsToTsc(kReportMarginUs);
+    const uint64_t overdue = timingEngine_.MicrosecondsToTsc(kOverdueLimitUs);
+    uint64_t takenBy = base;
     const uint64_t settleBy = mask::timing::TimingEngine::ReadTsc() + timingEngine_.MicrosecondsToTsc(kSettleLimitUs);
     for (;;) {
         const uint64_t t = mask::timing::TimingEngine::ReadTsc();
         if (settling) {
-            const uint64_t at = NativeHidTransport::Instance().ArrivedTsc(
+            const auto a = NativeHidTransport::Instance().ArrivalOf(
                 static_cast<HidDeviceRole>(item.kind), dueCode, dueWasDown);
-            if (at != 0ULL || t >= settleBy) {
+            const uint64_t late = a.report.lateTsc == 0ULL ? overdue
+                : (std::max)(a.report.lateTsc, a.report.usualTsc + margin);
+            if (!a.taken) {
+                takenBy = t;
+                settling = t < settleBy;
+            } else if (a.report.tsc > 1ULL) {
                 settling = false;
-                const uint64_t arrived = (at > 1ULL) ? at : (waited ? t : base);
-                if (arrived > base) due += arrived - base;
+                if (a.report.tsc > base + late) due = (std::max)(due, a.report.tsc - a.report.usualTsc + need);
+            } else {
+                if (takenBy > base) due = (std::max)(due, takenBy + need);
+                // Nothing reports here, or the report is not late yet, or it is so late it must be lost.
+                const uint64_t waited = t - takenBy;
+                if (a.report.tsc == 1ULL || (t + slack >= due && (waited < late || waited > late + overdue))) settling = false;
             }
-            waited = true;
         }
         if (!settling && t + slack >= due) return true;
         if (lane.discardBefore.load(std::memory_order_acquire) > index) return false;
         if (!running_.load(std::memory_order_acquire)) return true;
-        const uint64_t leftNs = due > t ? timingEngine_.TscToNanoseconds(due - t) : 0ULL;
+        // Sleep in slices to notice a stop. The timer alone may be half a millisecond late, so the last
+        // stretch is timed exactly.
+        const uint64_t left = due > t ? due - t : 0ULL;
+        if (left != 0ULL && left < timingEngine_.MicrosecondsToTsc(1'000ULL)) {
+            (void)timingEngine_.WaitUntilTscOrCancel(due, lane.waitTimer, nullptr, nullptr, 0U);
+            continue;
+        }
         LARGE_INTEGER wake{};
-        wake.QuadPart = -static_cast<LONGLONG>((std::clamp<uint64_t>)(leftNs, 100'000ULL, 1'000'000ULL) / 100ULL);
+        wake.QuadPart = left != 0ULL ? -5'000LL : -1'000LL;
         if (lane.waitTimer != nullptr && SetWaitableTimer(lane.waitTimer, &wake, 0, nullptr, nullptr, FALSE)) {
             (void)WaitForSingleObject(lane.waitTimer, 20U);
         } else {

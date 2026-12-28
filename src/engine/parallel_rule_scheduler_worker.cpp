@@ -142,6 +142,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
     const uint32_t ruleEnd   = rule.firstActionIdx + rule.actionCount;
 
     const uint64_t runawayClampTsc = timingEngine_.NanosecondsToTsc(50'000'000ULL);
+    const uint64_t catchUpTsc = timingEngine_.NanosecondsToTsc(200'000ULL);
     uint64_t nextTargetTsc = launchTsc;
     auto advancePhaseLocked = [&](uint64_t stepTsc) noexcept -> bool {
         if (slot.stopRequested.load(std::memory_order_acquire) ||
@@ -156,7 +157,10 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
             nextTargetTsc = nowTsc;
         }
         nextTargetTsc += stepTsc;
-        return WaitPhaseLocked(slot, nextTargetTsc, myCancelGen);
+        // Make up for lost time a little per step. Taking it all back at once would turn the next presses
+        // into ones far too short for the target to notice.
+        const uint64_t shortest = nowTsc + stepTsc - (std::min)(stepTsc / 16ULL, catchUpTsc);
+        return WaitPhaseLocked(slot, (std::max)(nextTargetTsc, shortest), myCancelGen);
     };
 
     if (rule.exclusiveMouseLock) {

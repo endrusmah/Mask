@@ -3,6 +3,9 @@
 
 #include "engine/registration_rig.hpp"
 
+#include "engine/parallel_rule_scheduler.hpp"
+#include "engine/rule_compiler.hpp"
+
 #include "parallel_output_internal.hpp"
 
 #include <timeapi.h>
@@ -27,7 +30,7 @@ struct RigConfig {
     bool     ack{true};
     bool     confirm{true};
     bool     oldPolicy{false};
-    bool     typematic{false};      // Windows repeats every make it reports
+    bool     typematic{false};      // Windows repeats the last key pressed after 250 ms, then every 33 ms
     uint32_t driverUs{2};           // per frame
     uint32_t readerUs{2};           // per queue entry
     uint32_t stallAtFrame{0};       // the driver sleeps before this frame (1-based)
@@ -37,6 +40,8 @@ struct RigConfig {
     uint32_t lostAfterMs{1'000};    // as in the app; shortened where a test waits for it
     uint32_t giveUpMs{2'000};
     uint32_t silentAfterMs{250};
+    uint32_t reportDelayUs{0};      // Mask hears about an edge this long after the target received it
+    uint32_t skipReport{0};         // this report (1-based) never reaches Mask, though the target got the edge
 };
 
 void BusyWaitUs(uint32_t us) noexcept {
@@ -79,6 +84,7 @@ public:
         start_ = Clock::now();
         driver_ = std::thread([this] { DriverMain(); });
         reader_ = std::thread([this] { ReaderMain(); });
+        if (DelaysReports()) reporter_ = std::thread([this] { ReporterMain(); });
         return true;
     }
 
@@ -88,6 +94,7 @@ public:
         stop_.store(true);
         if (driver_.joinable()) driver_.join();
         if (reader_.joinable()) reader_.join();
+        if (reporter_.joinable()) reporter_.join();
         ParallelOutputHub::s_activeHub_.store(previousHub_);
         NativeHidTransport::Instance().legacyOverwrite_ = false;
         NativeHidTransport::Instance().edgeLostAfterUs_ = 1'000'000ULL;
@@ -127,7 +134,9 @@ public:
     }
 
     [[nodiscard]] std::vector<RigEdge> Received() { const std::lock_guard lock(queueLock_); return received_; }
+    [[nodiscard]] double NowMs() const { return std::chrono::duration<double, std::milli>(Clock::now() - start_).count(); }
     [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
+    [[nodiscard]] uint32_t Repeats() const noexcept { return repeats_.load(); }
     [[nodiscard]] uint32_t Seen() const noexcept { return seen_.load(); }
 
     [[nodiscard]] mask::core::LaneDelivery Lane() const {
@@ -213,6 +222,8 @@ private:
     void ReaderMain() {
         (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         uint32_t entry = 0;
+        RigEdge held{};
+        Clock::time_point repeatAt{};
         auto& transport = NativeHidTransport::Instance();
         while (!stop_.load(std::memory_order_acquire)) {
             RigEdge e{};
@@ -228,6 +239,11 @@ private:
                 }
             }
             if (!readerBusy_) {
+                if (cfg_.typematic && held.down && Clock::now() >= repeatAt) {
+                    transport.OnWindowsReportedEdge(HidDeviceRole::Keyboard, held.code, true);
+                    repeatAt = Clock::now() + std::chrono::milliseconds(33);
+                    repeats_.fetch_add(1U);
+                }
                 BusyWaitUs(1);
                 continue;
             }
@@ -237,15 +253,49 @@ private:
                 droppedByReader_.fetch_add(1);
                 continue;
             }
+            if (e.down || e.code == held.code) {
+                held = e;
+                repeatAt = Clock::now() + std::chrono::milliseconds(250);
+            }
             e.atMs = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
             {
                 const std::lock_guard lock(queueLock_);
                 received_.push_back(e);
             }
-            if (cfg_.confirm) {
+            if (cfg_.confirm && DelaysReports()) {
+                const std::lock_guard lock(queueLock_);
+                reports_.push_back({e, Clock::now()});
+            } else if (cfg_.confirm) {
                 const auto role = cfg_.keyboard ? HidDeviceRole::Keyboard : HidDeviceRole::Mouse;
-                for (int n = (cfg_.typematic && e.down) ? 3 : 1; n > 0; --n) transport.OnWindowsReportedEdge(role, e.code, e.down);
+                transport.OnWindowsReportedEdge(role, e.code, e.down);
             }
+        }
+    }
+
+    [[nodiscard]] bool DelaysReports() const noexcept {
+        return cfg_.reportDelayUs != 0U || cfg_.skipReport != 0U;
+    }
+
+    // Mask's own Raw Input listener, running behind the target.
+    void ReporterMain() {
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        size_t next = 0;
+        while (!stop_.load(std::memory_order_acquire)) {
+            std::pair<RigEdge, Clock::time_point> r{};
+            {
+                const std::lock_guard lock(queueLock_);
+                if (next < reports_.size()) r = reports_[next];
+            }
+            if (r.second == Clock::time_point{}) {
+                BusyWaitUs(2);
+                continue;
+            }
+            ++next;
+            const auto due = r.second + std::chrono::microseconds(cfg_.reportDelayUs);
+            while (Clock::now() < due && !stop_.load()) _mm_pause();
+            if (next == cfg_.skipReport) continue;
+            NativeHidTransport::Instance().OnWindowsReportedEdge(
+                cfg_.keyboard ? HidDeviceRole::Keyboard : HidDeviceRole::Mouse, r.first.code, r.first.down);
         }
     }
 
@@ -256,8 +306,11 @@ private:
     Clock::time_point start_{};
     std::thread driver_{};
     std::thread reader_{};
+    std::thread reporter_{};
+    std::vector<std::pair<RigEdge, Clock::time_point>> reports_{};
     std::atomic<bool> stop_{false};
     std::atomic<uint32_t> seen_{0};
+    std::atomic<uint32_t> repeats_{0};
     std::atomic<uint64_t> droppedByReader_{0};
     std::mutex queueLock_{};
     std::vector<RigEdge> queue_{};
@@ -468,6 +521,122 @@ namespace {
         ? true : Fail("long outage", false);
 }
 
+// E toggles an endless loop of one timed key press, as the graph compiler emits it ("hold for" has no
+// pause between a release and the next press). Runs through the real scheduler, hub and transport.
+class ToggleFlow {
+public:
+    ToggleFlow(RegistrationRig& rig, double downMs, double upMs) : rig_(rig) {
+        using namespace mask::rules;
+        RuleProfile prof{};
+        prof.EnsureBaseLayer();
+        RuleChain rc{};
+        rc.enabled = true;
+        rc.trigger.vkCode = 'E';
+        rc.trigger.mode = TriggerMode::Toggle;
+        ActionNode begin{};
+        begin.kind = ActionNodeKind::LoopStart;
+        begin.loopStart.count = 0U;
+        ActionNode tap{};
+        tap.kind = ActionNodeKind::KeyAction;
+        tap.keyAction.mode = KeyActionMode::Tap;
+        tap.keyAction.vkCode = 'F';
+        tap.keyAction.downMs = downMs;
+        tap.keyAction.upMs = upMs;
+        ActionNode end{};
+        end.kind = ActionNodeKind::LoopEnd;
+        rc.actions = {begin, tap, end};
+        prof.rules.push_back(rc);
+        sched_ = std::make_unique<mask::runtime::ParallelRuleScheduler>(*rig.state, SharedTiming(), *rig.hub);
+        sched_->Start();
+        sched_->SetCompiledSnapshot(mask::runtime::RuleCompiler::Compile(prof));
+    }
+    ~ToggleFlow() { sched_->Shutdown(); }
+    ToggleFlow(const ToggleFlow&) = delete;
+    ToggleFlow& operator=(const ToggleFlow&) = delete;
+
+    void Toggle() {
+        for (const bool down : {true, false}) {
+            const uint64_t t = mask::timing::TimingEngine::ReadTsc();
+            rig_.state->physicalKeyState['E'].store(down ? 1U : 0U, std::memory_order_release);
+            (void)rig_.state->inputEventQueue.try_push(mask::core::InputTriggerEvent{t, 'E', down, {}});
+            sched_->CoordinatorTick(t);
+        }
+    }
+
+    // Starts the flow, waits for `edges` edges to arrive, stops it, and returns their times since the start.
+    [[nodiscard]] std::vector<RigEdge> Run(size_t edges, uint32_t timeoutMs) {
+        const size_t before = rig_.Received().size();
+        const double t0 = rig_.NowMs();
+        Toggle();
+        while (rig_.Received().size() < before + edges && rig_.NowMs() - t0 < timeoutMs) Sleep(1U);
+        Toggle();
+        (void)rig_.Drain(1000U);
+        const auto all = rig_.Received();
+        std::vector<RigEdge> out(all.begin() + static_cast<ptrdiff_t>(before), all.end());
+        for (auto& e : out) e.atMs -= t0;
+        return out;
+    }
+
+private:
+    RegistrationRig& rig_;
+    std::unique_ptr<mask::runtime::ParallelRuleScheduler> sched_{};
+};
+
+// A repeating key keeps its rate and its hold from the first press, on the first start and on a restart,
+// however long Windows' reports take, and one missing report costs at most a moment.
+[[nodiscard]] bool RateFromFirstPress(double downMs, double upMs, uint32_t reportDelayUs, uint32_t skipReport) {
+    double period = 0.0;
+    double shortest = 0.0;
+    double total = 0.0;
+    size_t edges = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) { // a busy PC can delay the test itself
+        RigConfig cfg{};
+        cfg.keyboard = true;
+        cfg.reportDelayUs = reportDelayUs;
+        cfg.skipReport = skipReport;
+        RegistrationRig rig(cfg);
+        if (!rig.Start()) return Fail("rate: start", true);
+        ToggleFlow flow(rig, downMs, upMs);
+        bool good = true;
+        for (int start = 0; start < 2 && good; ++start) {
+            const auto e = flow.Run(41U, 400U);
+            edges = e.size();
+            good = edges >= 41U;
+            if (!good) break;
+            std::vector<double> periods;
+            std::vector<double> holds;
+            for (size_t i = 0; i < 20U; ++i) periods.push_back(e[2U * i + 2U].atMs - e[2U * i].atMs);
+            for (size_t i = 0; i < 20U; ++i) holds.push_back(e[2U * i + 1U].atMs - e[2U * i].atMs);
+            std::nth_element(periods.begin(), periods.begin() + 10, periods.end());
+            std::nth_element(holds.begin(), holds.begin() + 2, holds.end());
+            period = periods[10];
+            shortest = holds[2]; // the third shortest: the test's own clock may be interrupted
+            total = e[40].atMs - e[0].atMs;
+            const double want = downMs + upMs;
+            good = period < want * 1.05 && shortest > downMs * 0.85 && total < 20.0 * want * 1.1 + (skipReport != 0U ? 40.0 : 5.0);
+            Sleep(20U);
+        }
+        if (good && rig.LostDelta() == (skipReport != 0U ? 1U : 0U)) return true;
+    }
+    std::printf("    %.0f/%.0f ms, reports after %u us, missing #%u: %zu edges, period %.2f, hold %.2f, 20 presses in %.1f ms\n",
+        downMs, upMs, reportDelayUs, skipReport, edges, period, shortest, total);
+    return Fail("rate from the first press", true);
+}
+
+// Windows repeats a key held for long: the repeats confirm nothing and the release still matches.
+[[nodiscard]] bool LongHoldRepeats() {
+    RigConfig cfg{};
+    cfg.keyboard = true;
+    cfg.typematic = true;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("repeat: start", true);
+    bool ok = rig.hub->SetKeyDown(1U, 1U, rig.Vk(0));
+    Sleep(330U);
+    ok = ok && rig.hub->SetKeyUp(1U, 1U, rig.Vk(0)) && rig.Tap(0) && rig.Drain(1000U);
+    return (ok && rig.Repeats() != 0U && rig.Received().size() == 4U && rig.ConfirmedDelta() == 4U && rig.LostDelta() == 0U)
+        ? true : Fail("repeats of a held key", true);
+}
+
 } // namespace
 
 bool RunRegistrationSelfTest() noexcept {
@@ -507,7 +676,12 @@ bool RunRegistrationSelfTest() noexcept {
                 !StopDuringStall(keyboard) || !SilentDropIsCounted(keyboard) ||
                 !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
         }
-        return SeventhKey() && LongOutage();
+        for (const uint32_t delayUs : {50U, 3'000U, 8'000U}) {
+            if (!RateFromFirstPress(5.0, 0.0, delayUs, 0U) || !RateFromFirstPress(3.0, 2.0, delayUs, 0U)) return false;
+        }
+        // Report 7 is a press, report 8 a release.
+        if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
+        return LongHoldRepeats() && SeventhKey() && LongOutage();
     } catch (...) {
         return false;
     }
