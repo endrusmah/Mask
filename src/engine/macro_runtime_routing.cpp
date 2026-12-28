@@ -1231,7 +1231,8 @@ void MacroRuntime::ProcessStandardRuleTrigger(
                 continue;
             }
             const auto* r = activeSnap_->GetRule(inst.ruleIndex);
-            const bool abortOnRel = inst.triggeredByHold || (r != nullptr && r->releaseToAbort);
+            const bool abortOnRel = inst.triggeredByHold || (r != nullptr && r->releaseToAbort &&
+                                                             r->triggerMode != mask::rules::TriggerMode::Toggle);
             if (abortOnRel) {
                 StopAndReleaseChainInstance(idx);
                 stoppedAny = true;

@@ -215,6 +215,9 @@ flowchart LR
    - Holds are kept when the device stalls: a release waits until the press has been down, as Windows
      saw it, for as long as the rule asked. Only a report later than usual moves the release, so an
     ordinary report delay does not slow a repeating key. Frame-safe mode adds a minimum hold and gap.
+   - A toggled flow ends at the next press of its trigger; "stop when released" does not apply to it. A
+     flow stopped half way lets go of keys its "press" steps left down; one that finishes keeps them.
+   - An endless loop pass that only checked something naps 500 us, so it cannot take a whole core.
    - `InputPipeline` stamps virtual-echo tokens so synthetic outputs are never re-consumed as
      physical user input.
 

@@ -425,6 +425,41 @@ bool FlowEmitter::RangeWaits(size_t from, size_t to) const noexcept {
     return false;
 }
 
+// True when a pass may send output every time. A pass that only checks something, or holds and lets go of
+// a key depending on a check, changes nothing most of the time and the engine paces it.
+bool FlowEmitter::RangeFloods(size_t from, size_t to) const noexcept {
+    uint16_t pressed = 0U;
+    uint16_t released = 0U;
+    for (size_t i = from; i < to && i < actions.size(); ++i) {
+        const ActionNode& a = actions[i];
+        switch (a.kind) {
+        case ActionNodeKind::IfCheck:
+        case ActionNodeKind::ElseBranch:
+        case ActionNodeKind::EndIf:
+            pressed = released = 0U;
+            break;
+        case ActionNodeKind::LoopStart:
+        case ActionNodeKind::LoopEnd:
+        case ActionNodeKind::SetVar:
+        case ActionNodeKind::LayerAction:
+            break;
+        case ActionNodeKind::KeyAction:
+            if (a.keyAction.mode == KeyActionMode::DownOnly) {
+                pressed = a.keyAction.vkCode;
+            } else if (a.keyAction.mode == KeyActionMode::UpOnly) {
+                released = a.keyAction.vkCode;
+            } else {
+                return true;
+            }
+            if (pressed != 0U && pressed == released) return true;
+            break;
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
 void FlowEmitter::EmitBranches(NodeId owner, ConditionNode cond, uint8_t truePort, uint8_t falsePort,
                                const std::vector<NodeId>& stop) {
     const auto& tl = index_.Outs(owner, truePort);
@@ -498,7 +533,7 @@ void FlowEmitter::EmitLoop(const GraphNode& n, LoopStartData data, const std::ve
     ++loopDepth;
     Continue(n.id, port::kLoopBody, inner);
     --loopDepth;
-    if (unbounded && !RangeWaits(bodyStart, actions.size())) {
+    if (unbounded && RangeFloods(bodyStart, actions.size()) && !RangeWaits(bodyStart, actions.size())) {
         Diag(DiagSeverity::Warning, n.id, kInvalidLink, L"This loop never waits; it will run as fast as possible");
     }
     Push(Kind(ActionNodeKind::LoopEnd), kInvalidNode);

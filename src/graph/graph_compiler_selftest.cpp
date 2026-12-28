@@ -301,12 +301,47 @@ bool TestFanOutAndToggleFlow() {
     return true;
 }
 
+// A toggle with a tapping loop and, side by side, a loop that only checks a color and holds or lets go of
+// a key: two chains, and no "never waits" warning, because the engine paces a pass that changes nothing.
+bool TestToggleWithWatcher() {
+    Builder b;
+    const NodeId t = b.Add(NodeKind::KeyTrigger);
+    b.Set(t, p::KeyTrigger::Mode, static_cast<double>(TriggerModeOpt::Toggle));
+    const NodeId l1 = b.Add(NodeKind::LoopCount);
+    b.Set(l1, p::LoopCount::Infinite, 1);
+    const NodeId tap = b.Add(NodeKind::Keystroke);
+    const NodeId l2 = b.Add(NodeKind::LoopCount, 200.0f);
+    b.Set(l2, p::LoopCount::Infinite, 1);
+    const NodeId check = b.Add(NodeKind::IfElse, 200.0f);
+    b.Set(check, p::IfElse::Check, static_cast<double>(IfCheckOpt::ColorMatches));
+    const NodeId down = b.Add(NodeKind::Keystroke, 200.0f);
+    b.Set(down, p::Keystroke::Mode, static_cast<double>(KeyModeOpt::Press));
+    const NodeId up = b.Add(NodeKind::Keystroke, 300.0f);
+    b.Set(up, p::Keystroke::Mode, static_cast<double>(KeyModeOpt::Release));
+    b.Link(t, 0, l1);
+    b.Link(l1, 0, tap);
+    b.Link(t, 0, l2).flow = FlowMode::Parallel;
+    b.Link(l2, 0, check);
+    b.Link(check, 0, down);
+    b.Link(check, 1, up);
+    const GraphCompileResult r = CompileGraph(b.g, "b");
+    GC_CHECK(r.ok && r.profile.rules.size() == 2U);
+    GC_CHECK(Kinds(r.profile.rules[1], {AK::LoopStart, AK::IfCheck, AK::KeyAction, AK::ElseBranch, AK::KeyAction, AK::EndIf, AK::LoopEnd}));
+    GC_CHECK(!HasDiag(r, DiagSeverity::Warning, l2));
+    // Pressing and letting go on every pass does flood, and still warns.
+    b.g.links.back().fromNode = down;
+    b.g.links.back().fromPort = 0;
+    GC_CHECK(HasDiag(CompileGraph(b.g, "b"), DiagSeverity::Warning, l2));
+    return true;
+}
+
 } // namespace
 
 bool RunGraphCompilerSelfTest() noexcept {
     try {
         return TestAutoclicker() && TestColorTrigger() && TestRemapIntercept() && TestLoopsAndBranches() &&
-               TestLinkSettingsAndBypass() && TestCycleUntrustedAndDiagnostics() && TestFanOutAndToggleFlow();
+               TestLinkSettingsAndBypass() && TestCycleUntrustedAndDiagnostics() && TestFanOutAndToggleFlow() &&
+               TestToggleWithWatcher();
     } catch (const std::exception&) {
         return false;
     }

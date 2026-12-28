@@ -525,7 +525,9 @@ namespace {
 // pause between a release and the next press). Runs through the real scheduler, hub and transport.
 class ToggleFlow {
 public:
-    ToggleFlow(RegistrationRig& rig, double downMs, double upMs) : rig_(rig) {
+    // `watch` adds a second loop beside it that never waits: G is held while Q is down, else let go.
+    // `stopOnRelease` is the profile's "When released: stop", which must not end a toggled flow.
+    ToggleFlow(RegistrationRig& rig, double downMs, double upMs, bool watch = false, bool stopOnRelease = false) : rig_(rig) {
         using namespace mask::rules;
         RuleProfile prof{};
         prof.EnsureBaseLayer();
@@ -544,8 +546,28 @@ public:
         tap.keyAction.upMs = upMs;
         ActionNode end{};
         end.kind = ActionNodeKind::LoopEnd;
+        rc.settings.releaseToAbort = stopOnRelease;
         rc.actions = {begin, tap, end};
         prof.rules.push_back(rc);
+        if (watch) {
+            ActionNode check{};
+            check.kind = ActionNodeKind::IfCheck;
+            check.ifCheck.condition.kind = ConditionKind::StateCheck;
+            check.ifCheck.condition.stateCheck.kind = StateCheckKind::KeyHeld;
+            check.ifCheck.condition.stateCheck.vkCode = 'Q';
+            ActionNode otherwise{};
+            otherwise.kind = ActionNodeKind::ElseBranch;
+            ActionNode endIf{};
+            endIf.kind = ActionNodeKind::EndIf;
+            ActionNode hold = tap;
+            hold.keyAction.mode = KeyActionMode::DownOnly;
+            hold.keyAction.vkCode = 'G';
+            hold.keyAction.downMs = hold.keyAction.upMs = 0.0;
+            ActionNode let = hold;
+            let.keyAction.mode = KeyActionMode::UpOnly;
+            rc.actions = {begin, check, hold, otherwise, let, endIf, end};
+            prof.rules.push_back(rc);
+        }
         sched_ = std::make_unique<mask::runtime::ParallelRuleScheduler>(*rig.state, SharedTiming(), *rig.hub);
         sched_->Start();
         sched_->SetCompiledSnapshot(mask::runtime::RuleCompiler::Compile(prof));
@@ -577,10 +599,81 @@ public:
         return out;
     }
 
+    [[nodiscard]] size_t Running() const noexcept { return sched_->GetActiveWorkerCount(); }
+
 private:
     RegistrationRig& rig_;
     std::unique_ptr<mask::runtime::ParallelRuleScheduler> sched_{};
 };
+
+[[nodiscard]] uint64_t ProcessCpuUs() noexcept {
+    FILETIME a{}, b{}, kernel{}, user{};
+    (void)GetProcessTimes(GetCurrentProcess(), &a, &b, &kernel, &user);
+    const auto us = [](const FILETIME& f) { return ((static_cast<uint64_t>(f.dwHighDateTime) << 32U) | f.dwLowDateTime) / 10ULL; };
+    return us(kernel) + us(user);
+}
+
+// Two loops on one toggle: F taps at its rate while the other loop only checks something. Letting go of
+// the trigger key changes nothing, and switching the flow off lets go of the key the second loop held.
+[[nodiscard]] bool ToggleBesideWatcher() {
+    constexpr uint8_t kF = 9U;
+    constexpr uint8_t kG = 10U;
+    const char* why = "";
+    for (int attempt = 0; attempt < 3; ++attempt) { // a busy PC can delay the test itself
+        RigConfig cfg{};
+        cfg.keyboard = true;
+        RegistrationRig rig(cfg);
+        if (!rig.Start()) return Fail("watcher: start", true);
+        ToggleFlow flow(rig, 5.0, 0.0, true, true);
+        const auto held = [&rig](uint8_t code) {
+            bool down = false;
+            for (const auto& e : rig.Received()) if (e.code == code) down = e.down;
+            return down;
+        };
+        const auto presses = [&rig](uint8_t code) {
+            const auto all = rig.Received();
+            return std::count_if(all.begin(), all.end(), [code](const RigEdge& e) { return e.code == code && e.down; });
+        };
+        why = "";
+        for (int start = 0; start < 2 && *why == '\0'; ++start) {
+            const auto before = presses(kF);
+            const uint64_t cpu0 = ProcessCpuUs();
+            const double t0 = rig.NowMs();
+            flow.Toggle(); // press and let go
+            Sleep(100U);
+            if (flow.Running() != 2U) { why = "letting go of the trigger ended a toggled flow"; break; }
+            rig.state->physicalKeyState['Q'].store(1U, std::memory_order_release);
+            Sleep(100U);
+            const bool gDown = held(kG);
+            const double ms = rig.NowMs() - t0;
+            const auto taps = presses(kF) - before;
+            const double busy = static_cast<double>(ProcessCpuUs() - cpu0) / 1000.0 / ms;
+            flow.Toggle();
+            Sleep(20U);
+            rig.state->physicalKeyState['Q'].store(0U, std::memory_order_release);
+            (void)rig.Drain(1000U);
+            if (!gDown) why = "the checking loop did not press its key";
+            else if (static_cast<double>(taps) < ms / 5.0 * 0.9) why = "the tapping loop lost its rate";
+            else if (flow.Running() != 0U) why = "switching off did not end both loops";
+            else if (held(kF) || held(kG)) why = "a key stayed down after switching off";
+            // The simulated driver and reader spin on a core each; a third means the check spins too.
+            else if (busy > 2.6) why = "the checking loop uses a whole core";
+            if (*why != '\0') std::printf("    start %d: %lld taps in %.0f ms, %.1f cores\n", start, static_cast<long long>(taps), ms, busy);
+        }
+        // Switched on and off at every point of a tap: nothing may stay down.
+        rig.state->physicalKeyState['Q'].store(1U, std::memory_order_release);
+        for (uint32_t i = 0; i < 24U && *why == '\0'; ++i) {
+            flow.Toggle();
+            BusyWaitUs(400U * i);
+            flow.Toggle();
+            for (int n = 0; n < 50 && flow.Running() != 0U; ++n) Sleep(1U);
+            (void)rig.Drain(1000U);
+            if (held(kF) || held(kG)) why = "a key stayed down after a quick on and off";
+        }
+        if (*why == '\0') return true;
+    }
+    return Fail(why, true);
+}
 
 // A repeating key keeps its rate and its hold from the first press, on the first start and on a restart,
 // however long Windows' reports take, and one missing report costs at most a moment.
@@ -681,7 +774,7 @@ bool RunRegistrationSelfTest() noexcept {
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        return LongHoldRepeats() && SeventhKey() && LongOutage();
+        return ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage();
     } catch (...) {
         return false;
     }

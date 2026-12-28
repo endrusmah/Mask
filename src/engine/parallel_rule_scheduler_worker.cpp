@@ -4,6 +4,8 @@
 
 #include "parallel_rule_scheduler_internal.hpp"
 
+#include <bit>
+
 namespace mask::runtime {
 
 // =====================================================================================
@@ -243,6 +245,42 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         return true;
     };
 
+    // Keys a "press" step left down. They outlive a flow that finishes, but not one that is stopped half
+    // way: its own "release" step will never run.
+    std::array<uint64_t, 4> leftDown{};
+    const auto letGo = [&]() noexcept {
+        if (!isCancelled()) return;
+        for (size_t w = 0; w < leftDown.size(); ++w) {
+            for (uint64_t bits = leftDown[w]; bits != 0ULL; bits &= bits - 1ULL) {
+                const auto vk = static_cast<uint16_t>((w << 6U) | static_cast<size_t>(std::countr_zero(bits)));
+                (void)outputHub_.SetKeyUp(kCoordinatorWorkerId, tier, vk, ruleIdxInt);
+            }
+        }
+    };
+    struct AtExit { // the loop below returns from many places
+        const decltype(letGo)& run;
+        ~AtExit() { run(); }
+    } const atExit{letGo};
+
+    // Counts what a loop pass did that takes time or reaches the device. A pass that did nothing but check
+    // something would spin a core for no gain, so it naps instead.
+    uint64_t work = 0ULL;
+    std::array<uint64_t, kMaxLoopDepth> passStart{};
+    const auto isDown = [&](uint16_t vk) noexcept {
+        return sharedState_.syntheticHeldState[vk & 0xFFU].load(std::memory_order_acquire) != 0U;
+    };
+    const auto napBetweenChecks = [&]() noexcept {
+        LARGE_INTEGER due{};
+        due.QuadPart = -5'000LL; // 500 us: far below a screen frame
+        if (slot.waitTimer != nullptr && slot.wakeEvent != nullptr &&
+            SetWaitableTimer(slot.waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            const HANDLE handles[2]{slot.wakeEvent, slot.waitTimer};
+            (void)WaitForMultipleObjects(2U, handles, FALSE, 20U);
+        } else {
+            (void)SwitchToThread();
+        }
+    };
+
     bool stoppedByFlow = false;
     auto& graphTelemetry = sharedState_.graphTelemetry;
 
@@ -250,6 +288,27 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         const auto& act = snap.actions[pc];
         if (act.telemetrySlot != mask::core::kNoTelemetrySlot) {
             graphTelemetry.Stamp(act.telemetrySlot, mask::timing::TimingEngine::ReadTsc());
+        }
+
+        switch (act.kind) {
+            case mask::rules::ActionNodeKind::IfCheck:
+            case mask::rules::ActionNodeKind::ElseBranch:
+            case mask::rules::ActionNodeKind::EndIf:
+            case mask::rules::ActionNodeKind::LoopStart:
+            case mask::rules::ActionNodeKind::LoopEnd:
+            case mask::rules::ActionNodeKind::SetVar:
+            case mask::rules::ActionNodeKind::LayerAction:
+                break;
+            case mask::rules::ActionNodeKind::KeyAction: {
+                // Pressing what is down already, or letting go of what is up, changes nothing.
+                const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
+                if (mode == mask::rules::KeyActionMode::Tap ||
+                    isDown(act.vkCode) == (mode == mask::rules::KeyActionMode::UpOnly)) ++work;
+                break;
+            }
+            default:
+                ++work;
+                break;
         }
 
         switch (act.kind) {
@@ -296,6 +355,9 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                     }
                 } else if (mode == mask::rules::KeyActionMode::DownOnly) {
                     if (act.vkCode != 0U) {
+                        // Paced like a tap, or a loop of presses and releases would run far ahead of the device.
+                        if (!isDown(act.vkCode) && !waitForBacklog(act.vkCode, mask::hid::kHubPacedBacklog, false)) return;
+                        leftDown[(act.vkCode & 0xFFU) >> 6U] |= 1ULL << (act.vkCode & 63U);
                         if (!press(kCoordinatorWorkerId, act.vkCode)) {
                             return;
                         }
@@ -304,6 +366,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                     if (act.vkCode != 0U) {
                         (void)outputHub_.SetKeyUp(workerId, tier, act.vkCode, ruleIdxInt);
                         (void)outputHub_.SetKeyUp(kCoordinatorWorkerId, tier, act.vkCode, ruleIdxInt);
+                        leftDown[(act.vkCode & 0xFFU) >> 6U] &= ~(1ULL << (act.vkCode & 63U));
                     }
                 }
                 ++pc;
@@ -464,6 +527,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                             break;
                         }
                     }
+                    passStart[loopDepth] = work;
                     auto& frame = loopStack[loopDepth++];
                     frame.loopStartActionIdx  = pc;
                     frame.remainingIterations = act.repeatCount;
@@ -498,6 +562,11 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                     }
                 }
                 if (cont) {
+                    if ((frame.infinite || frame.whileHeld || frame.hasWhileCondition) && passStart[loopDepth - 1U] == work) {
+                        napBetweenChecks();
+                        ++work; // an outer loop has had its rest too
+                    }
+                    passStart[loopDepth - 1U] = work;
                     pc = frame.loopStartActionIdx + 1U;
                 } else {
                     --loopDepth;
@@ -854,7 +923,9 @@ void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
         const uint32_t rIdx = w.assignedRuleIndex.load(std::memory_order_acquire);
         const auto* r = activeSnap_->GetRule(rIdx);
         const bool byHold = w.assignedTriggeredByHold.load(std::memory_order_acquire);
-        const bool abortOnRel = byHold || (r != nullptr && r->releaseToAbort);
+        // A toggled flow ends at the next press, never when the key comes up.
+        const bool abortOnRel = byHold || (r != nullptr && r->releaseToAbort &&
+                                           r->triggerMode != mask::rules::TriggerMode::Toggle);
         if (abortOnRel) {
             CancelWorkerSlot(i);
         }

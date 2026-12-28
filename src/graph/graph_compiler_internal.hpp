@@ -106,6 +106,7 @@ private:
     [[nodiscard]] mask::rules::ConditionNode LinkCondition(const GraphLink& l) const;
     [[nodiscard]] NodeId FindJoin(const std::vector<std::vector<NodeId>>& groups, const std::vector<NodeId>& stop) const;
     [[nodiscard]] bool RangeWaits(size_t from, size_t to) const noexcept;
+    [[nodiscard]] bool RangeFloods(size_t from, size_t to) const noexcept;
     [[nodiscard]] bool OnPath(NodeId id) const noexcept;
     void Diag(DiagSeverity sev, NodeId node, LinkId link, const wchar_t* msg);
     void Fail(NodeId node, LinkId link, const wchar_t* msg);
