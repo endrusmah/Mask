@@ -213,7 +213,8 @@ flowchart LR
      counts the press as rejected. A seventh ordinary key is refused, never swapped in.
    - Stop/panic moves the lane's `discardBefore` mark: queued items are dropped and every wait ends.
    - Holds are kept when the device stalls: a release waits until the press has been down, as Windows
-     saw it, for as long as the rule asked. Frame-safe mode adds a minimum hold and gap.
+     saw it, for as long as the rule asked. Only a report later than usual moves the release, so an
+    ordinary report delay does not slow a repeating key. Frame-safe mode adds a minimum hold and gap.
    - `InputPipeline` stamps virtual-echo tokens so synthetic outputs are never re-consumed as
      physical user input.
 
