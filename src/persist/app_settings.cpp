@@ -370,7 +370,7 @@ void SanitizeSettings(AppSettings& s) noexcept {
     }
     s.frameSafeHoldMs = (std::clamp<uint8_t>)(s.frameSafeHoldMs, 1U, mask::core::kFrameSafeMaxMs);
     s.frameSafeGapMs  = (std::clamp<uint8_t>)(s.frameSafeGapMs, 1U, mask::core::kFrameSafeMaxMs);
-    s.reservedV3 = 0U;
+    s.windowsInput = s.windowsInput == 1U ? 1U : 0U;
 
     // Hotkeys & Safety
     s.pauseHotkeyVk            = static_cast<uint16_t>(s.pauseHotkeyVk & 0xFFU);

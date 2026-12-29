@@ -376,7 +376,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             sharedState_.outputFailureStreak.store(0U, std::memory_order_relaxed);
         }
     } else if (result != SubmitResult::Cancelled && !dryRun && !simOnly && !item.IsSimulated() &&
-               (item.IsMouse() || item.IsKeyboard()) && transport.AreControllersLive()) {
+               (item.IsMouse() || item.IsKeyboard()) && transport.CanReachApps()) {
         const uint32_t prev = sharedState_.outputFailureStreak.load(std::memory_order_relaxed);
         if (prev < 1'000'000U) {
             sharedState_.outputFailureStreak.store(prev + 1U, std::memory_order_relaxed);

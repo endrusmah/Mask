@@ -3,6 +3,7 @@
 #include "core/core_contracts.hpp"
 #include "core/delivery_stats.hpp"
 #include "hid/edge_ledger.hpp"
+#include "hid/windows_input.hpp"
 
 #include <windows.h>
 #include <array>
@@ -356,6 +357,13 @@ public:
         return simulateOnly_.load(std::memory_order_acquire);
     }
 
+    // Experimental: mouse and keyboard go through Windows instead of the virtual devices. Works without
+    // administrator rights. Switching lets go of whatever the other path still holds.
+    void SetWindowsInput(bool on) noexcept;
+    [[nodiscard]] bool WindowsInputOn() const noexcept { return windowsInputOn_.load(std::memory_order_acquire); }
+    // Mouse and keyboard output reaches real apps right now.
+    [[nodiscard]] bool CanReachApps() const noexcept { return AreControllersLive() || WindowsInputOn(); }
+
     void SetAckWaitEnabled(bool enabled) noexcept {
         ackWaitEnabled_.store(enabled, std::memory_order_release);
     }
@@ -552,6 +560,11 @@ private:
     SubmitResult SubmitGamepadLocked(SlotChannel& slot, const NativeGamepadReport& report, bool waitForAck, const SubmitWait& wait) noexcept;
     SubmitResult SubmitNeutralLocked(SlotChannel& slot, size_t roleIdx) noexcept;
 
+    [[nodiscard]] SubmitResult SubmitWindowsInput(mask::core::OutputBatchItem& item, const SubmitWait& wait) noexcept;
+    [[nodiscard]] bool UsesWindowsInput(const mask::core::OutputBatchItem& item) const noexcept {
+        return !item.IsGamepad() && WindowsInputOn();
+    }
+
     uint8_t RefreshKeyboardLeds(SlotChannel& kbSlot) const noexcept;
 
     mutable SRWLOCK       lifecycleLock_ = SRWLOCK_INIT;
@@ -567,6 +580,8 @@ private:
     std::atomic<bool>     controllersLive_{false};
     std::atomic<bool>     loopbackActive_{false};
     std::atomic<bool>     simulateOnly_{false};
+    std::atomic<bool>     windowsInputOn_{false};
+    WindowsInput          windowsInput_{};
     std::atomic<bool>     ackWaitEnabled_{false};
     std::atomic<uint64_t> tscTicksPerUs_{3000ULL};
     std::atomic<uint32_t> ackTimeoutUs_{8000U};

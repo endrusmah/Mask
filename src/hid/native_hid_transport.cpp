@@ -1165,6 +1165,8 @@ void NativeHidTransport::Shutdown(bool sweepEverything) noexcept {
 
 void NativeHidTransport::EmergencyTeardown(bool sweepEverything) noexcept {
     controllersLive_.store(false, std::memory_order_release);
+    windowsInputOn_.store(false, std::memory_order_release);
+    (void)windowsInput_.ReleaseAll();
     releasePending_.fetch_add(1U, std::memory_order_seq_cst);
 
     // Best-effort bounded neutral zeroing directly in shared memory before tearing down handles.

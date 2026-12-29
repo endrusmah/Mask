@@ -81,6 +81,7 @@ int App::RunGuiLoop(const LaunchOptions& opts) noexcept {
 
     const int loadStatus = LoadGraphBanksFromDisk();
     model_.ApplySettings();
+    mask::hid::NativeHidTransport::Instance().SetWindowsInput(model_.settings.windowsInput != 0U);
     CompileAndPublishActiveGraph();
 
     // 2. Register window class
@@ -338,6 +339,10 @@ mask::ui::UiFrame App::BuildUiFrame(HWND hwnd, float nowSec, float dtSec) noexce
         case OutputState::NeedsAdmin: f.hardware = mask::ui::HardwareState::AdminRequired; break;
         case OutputState::Starting:   f.hardware = mask::ui::HardwareState::Starting; break;
         default:                      f.hardware = mask::ui::HardwareState::Disconnected; break;
+    }
+    f.windowsInput = model_.settings.windowsInput != 0U;
+    if (f.windowsInput && f.hardware != mask::ui::HardwareState::Starting) {
+        f.hardware = mask::ui::HardwareState::Connected;
     }
     f.elevated          = model_.processElevated;
     f.triggersActivated = sharedState_.graphTelemetry.triggerActivations.load(std::memory_order_relaxed);

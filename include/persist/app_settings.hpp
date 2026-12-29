@@ -106,7 +106,7 @@ struct AppSettings {
     uint8_t  registrationMode{0};     // core::RegistrationMode: 0 = every click counts, 1 = frame-safe
     uint8_t  frameSafeHoldMs{20};     // 1..100
     uint8_t  frameSafeGapMs{20};      // 1..100
-    uint8_t  reservedV3{0};
+    uint8_t  windowsInput{0};         // 1 = experimental: send mouse and keyboard through Windows
 };
 
 // Size of a v3 file written before registrationMode existed.

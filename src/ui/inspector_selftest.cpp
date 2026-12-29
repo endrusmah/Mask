@@ -207,6 +207,8 @@ bool RunChecks() {
     const bool tray = s.minimizeToTray;
     HandleSettingsCmd(svc, C(CmdKind::SettingsToggle, static_cast<int32_t>(SettingsFlag::MinimizeToTray)), nullptr);
     if (s.minimizeToTray == tray) return false;
+    HandleSettingsCmd(svc, C(CmdKind::SettingsToggle, static_cast<int32_t>(SettingsFlag::WindowsInput)), nullptr);
+    if (s.windowsInput != 1U) return false;
     HandleSettingsCmd(svc, C(CmdKind::SettingsSetTheme, -1, -1, 1.0), nullptr);
     if (s.accentPreset != 1U) return false;
     const std::wstring scale = L"200";

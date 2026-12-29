@@ -118,6 +118,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 
 ### `include/hid/`
 - `native_hid_transport.hpp` -- Verified `#pragma pack(1)` HIDMaestro v2.1.0 shared-memory IPC layout (`SharedInput`, `SharedAck`, `SharedSignal`, `SharedOutput`, `SharedVersion`) and native C++23 transport API.
+- `windows_input.hpp` -- `WindowsInput`: the experimental "send input through Windows" path, the only user of `SendInput`.
 - `edge_ledger.hpp` -- `EdgeLedger`: matches edges sent with edges Windows reports back.
 - `hidmaestro_bridge.hpp` -- Native host facade (`HIDMaestroHost`), VK-to-HIDMaestro keycode mapping, and mouse/keyboard/gamepad constants (zero `.NET` on hot path).
 
@@ -125,6 +126,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `native_hid_transport.cpp` -- Lifecycle: singleton, TSC calibration, spin locks, elevation/driver checks, shared-memory slot attach, cold-path provisioner handshake, and teardown.
 - `native_hid_internal.hpp` -- Private lock guards and delivery-tag helpers shared across `native_hid_*.cpp`.
 - `native_hid_delivery.cpp` -- When the next frame may be written: driver ACK, Windows confirmation, pacing, edge counting, `QueryDeliveryStats`.
+- `windows_input.cpp` -- `WindowsInput` implementation, scan-code table and self-test.
 - `edge_ledger.cpp` -- `EdgeLedger` implementation and self-test.
 - `native_hid_output.cpp` -- Hot-path seqlock frame writer, verified wire encoders, per-device/batch submit paths, neutral release, LED refresh, and telemetry.
 - `native_hid_selftest.cpp` -- Offline self-tests for seqlock delivery probe, binary wire layouts, and simulate-only mode.

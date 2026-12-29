@@ -619,6 +619,11 @@ void App::PasteIntoTextEdit() noexcept {
 
 void App::HandleSettingsChanged(HWND hwnd) noexcept {
     model_.ApplySettings();
+    auto& transport = mask::hid::NativeHidTransport::Instance();
+    if (const bool viaWindows = model_.settings.windowsInput != 0U; viaWindows != transport.WindowsInputOn()) {
+        outputHub_.ReleaseAllNeutral();
+        transport.SetWindowsInput(viaWindows);
+    }
     (void)model_.SaveSettingsOnly();
 
     canvas_.SetUiScale(static_cast<float>(model_.settings.uiScalePct) / 100.0f);

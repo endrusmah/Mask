@@ -270,7 +270,8 @@ void TabHardware(Flow& f, const AppSettings& s) {
         switch (fr.hardware) {
         case HardwareState::Connected:
             state = L"Connected";
-            help = L"Virtual mouse and keyboard are ready.";
+            help = fr.windowsInput ? L"Mouse and keyboard go through Windows. A virtual gamepad still needs administrator rights."
+                                   : L"Virtual mouse and keyboard are ready.";
             break;
         case HardwareState::Disconnected:
             state = L"Not connected";
@@ -314,6 +315,11 @@ void TabHardware(Flow& f, const AppSettings& s) {
                          fr.hardware == HardwareState::AdminRequired ? ButtonStyle::Primary : ButtonStyle::Outline, Icon::Lock);
     }
     insp::ToggleRow(f, L"Start as administrator automatically", s.autoElevateTask, Tog(SettingsFlag::AutoElevate));
+
+    insp::Section(f, L"Experimental");
+    insp::ToggleRow(f, L"Send input through Windows", s.windowsInput != 0U, Tog(SettingsFlag::WindowsInput));
+    insp::Paragraph(f, L"Works without administrator rights. Apps can tell this input is simulated, and apps running as "
+                       L"administrator may ignore it.", pal.inkSecondary);
 
     insp::Section(f, L"What the virtual devices look like");
     struct DevRow {
@@ -586,6 +592,7 @@ bool HandleSettingsCmd(EditorServices& svc, const Cmd& cmd, const std::wstring* 
         case SettingsFlag::AutoElevate:          s.autoElevateTask = !s.autoElevateTask; break;
         case SettingsFlag::PromptUntrusted:      s.promptUntrustedCommands = !s.promptUntrustedCommands; break;
         case SettingsFlag::SimulateOnlyDefault:  s.simulateOnlyDefault = !s.simulateOnlyDefault; break;
+        case SettingsFlag::WindowsInput:         s.windowsInput = s.windowsInput != 0U ? 0U : 1U; break;
         case SettingsFlag::Count:
         default:
             return true;

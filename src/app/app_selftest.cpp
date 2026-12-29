@@ -495,6 +495,10 @@ int App::RunSelfTest() noexcept {
              []() noexcept { double rate{}; return mask::hid::NativeHidTransport::RunDeliveryProbe(4096U, rate); },
              passed, total, logOut);
 
+    RunCheck("Windows input (Scan Codes, One Call per Report, Refused Calls, Release)",
+             []() noexcept { return mask::hid::WindowsInput::RunSelfTest(); },
+             passed, total, logOut);
+
     RunCheck("MacroRuntime::RunSimdEquivalenceSelfTest (Deadline Scan + SAD 16x16/32x32 AVX2==SSE2)",
              []() noexcept { return mask::runtime::MacroRuntime::RunSimdEquivalenceSelfTest(); },
              passed, total, logOut);
@@ -894,6 +898,11 @@ void App::RunSelfTestInUi(HWND hwnd) noexcept {
         summary += L"\n";
     };
 
+    // No check may type into the user's apps.
+    auto& transport = mask::hid::NativeHidTransport::Instance();
+    const bool viaWindows = transport.WindowsInputOn();
+    transport.SetWindowsInput(false);
+
     std::string tscDet;
     check(L"TSC Calibration & Jitter", RunTscCalibrationAndJitterCheck(timingEngine_, tscDet));
     check(L"NativeHidTransport (Seqlock + Wire + Sim)", mask::hid::NativeHidTransport::RunTransportSelfTest());
@@ -916,6 +925,7 @@ void App::RunSelfTestInUi(HWND hwnd) noexcept {
           mask::profile_json_v3::RunLegacyMigrationSelfTest() &&
           mask::profile_json::RunProfileJsonSelfTest() &&
           mask::profile_json_v3::RunProfileJsonV3SelfTest());
+    transport.SetWindowsInput(viaWindows);
 
     wchar_t hdr[96]{};
     swprintf_s(hdr, L"In-UI Self-Test: %d / %d passed (Run --self-test for destructive Watchdog check).\n", passed, total);

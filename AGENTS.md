@@ -7,7 +7,7 @@ Read this first, then `docs/FILE_MAP.md` (one line per file) and `ARCHITECTURE.m
 A Windows x64 C++23 desktop app that automates mouse/keyboard input. The user builds **flows** in a
 monochrome node-graph editor (trigger -> logic -> actions). The graph is compiled into an immutable
 runtime program executed by real-time engine threads, and all synthetic input is emitted through the
-native HIDMaestro v2.1.0 virtual-HID shared-memory transport (never `SendInput`).
+native HIDMaestro v2.1.0 virtual-HID shared-memory transport (`SendInput` only in one experimental, off-by-default setting).
 
 ## Build and verify
 
@@ -36,7 +36,9 @@ build\Release\MaskEngine.exe --data-dir C:\temp\mask --ui-state "dpi:96,size:160
 ## Rules that must never break
 
 1. **Native HID output only.** Synthetic input goes through `hid/native_hid_transport` via the output
-   queue. No `SendInput`, `mouse_event`, `keybd_event` anywhere.
+   queue. No `mouse_event` or `keybd_event` anywhere. One named exception, asked for by the owner:
+   `hid/windows_input` calls `SendInput` for the experimental, off-by-default setting "Send input through
+   Windows". `SendInput` stays out of every other file.
 2. **Panic chord** L-Ctrl + R-Ctrl + Esc lives on the watchdog thread (`core/watchdog`) and must always
    stop everything, release all virtual HID state and tear down hooks. Pause (F8) and Stop-All hotkeys
    are protected from remapping/suppression.

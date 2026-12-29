@@ -36,7 +36,7 @@ Each wire frame carries the existing 32-bit sequence. Mask pairs it with a local
 ## Subsystems & Features
 
 - **Zero-CLR Native C++23 UMDF2 Transport (`NativeHidTransport`)**
-  - Zero `SendInput`, `mouse_event`, or `keybd_event`, and zero `.NET` / CoreCLR runtime imports inside `MaskEngine.exe`.
+  - Zero `mouse_event` or `keybd_event`, `SendInput` only in one experimental, off-by-default setting, and zero `.NET` / CoreCLR runtime imports inside `MaskEngine.exe`.
   - All mouse (`logitech-g502-hero`, `razer-deathadder-v3-pro`, `zowie-ec2-cw`, `logitech-g-pro-x-superlight`), keyboard (`keychron-q6`, `wooting-60he`, `razer-huntsman-v3-pro`, `corsair-k70-rgb-pro`), and gamepad (`xbox-360-wired`, `xbox-series-xs`, `dualsense`) output reports write directly in native C++23 through `Global\HIDMaestroInput<N>` lock-free seqlocks + `SetEvent` handoffs using 64-byte `OutputBatchItem` frames on an MMCSS `"Pro Audio"` output thread.
   - When running as Administrator, cold-path hardware provisioning is delegated out-of-process to `MaskHidProvisioner.exe` bound to the parent via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 

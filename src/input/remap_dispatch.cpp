@@ -748,7 +748,7 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
         ReleaseSRWLockExclusive(&self->mouseCurveLock_);
 
         if (hasDelta && self->ProcessHookMouseMoveDelta(dx, dy, ms->flags, nowTsc)) {
-            if (mask::bridge::HIDMaestroHost::Instance().AreControllersLive()) {
+            if (mask::hid::NativeHidTransport::Instance().CanReachApps()) {
                 return 1;
             }
         }

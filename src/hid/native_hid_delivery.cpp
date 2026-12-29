@@ -225,6 +225,8 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
 }
 
 NativeHidTransport::EdgeArrival NativeHidTransport::ArrivalOf(HidDeviceRole role, uint8_t code, bool down) noexcept {
+    // Windows takes these on the spot, and reports none of them back.
+    if (role != HidDeviceRole::Gamepad && WindowsInputOn()) return {{1ULL, 0ULL, 0ULL}, true};
     SlotChannel& slot = slots_[static_cast<size_t>(role)];
     if (!TryAcquireSpinBounded(slot.spinGuard, 64U)) return {};
     EdgeArrival out{{1ULL, 0ULL, 0ULL}, true};
@@ -240,6 +242,39 @@ NativeHidTransport::EdgeArrival NativeHidTransport::ArrivalOf(HidDeviceRole role
     }
     ReleaseSpin(slot.spinGuard);
     return out;
+}
+
+void NativeHidTransport::SetWindowsInput(bool on) noexcept {
+    if (windowsInputOn_.exchange(on, std::memory_order_seq_cst) == on) return;
+    // New reports already take the other path; a report still being written finishes before its release.
+    (void)ReleaseAllNeutral();
+}
+
+SubmitResult NativeHidTransport::SubmitWindowsInput(
+    mask::core::OutputBatchItem& item, const SubmitWait& wait) noexcept {
+    SlotChannel& slot = slots_[item.kind];
+    const uint64_t giveUp = __rdtsc() + static_cast<uint64_t>(ackTimeoutUs_.load(std::memory_order_relaxed)) *
+        tscTicksPerUs_.load(std::memory_order_relaxed);
+    for (;;) {
+        if (wait.discardBefore != nullptr && wait.discardBefore->load(std::memory_order_acquire) > wait.index) {
+            return SubmitResult::Cancelled;
+        }
+        uint32_t edges = 0U;
+        const bool done = item.IsMouse()
+            ? windowsInput_.SendMouse(item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, edges)
+            : windowsInput_.SendKeyboard(item.modifiersMask, item.hidKeyCodes, item.keyCount, edges);
+        slot.sentEdges.fetch_add(edges, std::memory_order_relaxed);
+        slot.acceptedEdges.fetch_add(edges, std::memory_order_relaxed);
+        if (!WindowsInputOn()) (void)windowsInput_.ReleaseAll(); // switched off, or torn down, during the call
+        if (done) {
+            submittedPackets_.fetch_add(1ULL, std::memory_order_relaxed);
+            submittedBatches_.fetch_add(1ULL, std::memory_order_release);
+            return SubmitResult::Written;
+        }
+        // Windows refuses input while the lock screen or an administrator prompt is up.
+        if (wait.mode == SubmitWait::Mode::Immediate || __rdtsc() >= giveUp) return SubmitResult::Busy;
+        Sleep(1U);
+    }
 }
 
 void NativeHidTransport::CountLost(HidDeviceRole role, uint32_t edges) noexcept {
@@ -275,8 +310,9 @@ mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
         d.driverAccepted = slot.acceptedEdges.load(std::memory_order_relaxed);
         d.sent        = slot.sentEdges.load(std::memory_order_relaxed);
         const bool attached = slot.attached.load(std::memory_order_acquire);
-        d.live = attached && controllersLive_.load(std::memory_order_acquire);
-        d.confirmationAvailable = attached && slot.ledger.Heard() && !slot.ledger.Silent(now, silentAfterUs_ * us);
+        const bool viaWindows = WindowsInputOn();
+        d.live = viaWindows || (attached && controllersLive_.load(std::memory_order_acquire));
+        d.confirmationAvailable = !viaWindows && attached && slot.ledger.Heard() && !slot.ledger.Silent(now, silentAfterUs_ * us);
         if (viewsStable && attached && slot.ackView != nullptr) {
             d.driverAckAvailable =
                 (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;

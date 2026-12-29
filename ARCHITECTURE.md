@@ -4,7 +4,8 @@ Mask v3.0 is a native Windows x64 C++23 desktop application for deterministic mo
 gamepad automation. Users compose flows (`Trigger -> Logic -> Actions`) in a monochrome node-graph
 editor. Each edit compiles into an immutable runtime program executed by real-time engine threads,
 and all synthetic input leaves the process through the native HIDMaestro v2.1.0 virtual-HID
-shared-memory transport (never `SendInput`, `mouse_event`, or `keybd_event`).
+shared-memory transport (never `mouse_event` or `keybd_event`). The one exception is the experimental,
+off-by-default setting "Send input through Windows", which uses `SendInput` (`hid/windows_input`).
 
 ---
 
@@ -275,8 +276,15 @@ Mask performs zero process memory reading and zero DLL injection:
   marks those nodes `untrusted` (hatched hazard badge in canvas and inspector) until confirmed by
   the user through `MessageBoxW`. Execution also passes through a runtime approval gate in
   `ComplexSequenceEngine`.
-- **No Forbidden Input APIs**: `SendInput`, `mouse_event`, and `keybd_event` are forbidden
-  everywhere in the repository.
+- **No Forbidden Input APIs**: `mouse_event` and `keybd_event` are forbidden everywhere in the
+  repository, and `SendInput` everywhere except `hid/windows_input`.
+- **Experimental Windows input (`WindowsInput`)**: when the setting is on, `NativeHidTransport` sends mouse
+  and keyboard lane items through `SendInput` instead of the virtual devices, with or without administrator
+  rights. All changes of one report go in one call. A refused call is retried with only what is left, then
+  counted as lost. Stop, panic, teardown and switching paths release whatever it holds. Windows gives no sign
+  when it drops input meant for an app running as administrator, so that loss cannot be counted.
+  `SendInput` was chosen by measurement on 2026-12-29 (F24, 1 to 40 changes per call): a listening app saw a
+  single change after about 75 us, against 98 us for `InjectKeyboardInput`, which also refused 40 per call.
 
 ---
 

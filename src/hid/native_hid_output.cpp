@@ -737,7 +737,7 @@ bool NativeHidTransport::SubmitSingleItem(
 bool NativeHidTransport::SuppressesWrites(
     const mask::core::OutputBatchItem& item, bool dryRun, bool simulateOnly) const noexcept {
     return item.IsSimulated() || simulateOnly || simulateOnly_.load(std::memory_order_acquire) ||
-           (dryRun && !loopbackActive_.load(std::memory_order_acquire));
+           (dryRun && (!loopbackActive_.load(std::memory_order_acquire) || UsesWindowsInput(item)));
 }
 
 SubmitResult NativeHidTransport::SubmitLaneItem(
@@ -750,14 +750,18 @@ SubmitResult NativeHidTransport::SubmitLaneItem(
         simulatedPackets_.fetch_add(1ULL, std::memory_order_relaxed);
         return SubmitResult::Written;
     }
+    if (UsesWindowsInput(item)) {
+        return SubmitWindowsInput(item, wait);
+    }
     SlotChannel& slot = slots_[item.kind];
     if (!slot.attached.load(std::memory_order_acquire) ||
         (!controllersLive_.load(std::memory_order_acquire) && !loopbackActive_.load(std::memory_order_acquire))) {
         return SubmitResult::Unavailable;
     }
     AcquireSpin(slot.spinGuard);
-    const SubmitResult r = slot.attached.load(std::memory_order_acquire)
-        ? SubmitItemLocked(slot, item, true, wait)
+    // Switched to Windows input while waiting for the slot: Cancelled makes the lane try again, that way.
+    const SubmitResult r = UsesWindowsInput(item) ? SubmitResult::Cancelled
+        : slot.attached.load(std::memory_order_acquire) ? SubmitItemLocked(slot, item, true, wait)
         : SubmitResult::Unavailable;
     ReleaseSpin(slot.spinGuard);
     if (r == SubmitResult::Written) {
@@ -824,7 +828,7 @@ int32_t NativeHidTransport::SubmitBatch(
     if (!suppressAllWrites) {
         for (int32_t i = 0; i < count; ++i) {
             if (items[i].IsSimulated()) continue;
-            if (items[i].kind < 3U) {
+            if (items[i].kind < 3U && !UsesWindowsInput(items[i])) {
                 needRole[items[i].kind] = true;
             }
         }
@@ -847,7 +851,8 @@ int32_t NativeHidTransport::SubmitBatch(
 
     for (int32_t i = 0; i < count; ++i) {
         const mask::core::OutputBatchItem& item = items[i];
-        const bool itemSuppressed = suppressAllWrites || item.IsSimulated();
+        const bool viaWindows = UsesWindowsInput(item);
+        const bool itemSuppressed = suppressAllWrites || item.IsSimulated() || (dryRun && viaWindows);
         const bool itemWaitAck = globalAckWait || item.RequiresAck();
 
         if (itemSuppressed) {
@@ -862,6 +867,15 @@ int32_t NativeHidTransport::SubmitBatch(
 
         if (item.kind >= 3U) {
             ++failedCount;
+            continue;
+        }
+        if (viaWindows) {
+            mask::core::OutputBatchItem rest = item;
+            if (SubmitWindowsInput(rest, SubmitWait{}) == SubmitResult::Written) {
+                ++batchWritten;
+            } else {
+                ++failedCount;
+            }
             continue;
         }
         SlotChannel& slot = slots_[item.kind];
@@ -895,7 +909,7 @@ int32_t NativeHidTransport::SubmitBatch(
 }
 
 bool NativeHidTransport::ReleaseAllNeutral() noexcept {
-    bool allOk = true;
+    bool allOk = windowsInput_.ReleaseAll();
     releasePending_.fetch_add(1U, std::memory_order_seq_cst);
     for (size_t i = 0U; i < slots_.size(); ++i) {
         SlotChannel& slot = slots_[i];

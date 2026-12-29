@@ -191,6 +191,7 @@ enum class SettingsFlag : int32_t {
     AutoElevate,
     PromptUntrusted,
     SimulateOnlyDefault,
+    WindowsInput,
     Count
 };
 
@@ -419,6 +420,7 @@ struct UiFrame {
     RunState                           runState{RunState::Ready};
     HardwareState                      hardware{HardwareState::Starting};
     bool                               elevated{false};
+    bool                               windowsInput{false}; // mouse and keyboard go through Windows
     uint64_t                           triggersActivated{0};
     uint32_t                           activeInstances{0};
     const mask::core::GraphTelemetry*  telemetry{nullptr};
