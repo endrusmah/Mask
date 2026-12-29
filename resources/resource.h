@@ -3,10 +3,10 @@
 
 #define IDI_MASK_ICON 101
 
-#define MASK_VER_MAJOR 2
-#define MASK_VER_MINOR 3
+#define MASK_VER_MAJOR 3
+#define MASK_VER_MINOR 0
 #define MASK_VER_PATCH 0
 #define MASK_VER_BUILD 0
-#define MASK_VER_STR   "2.3.0.0"
+#define MASK_VER_STR   "3.0.0.0"
 
 #endif // MASK_RESOURCE_H

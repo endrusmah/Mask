@@ -16,7 +16,7 @@
 
   <ItemGroup>
     <Reference Include="HIDMaestro.Core">
-      <HintPath>..\..\lib\HIDMaestro.Core.dll</HintPath>
+      <HintPath>..\..\..\lib\HIDMaestro.Core.dll</HintPath>
       <Private>true</Private>
     </Reference>
   </ItemGroup>
