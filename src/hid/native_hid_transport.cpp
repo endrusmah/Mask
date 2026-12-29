@@ -1131,6 +1131,7 @@ bool NativeHidTransport::InitializeLiveHardware(
         CalibrateTscFallback();
     }
 
+    windowsBlocked_.store(false, std::memory_order_release);
     const bool drvInstalled = IsUmdf2DriverInstalled();
     driverInstalledCached_.store(drvInstalled, std::memory_order_release);
 
@@ -1166,6 +1167,7 @@ void NativeHidTransport::Shutdown(bool sweepEverything) noexcept {
 void NativeHidTransport::EmergencyTeardown(bool sweepEverything) noexcept {
     controllersLive_.store(false, std::memory_order_release);
     windowsInputOn_.store(false, std::memory_order_release);
+    windowsBlocked_.store(true, std::memory_order_seq_cst);
     (void)windowsInput_.ReleaseAll();
     releasePending_.fetch_add(1U, std::memory_order_seq_cst);
 

@@ -335,13 +335,61 @@ bool TestToggleWithWatcher() {
     return true;
 }
 
+// "Send with" and its batch switch reach the engine from every press, and the inspector only offers what applies.
+bool TestSendWith() {
+    using mask::core::KeySend;
+    namespace P = p::Keystroke;
+    for (const KeyModeOpt mode : {KeyModeOpt::Tap, KeyModeOpt::HoldFor, KeyModeOpt::Press, KeyModeOpt::FollowTrigger}) {
+        for (const KeySend want : {KeySend::Settings, KeySend::Device, KeySend::Windows, KeySend::WindowsSingle}) {
+            Builder b;
+            const NodeId t = b.Add(NodeKind::KeyTrigger);
+            b.Set(t, p::KeyTrigger::Mode, static_cast<double>(TriggerModeOpt::WhileHeld));
+            const NodeId k = b.Add(NodeKind::Keystroke);
+            b.Set(k, P::Mode, static_cast<double>(mode));
+            if (want != KeySend::Settings) {
+                b.Set(k, P::Send, static_cast<double>(want == KeySend::Device ? KeySendOpt::VirtualKeyboard : KeySendOpt::Windows));
+            }
+            if (want == KeySend::WindowsSingle) b.Set(k, P::Batch, 0);
+            b.Link(t, 0, k);
+            const GraphCompileResult r = CompileGraph(b.g, "b");
+            GC_CHECK(r.ok && r.profile.rules.size() == 1U && r.profile.rules[0].actions[0].keyAction.send == want);
+            const auto snap = mask::runtime::RuleCompiler::Compile(r.profile);
+            GC_CHECK(snap != nullptr && !snap->actions.empty() && snap->actions[0].send == want);
+            GC_CHECK(!snap->rules[0].isAtomicSingleTap || snap->rules[0].atomicTapSend == want);
+            GC_CHECK(!snap->rules[0].isPureKeyRemap || snap->rules[0].remapSend == want);
+        }
+    }
+    Builder b;
+    const NodeId t = b.Add(NodeKind::KeyTrigger);
+    const NodeId one = b.Add(NodeKind::Keystroke);
+    const NodeId two = b.Add(NodeKind::Keystroke, 100.0f);
+    b.Link(t, 0, one);
+    b.Link(one, 0, two);
+    GC_CHECK(!HasDiag(CompileGraph(b.g, "b"), DiagSeverity::Warning, two));
+    b.Set(two, P::Send, static_cast<double>(KeySendOpt::Windows));
+    GC_CHECK(HasDiag(CompileGraph(b.g, "b"), DiagSeverity::Warning, two));
+
+    const NodeDesc& d = Describe(NodeKind::Keystroke);
+    auto params = DefaultParams(NodeKind::Keystroke);
+    GC_CHECK(IsParamVisible(d, params, P::Send) && !IsParamVisible(d, params, P::Batch));
+    params[P::Send].num = static_cast<double>(KeySendOpt::Windows);
+    GC_CHECK(IsParamVisible(d, params, P::Batch));
+    params[P::Mode].num = static_cast<double>(KeyModeOpt::Release);
+    GC_CHECK(!IsParamVisible(d, params, P::Send) && !IsParamVisible(d, params, P::Batch));
+    // A flow saved before these settings existed keeps working as it did.
+    params.resize(P::Send);
+    NormalizeParams(NodeKind::Keystroke, params);
+    GC_CHECK(params.size() == P::Count && params[P::Send].num == 0.0 && params[P::Batch].num == 1.0);
+    return true;
+}
+
 } // namespace
 
 bool RunGraphCompilerSelfTest() noexcept {
     try {
         return TestAutoclicker() && TestColorTrigger() && TestRemapIntercept() && TestLoopsAndBranches() &&
                TestLinkSettingsAndBypass() && TestCycleUntrustedAndDiagnostics() && TestFanOutAndToggleFlow() &&
-               TestToggleWithWatcher();
+               TestToggleWithWatcher() && TestSendWith();
     } catch (const std::exception&) {
         return false;
     }

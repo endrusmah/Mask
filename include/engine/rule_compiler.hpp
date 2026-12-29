@@ -143,7 +143,7 @@ struct CompiledAction {
     uint16_t                    varSlot{kInvalidSlot};
     uint16_t                    cooldownSlot{kInvalidSlot};
     uint8_t                     targetLayer{0};
-    uint8_t                     reserved{0};
+    mask::core::KeySend         send{mask::core::KeySend::Settings}; // KeyAction
 
     uint64_t downNs{0};
     uint64_t upNs{0};
@@ -225,8 +225,10 @@ struct CompiledRule {
     // Remap / hold hints
     uint16_t remapPrimaryTargetVk{0};
     uint16_t atomicTapVk{0};
+    mask::core::KeySend atomicTapSend{mask::core::KeySend::Settings};
     uint64_t atomicTapDownNs{0};
     bool     isAtomicSingleTap{false};
+    mask::core::KeySend remapSend{mask::core::KeySend::Settings};
     bool     isPureKeyRemap{false};
     bool     isPureBlockKey{false};
     bool     hasHoldWhileHeldAction{false};

@@ -17,6 +17,7 @@ ParallelOutputHub::ParallelOutputHub(
     : sharedState_(sharedState)
     , timingEngine_(timingEngine) {
     activeTier_.fill(kHubUnheldTier);
+    sendOf_.fill(KeySend::Device);
 }
 
 ParallelOutputHub::~ParallelOutputHub() noexcept {
@@ -55,14 +56,16 @@ void ParallelOutputHub::Start() noexcept {
 
     mouseWakeEvent_   = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     kbWakeEvent_      = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    winKeyWakeEvent_  = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     gamepadWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    for (DeviceLane* lane : {&mouseLane_, &kbLane_, &gamepadLane_}) {
+    for (DeviceLane* lane : {&mouseLane_, &kbLane_, &winKeyLane_, &gamepadLane_}) {
         lane->waitTimer = CreateWaitableTimerExW(
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     }
     mouseLane_.laneWaiting.store(false, std::memory_order_relaxed);
     kbLane_.laneWaiting.store(false, std::memory_order_relaxed);
+    winKeyLane_.laneWaiting.store(false, std::memory_order_relaxed);
     gamepadLane_.laneWaiting.store(false, std::memory_order_relaxed);
 
     running_.store(true, std::memory_order_release);
@@ -70,6 +73,7 @@ void ParallelOutputHub::Start() noexcept {
 
     mouseThread_    = std::thread([this]() noexcept { LaneThreadMain(mouseLane_, mouseWakeEvent_); });
     keyboardThread_ = std::thread([this]() noexcept { LaneThreadMain(kbLane_, kbWakeEvent_); });
+    winKeyThread_   = std::thread([this]() noexcept { LaneThreadMain(winKeyLane_, winKeyWakeEvent_); });
     gamepadThread_  = std::thread([this]() noexcept { LaneThreadMain(gamepadLane_, gamepadWakeEvent_); });
 }
 
@@ -82,14 +86,16 @@ void ParallelOutputHub::Shutdown() noexcept {
     if (wasRunning) {
         if (mouseWakeEvent_ != nullptr)   (void)SetEvent(mouseWakeEvent_);
         if (kbWakeEvent_ != nullptr)      (void)SetEvent(kbWakeEvent_);
+        if (winKeyWakeEvent_ != nullptr)  (void)SetEvent(winKeyWakeEvent_);
         if (gamepadWakeEvent_ != nullptr) (void)SetEvent(gamepadWakeEvent_);
     }
 
     if (mouseThread_.joinable())    mouseThread_.join();
     if (keyboardThread_.joinable()) keyboardThread_.join();
+    if (winKeyThread_.joinable())   winKeyThread_.join();
     if (gamepadThread_.joinable())  gamepadThread_.join();
 
-    for (DeviceLane* lane : {&mouseLane_, &kbLane_, &gamepadLane_}) {
+    for (DeviceLane* lane : {&mouseLane_, &kbLane_, &winKeyLane_, &gamepadLane_}) {
         if (lane->waitTimer != nullptr) CloseHandle(lane->waitTimer);
         lane->waitTimer = nullptr;
     }
@@ -100,6 +106,10 @@ void ParallelOutputHub::Shutdown() noexcept {
     if (kbWakeEvent_ != nullptr) {
         CloseHandle(kbWakeEvent_);
         kbWakeEvent_ = nullptr;
+    }
+    if (winKeyWakeEvent_ != nullptr) {
+        CloseHandle(winKeyWakeEvent_);
+        winKeyWakeEvent_ = nullptr;
     }
     if (gamepadWakeEvent_ != nullptr) {
         CloseHandle(gamepadWakeEvent_);
@@ -174,13 +184,10 @@ constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
 
 } // namespace
 
-// Holds a transition back until the control it changes has been in its current state long enough: the
-// time the rule asked for (a stall must not squash a 20 ms press into nothing) and, in FrameSafe mode,
-// the minimum hold and gap. Order never changes. Returns false if a stop cancelled the item.
-bool ParallelOutputHub::WaitForEdgeSpacing(
-    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept {
+// When the changes in `item` may go out, 0 if at once. Also gives the change that decides it.
+uint64_t ParallelOutputHub::EdgeDueTsc(
+    const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept {
     const auto now = ControlsOf(item);
-    if (now == lane.downBits) return true;
     const bool frameSafe = sharedState_.registrationMode.load(std::memory_order_relaxed) ==
         static_cast<uint8_t>(mask::core::RegistrationMode::FrameSafe);
     const uint64_t minHold = frameSafe
@@ -189,9 +196,6 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
         ? timingEngine_.NanosecondsToTsc(sharedState_.frameSafeGapMs.load(std::memory_order_relaxed) * 1'000'000ULL) : 0ULL;
 
     uint64_t due = 0ULL;
-    uint64_t base = 0ULL;
-    uint8_t  dueCode = 0U;
-    bool     dueWasDown = false;
     for (size_t w = 0; w < now.size(); ++w) {
         for (uint64_t diff = now[w] ^ lane.downBits[w]; diff != 0ULL; diff &= diff - 1ULL) {
             const uint32_t bit = FirstSetBitIndex64(diff);
@@ -207,11 +211,25 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
             if (lane.changeTsc[c] + need > due) {
                 due        = lane.changeTsc[c] + need;
                 base       = lane.changeTsc[c];
-                dueCode    = static_cast<uint8_t>(c < 256U ? c : 224U + (c - 256U));
-                dueWasDown = !press;
+                code       = static_cast<uint8_t>(c < 256U ? c : 224U + (c - 256U));
+                wasDown    = !press;
             }
         }
     }
+    return due;
+}
+
+// Holds a transition back until the control it changes has been in its current state long enough: the
+// time the rule asked for (a stall must not squash a 20 ms press into nothing) and, in FrameSafe mode,
+// the minimum hold and gap. Order never changes. Returns false if a stop cancelled the item.
+bool ParallelOutputHub::WaitForEdgeSpacing(
+    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept {
+    if (ControlsOf(item) == lane.downBits) return true;
+    const bool viaWindows = NativeHidTransport::Instance().UsesWindowsInput(item);
+    uint64_t base = 0ULL;
+    uint8_t  dueCode = 0U;
+    bool     dueWasDown = false;
+    uint64_t due = EdgeDueTsc(lane, item, base, dueCode, dueWasDown);
     const uint64_t slack = timingEngine_.MicrosecondsToTsc(kSpacingSlackUs);
     // The target's clock starts when the change arrives, not when it was sent. This change will take about
     // as long to get there, so only a change that is later than usual moves the next one.
@@ -224,7 +242,8 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
     for (;;) {
         const uint64_t t = mask::timing::TimingEngine::ReadTsc();
         if (settling) {
-            const auto a = NativeHidTransport::Instance().ArrivalOf(
+            // Windows takes its own on the spot, and reports none of them back.
+            const auto a = viaWindows ? NativeHidTransport::EdgeArrival{{1ULL, 0ULL, 0ULL}, true} : NativeHidTransport::Instance().ArrivalOf(
                 static_cast<HidDeviceRole>(item.kind), dueCode, dueWasDown);
             const uint64_t late = a.report.lateTsc == 0ULL ? overdue
                 : (std::max)(a.report.lateTsc, a.report.usualTsc + margin);
@@ -318,9 +337,39 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
     lane.inPair         = pairStart;
     lane.pairSuppressed = suppress;
 
-    const mask::core::OutputBatchItem whole = item;
+    mask::core::OutputBatchItem whole = item; // the state the device should end up in
     SubmitResult result = SubmitResult::Cancelled;
+    size_t inRun = 1U; // items this submit covers
+    size_t sentRun = 0U;
     if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, index)) {
+        // Keys on their way to Windows: whatever else is waiting and due now shares the call. Every press
+        // and release stays its own event, in order.
+        std::array<mask::core::OutputBatchItem, WindowsInput::kMaxRun> run{};
+        const auto heldBefore = lane.downBits;
+        const bool viaRun = &lane == &winKeyLane_ && !suppress;
+        const uint64_t runStart = mask::timing::TimingEngine::ReadTsc();
+        run[0] = item;
+        if (viaRun && !neutral && !lane.stalled && item.Send() == KeySend::Windows && item.IsTransition()) {
+            NoteEdges(lane, item);
+            while (inRun < run.size()) {
+                const mask::core::OutputBatchItem* next = lane.fifo.peek();
+                if (next == nullptr || (next->simulatedFlag & kNeutral) != 0U || next->Send() != KeySend::Windows ||
+                    !next->IsTransition() || transport.SuppressesWrites(*next, dryRun, simOnly) ||
+                    lane.discardBefore.load(std::memory_order_acquire) > lane.popped) break;
+                uint64_t base = 0ULL;
+                uint8_t code = 0U;
+                bool wasDown = false;
+                if (EdgeDueTsc(lane, *next, base, code, wasDown) >
+                    mask::timing::TimingEngine::ReadTsc() + timingEngine_.MicrosecondsToTsc(kSpacingSlackUs)) break;
+                (void)lane.fifo.try_pop(run[inRun]);
+                ++lane.popped;
+                lane.inPair = (run[inRun].simulatedFlag & kPairStart) != 0U;
+                run[inRun].simulatedFlag &= static_cast<uint8_t>(~kPairStart);
+                whole = run[inRun];
+                NoteEdges(lane, whole);
+                ++inRun;
+            }
+        }
         const auto role = static_cast<HidDeviceRole>(item.kind);
         SubmitWait wait{SubmitWait::Mode::Normal, &lane.discardBefore, index};
         if (neutral) wait = SubmitWait{SubmitWait::Mode::Release, nullptr, 0ULL};
@@ -328,7 +377,8 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             if (lane.stalled && !neutral) {
                 wait.mode = item.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate;
             }
-            result = transport.SubmitLaneItem(item, suppress, wait);
+            result = viaRun ? transport.SubmitKeyRun(&run[sentRun], inRun - sentRun, wait, sentRun)
+                            : transport.SubmitLaneItem(item, suppress, wait);
             if (result == SubmitResult::Cancelled && lane.discardBefore.load(std::memory_order_acquire) <= index) {
                 (void)SwitchToThread(); // a direct neutral release has the device for a moment
                 continue;
@@ -350,7 +400,15 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             break;
         }
         if (result == SubmitResult::Busy || result == SubmitResult::Unavailable) {
-            if (item.IsTransition() && !item.IsGamepad()) transport.CountLost(role, 1U);
+            if (item.IsTransition() && !item.IsGamepad()) transport.CountLost(role, static_cast<uint32_t>(inRun - sentRun));
+        }
+        if (viaRun && result == SubmitResult::Written) {
+            // A hold counts from when Windows had the press, not from when it was offered.
+            const uint64_t sentAt = mask::timing::TimingEngine::ReadTsc();
+            for (auto& t : lane.changeTsc) if (t >= runStart) t = sentAt;
+        } else if (viaRun) {
+            // Some of it may be down: a stop must not take this lane for empty.
+            for (size_t w = 0; w < lane.downBits.size(); ++w) lane.downBits[w] |= heldBefore[w];
         }
         if (result == SubmitResult::Busy) {
             lane.resync = whole;
@@ -366,7 +424,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             lane.resyncPending = false;
             if (!item.IsGamepad()) lane.stalled = false;
         }
-        sharedState_.benchTotalBatches.fetch_add(1ULL, std::memory_order_release);
+        sharedState_.benchTotalBatches.fetch_add(inRun, std::memory_order_release);
         if (item.benchToken != 0ULL) {
             sharedState_.benchLastCompleteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
             sharedState_.benchLastCompleteToken.store(item.benchToken, std::memory_order_release);
@@ -376,7 +434,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             sharedState_.outputFailureStreak.store(0U, std::memory_order_relaxed);
         }
     } else if (result != SubmitResult::Cancelled && !dryRun && !simOnly && !item.IsSimulated() &&
-               (item.IsMouse() || item.IsKeyboard()) && transport.CanReachApps()) {
+               (item.IsMouse() || item.IsKeyboard()) && (transport.CanReachApps() || transport.UsesWindowsInput(item))) {
         const uint32_t prev = sharedState_.outputFailureStreak.load(std::memory_order_relaxed);
         if (prev < 1'000'000U) {
             sharedState_.outputFailureStreak.store(prev + 1U, std::memory_order_relaxed);
@@ -387,7 +445,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
 
 void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), &lane == &mouseLane_ ? L"Mask mouse output"
-        : &lane == &kbLane_ ? L"Mask key output" : L"Mask pad output");
+        : &lane == &kbLane_ ? L"Mask key output" : &lane == &winKeyLane_ ? L"Mask key output (Windows)" : L"Mask pad output");
     HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
 
     for (;;) {
@@ -504,9 +562,10 @@ void ParallelOutputHub::ReleaseAllOwnedByWorker(uint8_t workerId) noexcept {
 
     // 2. Keyboard lane: clear all keyboard VKs owned by workerId
     {
-        if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, true, workerId)) AcquireSpin(kbGuard_);
-        bool anyReleased = false;
-        bool anyRestored = false;
+        if (!AcquireKeysWithRoom(2U, true, workerId)) AcquireSpin(kbGuard_);
+        // Per keyboard: the one a key went out on hears about its release.
+        uint16_t releasedVk[2]{};
+        uint16_t restoredVk[2]{};
         uint64_t restoreExclude[4]{};
 
         for (size_t w = 0U; w < 4U; ++w) {
@@ -531,41 +590,44 @@ void ParallelOutputHub::ReleaseAllOwnedByWorker(uint8_t workerId) noexcept {
                     if (!isSim) {
                         mask::input::InputDispatcher::StampVirtualEchoToken(sharedState_, vk, false);
                     }
-                    anyReleased = true;
+                    releasedVk[ViaWindows(vk) ? 1U : 0U] = vk;
                 } else if (newHighestTier < prevTier) {
                     activeTier_[vk] = newHighestTier;
                     restoreExclude[w] |= (1ULL << bitIdx);
                     if (!isSim) {
                         mask::input::InputDispatcher::StampVirtualEchoToken(sharedState_, vk, false);
                     }
-                    anyRestored = true;
+                    restoredVk[ViaWindows(vk) ? 1U : 0U] = vk;
                 }
             }
         }
 
-        if (anyReleased || anyRestored) {
+        for (size_t k = 0U; k < 2U; ++k) {
+            const uint16_t vk = restoredVk[k] != 0U ? restoredVk[k] : releasedVk[k];
+            if (vk == 0U) continue;
+            const bool anyRestored = restoredVk[k] != 0U;
             if (!isSim) {
                 sharedState_.lastSyntheticHardwareWriteTsc.store(nowTsc, std::memory_order_release);
             }
             const uint64_t noExclude[4]{};
             if (anyRestored) {
                 mask::core::OutputBatchItem relItem = BuildKeyboardBatchItemLocked(
-                    restoreExclude, nowTsc, 0ULL, -1, isSim);
+                    vk, restoreExclude, nowTsc, 0ULL, -1, isSim);
                 relItem.SetTransition(true);
                 relItem.SetRequireAck(true);
-                (void)PushToLaneLocked(kbLane_, kbWakeEvent_, relItem);
+                (void)PushToLaneLocked(KeyLane(vk), KeyWake(vk), relItem);
 
                 mask::core::OutputBatchItem pressItem = BuildKeyboardBatchItemLocked(
-                    noExclude, nowTsc, 0ULL, -1, isSim);
+                    vk, noExclude, nowTsc, 0ULL, -1, isSim);
                 pressItem.SetTransition(true);
                 sharedState_.activeKeyModifierMask.store(pressItem.modifiersMask, std::memory_order_release);
-                (void)PushToLaneLocked(kbLane_, kbWakeEvent_, pressItem);
+                (void)PushToLaneLocked(KeyLane(vk), KeyWake(vk), pressItem);
             } else {
                 mask::core::OutputBatchItem relItem = BuildKeyboardBatchItemLocked(
-                    noExclude, nowTsc, 0ULL, -1, isSim);
+                    vk, noExclude, nowTsc, 0ULL, -1, isSim);
                 relItem.SetTransition(true);
                 sharedState_.activeKeyModifierMask.store(relItem.modifiersMask, std::memory_order_release);
-                (void)PushToLaneLocked(kbLane_, kbWakeEvent_, relItem);
+                (void)PushToLaneLocked(KeyLane(vk), KeyWake(vk), relItem);
             }
         }
         ReleaseSpin(kbGuard_);
@@ -654,8 +716,12 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
         neutralKb.SetTransition(true);
         neutralKb.SetRequireAck(true);
         neutralKb.simulatedFlag |= kNeutral;
+        neutralKb.keySend = static_cast<uint8_t>(KeySend::Device);
         StartDiscardLocked(kbLane_);
+        StartDiscardLocked(winKeyLane_);
         (void)PushToLaneLocked(kbLane_, kbWakeEvent_, neutralKb);
+        neutralKb.keySend = static_cast<uint8_t>(KeySend::Windows);
+        (void)PushToLaneLocked(winKeyLane_, winKeyWakeEvent_, neutralKb);
         ReleaseSpin(kbGuard_);
     }
 
@@ -699,8 +765,11 @@ bool ParallelOutputHub::EnqueueDirectBatchItem(const mask::core::OutputBatchItem
         return ok;
     }
     if (item.IsKeyboard()) {
-        if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 1U, true, kHubWorkerLegacyCoord)) return false;
-        const bool ok = PushToLaneLocked(kbLane_, kbWakeEvent_, item);
+        if (!AcquireKeysWithRoom(1U, true, kHubWorkerLegacyCoord)) return false;
+        const KeySend send = ResolveSend(item.Send());
+        item.keySend = static_cast<uint8_t>(send);
+        const bool viaWindows = send != KeySend::Device;
+        const bool ok = PushToLaneLocked(viaWindows ? winKeyLane_ : kbLane_, viaWindows ? winKeyWakeEvent_ : kbWakeEvent_, item);
         ReleaseSpin(kbGuard_);
         return ok;
     }
@@ -716,18 +785,21 @@ bool ParallelOutputHub::EnqueueDirectBatchItem(const mask::core::OutputBatchItem
 bool ParallelOutputHub::FlushAndDrainForTest(uint32_t timeoutMs) noexcept {
     const uint64_t targetM = mouseLane_.enqueuedCount.load(std::memory_order_acquire);
     const uint64_t targetK = kbLane_.enqueuedCount.load(std::memory_order_acquire);
+    const uint64_t targetW = winKeyLane_.enqueuedCount.load(std::memory_order_acquire);
     const uint64_t targetG = gamepadLane_.enqueuedCount.load(std::memory_order_acquire);
 
     if (mouseWakeEvent_ != nullptr)   (void)SetEvent(mouseWakeEvent_);
     if (kbWakeEvent_ != nullptr)      (void)SetEvent(kbWakeEvent_);
+    if (winKeyWakeEvent_ != nullptr)  (void)SetEvent(winKeyWakeEvent_);
     if (gamepadWakeEvent_ != nullptr) (void)SetEvent(gamepadWakeEvent_);
 
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
     for (;;) {
         const bool doneM = mouseLane_.completedCount.load(std::memory_order_acquire) >= targetM;
         const bool doneK = kbLane_.completedCount.load(std::memory_order_acquire) >= targetK;
+        const bool doneW = winKeyLane_.completedCount.load(std::memory_order_acquire) >= targetW;
         const bool doneG = gamepadLane_.completedCount.load(std::memory_order_acquire) >= targetG;
-        if (doneM && doneK && doneG) {
+        if (doneM && doneK && doneW && doneG) {
             return true;
         }
         if (GetTickCount64() >= deadline) {

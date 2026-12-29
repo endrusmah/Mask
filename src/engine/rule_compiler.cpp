@@ -639,6 +639,7 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
                     ca.vkCode  = (ka.vkCode != 0U) ? ka.vkCode : mask::rules::CodeStringToVk(ka.codeStr);
                     ca.downNs  = MsToNsClamped(ka.downMs);
                     ca.upNs    = MsToNsClamped(ka.upMs);
+                    ca.send    = ka.send;
                     resolveJitter(ka.jitterOverride);
                     if (ka.mode == mask::rules::KeyActionMode::HoldWhileHeld) {
                         cr.hasHoldWhileHeldAction = true;
@@ -876,6 +877,7 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
                 !cr.releaseToAbort) {
                 cr.isAtomicSingleTap = true;
                 cr.atomicTapVk       = a0.vkCode;
+                cr.atomicTapSend     = a0.send;
                 cr.atomicTapDownNs   = static_cast<uint64_t>(
                     std::llround(static_cast<double>(a0.downNs) / static_cast<double>(cr.speedScale)));
             }
@@ -883,6 +885,7 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
                 a0.subMode == static_cast<uint8_t>(mask::rules::KeyActionMode::HoldWhileHeld)) {
                 cr.isPureKeyRemap       = true;
                 cr.remapPrimaryTargetVk = a0.vkCode;
+                cr.remapSend            = a0.send;
             }
         }
 

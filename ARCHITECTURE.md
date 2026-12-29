@@ -5,7 +5,8 @@ gamepad automation. Users compose flows (`Trigger -> Logic -> Actions`) in a mon
 editor. Each edit compiles into an immutable runtime program executed by real-time engine threads,
 and all synthetic input leaves the process through the native HIDMaestro v2.1.0 virtual-HID
 shared-memory transport (never `mouse_event` or `keybd_event`). The one exception is the experimental,
-off-by-default setting "Send input through Windows", which uses `SendInput` (`hid/windows_input`).
+off-by-default setting "Send input through Windows" and key nodes whose "Send with" is Windows, which use
+`SendInput` (`hid/windows_input`).
 
 ---
 
@@ -283,6 +284,13 @@ Mask performs zero process memory reading and zero DLL injection:
   rights. All changes of one report go in one call. A refused call is retried with only what is left, then
   counted as lost. Stop, panic, teardown and switching paths release whatever it holds. Windows gives no sign
   when it drops input meant for an app running as administrator, so that loss cannot be counted.
+  A key node can also choose for itself ("Send with", `KeySend` on `KeyAction`), whatever the setting says. The
+  hub settles the way when the key goes down and keeps it until the key is up (`sendOf_`). Keys that go through
+  Windows have their own lane and thread, so a stalled virtual keyboard never delays them and each keyboard's
+  reports hold only its own keys; order between the two is not guaranteed, and the graph compiler warns when
+  two nodes press one key different ways. With "Send in batches" on, queued changes that are due at the same
+  moment share one `SendInput` call (up to 8 reports), still as separate events in order; off, every change is
+  its own call. Windows confirms none of these, so the delivery counts show arrival as unknown once one is sent.
   `SendInput` was chosen by measurement on 2026-12-29 (F24, 1 to 40 changes per call): a listening app saw a
   single change after about 75 us, against 98 us for `InjectKeyboardInput`, which also refused 40 per call.
 

@@ -103,6 +103,7 @@ enum class ColorModelOpt  : int32_t { Rgb = 0, Hsv = 1, Perceptual = 2 };
 enum class ClickActionOpt : int32_t { Click = 0, Press = 1, Release = 2, Double = 3 };
 enum class ClickTimingOpt : int32_t { HoldRelease = 0, CpsDuty = 1 };
 enum class KeyModeOpt     : int32_t { Tap = 0, HoldFor = 1, Press = 2, Release = 3, FollowTrigger = 4 };
+enum class KeySendOpt     : int32_t { Settings = 0, VirtualKeyboard = 1, Windows = 2 };
 enum class MoveModeOpt    : int32_t { Relative = 0, Absolute = 1 };
 enum class ScrollDirOpt   : int32_t { Up = 0, Down = 1, Left = 2, Right = 3 };
 enum class WarpPlaceOpt   : int32_t { Center = 0, KeepRelative = 1 };
@@ -138,7 +139,7 @@ namespace Cooldown       { enum : uint16_t { DurationMs, Count }; }
 
 namespace MouseClick     { enum : uint16_t { Action, Button, Times, Timing, HoldMs, ReleaseMs, Cps, Duty, Jitter,
                                              DeltaX, DeltaY, Count }; }
-namespace Keystroke      { enum : uint16_t { Key, Mode, HoldMs, Times, GapMs, Jitter, Count }; }
+namespace Keystroke      { enum : uint16_t { Key, Mode, HoldMs, Times, GapMs, Jitter, Send, Batch, Count }; }
 namespace MouseMove      { enum : uint16_t { Mode, Dx, Dy, AbsX, AbsY, DurationMs, Count }; }
 namespace MouseScroll    { enum : uint16_t { Direction, Ticks, Count }; }
 namespace Delay          { enum : uint16_t { Ms, Jitter, Count }; }

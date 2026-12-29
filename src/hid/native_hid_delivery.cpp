@@ -225,8 +225,6 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
 }
 
 NativeHidTransport::EdgeArrival NativeHidTransport::ArrivalOf(HidDeviceRole role, uint8_t code, bool down) noexcept {
-    // Windows takes these on the spot, and reports none of them back.
-    if (role != HidDeviceRole::Gamepad && WindowsInputOn()) return {{1ULL, 0ULL, 0ULL}, true};
     SlotChannel& slot = slots_[static_cast<size_t>(role)];
     if (!TryAcquireSpinBounded(slot.spinGuard, 64U)) return {};
     EdgeArrival out{{1ULL, 0ULL, 0ULL}, true};
@@ -245,6 +243,7 @@ NativeHidTransport::EdgeArrival NativeHidTransport::ArrivalOf(HidDeviceRole role
 }
 
 void NativeHidTransport::SetWindowsInput(bool on) noexcept {
+    if (on) windowsBlocked_.store(false, std::memory_order_release);
     if (windowsInputOn_.exchange(on, std::memory_order_seq_cst) == on) return;
     // New reports already take the other path; a report still being written finishes before its release.
     (void)ReleaseAllNeutral();
@@ -252,6 +251,10 @@ void NativeHidTransport::SetWindowsInput(bool on) noexcept {
 
 SubmitResult NativeHidTransport::SubmitWindowsInput(
     mask::core::OutputBatchItem& item, const SubmitWait& wait) noexcept {
+    if (item.IsKeyboard()) {
+        size_t done = 0U;
+        return SubmitKeyRun(&item, 1U, wait, done);
+    }
     SlotChannel& slot = slots_[item.kind];
     const uint64_t giveUp = __rdtsc() + static_cast<uint64_t>(ackTimeoutUs_.load(std::memory_order_relaxed)) *
         tscTicksPerUs_.load(std::memory_order_relaxed);
@@ -260,9 +263,7 @@ SubmitResult NativeHidTransport::SubmitWindowsInput(
             return SubmitResult::Cancelled;
         }
         uint32_t edges = 0U;
-        const bool done = item.IsMouse()
-            ? windowsInput_.SendMouse(item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, edges)
-            : windowsInput_.SendKeyboard(item.modifiersMask, item.hidKeyCodes, item.keyCount, edges);
+        const bool done = windowsInput_.SendMouse(item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, edges);
         slot.sentEdges.fetch_add(edges, std::memory_order_relaxed);
         slot.acceptedEdges.fetch_add(edges, std::memory_order_relaxed);
         if (!WindowsInputOn()) (void)windowsInput_.ReleaseAll(); // switched off, or torn down, during the call
@@ -271,6 +272,47 @@ SubmitResult NativeHidTransport::SubmitWindowsInput(
             submittedBatches_.fetch_add(1ULL, std::memory_order_release);
             return SubmitResult::Written;
         }
+        // Windows refuses input while the lock screen or an administrator prompt is up.
+        if (wait.mode == SubmitWait::Mode::Immediate || __rdtsc() >= giveUp) return SubmitResult::Busy;
+        Sleep(1U);
+    }
+}
+
+SubmitResult NativeHidTransport::SubmitKeyRun(
+    const mask::core::OutputBatchItem* items, size_t n, const SubmitWait& wait, size_t& done) noexcept {
+    if (n == 0U || windowsBlocked_.load(std::memory_order_seq_cst)) return SubmitResult::Unavailable;
+    SlotChannel& slot = slots_[static_cast<size_t>(HidDeviceRole::Keyboard)];
+    const bool own = items[0].Send() != mask::core::KeySend::Settings;
+    const bool oneCall = items[0].Send() != mask::core::KeySend::WindowsSingle;
+    std::array<WindowsInput::KeyReport, WindowsInput::kMaxRun> reports{};
+    n = (std::min)(n, reports.size());
+    for (size_t i = 0; i < n; ++i) {
+        reports[i].modifiers = items[i].modifiersMask;
+        reports[i].count = items[i].keyCount;
+        for (size_t k = 0; k < reports[i].usages.size(); ++k) reports[i].usages[k] = items[i].hidKeyCodes[k];
+    }
+    const uint64_t giveUp = __rdtsc() + static_cast<uint64_t>(ackTimeoutUs_.load(std::memory_order_relaxed)) *
+        tscTicksPerUs_.load(std::memory_order_relaxed);
+    size_t next = 0U;
+    for (;;) {
+        if (wait.discardBefore != nullptr && wait.discardBefore->load(std::memory_order_acquire) > wait.index) {
+            return SubmitResult::Cancelled;
+        }
+        uint32_t edges = 0U;
+        const size_t took = windowsInput_.SendKeys(&reports[next], n - next, oneCall, edges);
+        if (own && edges != 0U) keysViaWindows_.store(true, std::memory_order_relaxed);
+        next += took;
+        done += took;
+        slot.sentEdges.fetch_add(edges, std::memory_order_relaxed);
+        slot.acceptedEdges.fetch_add(edges, std::memory_order_relaxed);
+        // Switched off, or torn down, during the call.
+        if (windowsBlocked_.load(std::memory_order_seq_cst) || (!own && !WindowsInputOn())) (void)windowsInput_.ReleaseAll();
+        if (took != 0U) submittedPackets_.fetch_add(took, std::memory_order_relaxed);
+        if (next == n) {
+            submittedBatches_.fetch_add(1ULL, std::memory_order_release);
+            return SubmitResult::Written;
+        }
+        if (took != 0U) continue;
         // Windows refuses input while the lock screen or an administrator prompt is up.
         if (wait.mode == SubmitWait::Mode::Immediate || __rdtsc() >= giveUp) return SubmitResult::Busy;
         Sleep(1U);
@@ -310,7 +352,9 @@ mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
         d.driverAccepted = slot.acceptedEdges.load(std::memory_order_relaxed);
         d.sent        = slot.sentEdges.load(std::memory_order_relaxed);
         const bool attached = slot.attached.load(std::memory_order_acquire);
-        const bool viaWindows = WindowsInputOn();
+        // Windows reports none of its own back, so a mix of both ways cannot be checked either.
+        const bool viaWindows = WindowsInputOn() ||
+            (role == HidDeviceRole::Keyboard && keysViaWindows_.load(std::memory_order_relaxed));
         d.live = viaWindows || (attached && controllersLive_.load(std::memory_order_acquire));
         d.confirmationAvailable = !viaWindows && attached && slot.ledger.Heard() && !slot.ledger.Silent(now, silentAfterUs_ * us);
         if (viewsStable && attached && slot.ackView != nullptr) {

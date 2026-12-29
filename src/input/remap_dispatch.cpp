@@ -601,6 +601,7 @@ void RemapEngine::ExecuteCompiledRuleOnDown(
             cmd.timestampTsc = nowTsc;
             cmd.vk           = targetVk;
             cmd.kind         = static_cast<uint8_t>(mask::core::AuxActionKind::KeyDown);
+            cmd.send         = rule.remapSend;
             if (sharedState_.auxOutputQueue.try_push(cmd)) {
                 mask::input::WakeEngine();
             }

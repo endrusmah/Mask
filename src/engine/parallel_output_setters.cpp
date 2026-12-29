@@ -31,11 +31,17 @@ void ParallelOutputHub::NotifyLaneLocked(DeviceLane& lane, HANDLE wakeEvent, uin
     }
 }
 
-uint64_t ParallelOutputHub::PendingEdges(uint16_t vk) const noexcept {
-    const auto& lane = mask::input::InputDispatcher::IsMouseVirtualKey(vk) ? mouseLane_ : kbLane_;
+uint64_t ParallelOutputHub::PendingEdges(uint16_t vk, KeySend send) const noexcept {
+    const auto& lane = mask::input::InputDispatcher::IsMouseVirtualKey(vk) ? mouseLane_
+        : (ResolveSend(send) == KeySend::Device ? kbLane_ : winKeyLane_);
     const auto done = lane.completedCount.load(std::memory_order_acquire);
     const auto sent = lane.enqueuedCount.load(std::memory_order_acquire);
     return sent > done ? sent - done : 0;
+}
+
+KeySend ParallelOutputHub::ResolveSend(KeySend send) noexcept {
+    if (send != KeySend::Settings) return send;
+    return NativeHidTransport::Instance().WindowsInputOn() ? KeySend::Windows : KeySend::Device;
 }
 
 // A worker has only its own rule to delay, so it sits out a full lane for up to ~250 ms (32 ms a try).
@@ -69,6 +75,20 @@ bool ParallelOutputHub::AcquireWithRoom(
     }
 }
 
+// One key change touches one keyboard, but which one is only known under the guard.
+bool ParallelOutputHub::AcquireKeysWithRoom(size_t need, bool release, uint8_t workerId) noexcept {
+    const size_t want = need + (release ? 0U : kHubReleaseReserve);
+    for (int i = 0; i < 4; ++i) {
+        if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, need, release, workerId)) return false;
+        if (winKeyLane_.fifo.has_room(want)) [[likely]] return true;
+        ReleaseSpin(kbGuard_);
+        if (!AcquireWithRoom(kbGuard_, winKeyLane_, winKeyWakeEvent_, need, release, workerId)) return false;
+        if (kbLane_.fifo.has_room(want)) return true;
+        ReleaseSpin(kbGuard_);
+    }
+    return false;
+}
+
 // Everything queued so far is dropped, and the lane thread stops waiting for the device.
 void ParallelOutputHub::StartDiscardLocked(DeviceLane& lane) noexcept {
     lane.discardBefore.store(lane.enqueuedCount.load(std::memory_order_relaxed), std::memory_order_seq_cst);
@@ -85,22 +105,24 @@ bool ParallelOutputHub::KeyboardFull(uint16_t extraVk) const noexcept {
     uint32_t held = 0U;
     for (size_t w = 0U; w < 4U; ++w) {
         for (uint64_t bits = heldKbVkBits_[w]; bits != 0ULL; bits &= bits - 1ULL) {
-            if (ordinary(static_cast<uint16_t>((w << 6U) | FirstSetBitIndex64(bits)))) ++held;
+            const auto vk = static_cast<uint16_t>((w << 6U) | FirstSetBitIndex64(bits));
+            if (ordinary(vk) && ViaWindows(vk) == ViaWindows(extraVk)) ++held;
         }
     }
     return held >= 6U;
 }
 
-bool ParallelOutputHub::TapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept {
-    HubSubmit r = TryTapInstant(worker, tier, vk, ruleIdx);
+bool ParallelOutputHub::TapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx, KeySend send) noexcept {
+    HubSubmit r = TryTapInstant(worker, tier, vk, ruleIdx, send);
     for (int i = 0; i < kFullLaneRetries && r == HubSubmit::Full && worker < kHubWorkerLegacyCoord; ++i) {
-        r = TryTapInstant(worker, tier, vk, ruleIdx);
+        r = TryTapInstant(worker, tier, vk, ruleIdx, send);
     }
     if (r == HubSubmit::Full) CountRejectedPress(vk);
     return r == HubSubmit::Ok;
 }
 
-HubSubmit ParallelOutputHub::TryTapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept {
+HubSubmit ParallelOutputHub::TryTapInstant(
+    uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx, KeySend send) noexcept {
     using mask::input::InputDispatcher;
     using mask::core::OutputBatchItem;
     if (worker >= kMaxHubWorkers || !vk || vk > 255U || InputDispatcher::IsWheelVirtualKey(vk))
@@ -109,9 +131,8 @@ HubSubmit ParallelOutputHub::TryTapInstant(uint8_t worker, uint8_t tier, uint16_
     const uint32_t bit = mouse ? mask::bridge::hm::VkToHMMouseButtonBit(vk) : 0U;
     if (mouse && !bit) return HubSubmit::Refused;
     auto& guard = mouse ? mouseGuard_ : kbGuard_;
-    auto& lane = mouse ? mouseLane_ : kbLane_;
-    const HANDLE event = mouse ? mouseWakeEvent_ : kbWakeEvent_;
-    if (!AcquireWithRoom(guard, lane, event, 2U, false, worker)) return HubSubmit::Full;
+    if (!(mouse ? AcquireWithRoom(guard, mouseLane_, mouseWakeEvent_, 2U, false, worker)
+                : AcquireKeysWithRoom(2U, false, worker))) return HubSubmit::Full;
 
     // Tapping something already held: let go and press again, so the target sees one more press and
     // the hold carries on. A higher-priority hold still wins.
@@ -120,6 +141,9 @@ HubSubmit ParallelOutputHub::TryTapInstant(uint8_t worker, uint8_t tier, uint16_
         ReleaseSpin(guard);
         return HubSubmit::Ok;
     }
+    if (!held && !mouse) sendOf_[vk] = ResolveSend(send);
+    auto& lane = mouse ? mouseLane_ : KeyLane(vk);
+    const HANDLE event = mouse ? mouseWakeEvent_ : KeyWake(vk);
     if (!held && !mouse && KeyboardFull(vk)) {
         ReleaseSpin(guard);
         return HubSubmit::Full;
@@ -135,9 +159,9 @@ HubSubmit ParallelOutputHub::TryTapInstant(uint8_t worker, uint8_t tier, uint16_
         auto& word = heldKbVkBits_[vk >> 6U];
         const auto saved = word;
         word |= 1ULL << (vk & 63U);
-        down = BuildKeyboardBatchItemLocked(exclude, now, 0, ruleIdx, sim);
+        down = BuildKeyboardBatchItemLocked(vk, exclude, now, 0, ruleIdx, sim);
         word &= ~(1ULL << (vk & 63U));
-        up = BuildKeyboardBatchItemLocked(exclude, now, 0, ruleIdx, sim);
+        up = BuildKeyboardBatchItemLocked(vk, exclude, now, 0, ruleIdx, sim);
         word = saved;
     }
     OutputBatchItem& first = held ? up : down;
@@ -194,6 +218,7 @@ bool ParallelOutputHub::PushToLaneLocked(
 }
 
 mask::core::OutputBatchItem ParallelOutputHub::BuildKeyboardBatchItemLocked(
+    uint16_t ofVk,
     const uint64_t excludeMask[4],
     uint64_t nowTsc,
     uint64_t benchToken,
@@ -210,6 +235,7 @@ mask::core::OutputBatchItem ParallelOutputHub::BuildKeyboardBatchItemLocked(
             const uint32_t bitIdx = FirstSetBitIndex64(bits);
             bits &= (bits - 1ULL);
             const uint16_t vk = static_cast<uint16_t>((w << 6U) | bitIdx);
+            if (ViaWindows(vk) != ViaWindows(ofVk)) continue;
             const uint16_t packed = kVkToHidAndMod[vk];
             const uint8_t modBit = static_cast<uint8_t>(packed >> 8U);
             if (modBit != 0U) {
@@ -232,7 +258,7 @@ mask::core::OutputBatchItem ParallelOutputHub::BuildKeyboardBatchItemLocked(
         }
     }
 
-    return mask::core::OutputBatchItem::MakeKeyboard(
+    mask::core::OutputBatchItem item = mask::core::OutputBatchItem::MakeKeyboard(
         modifiersMask,
         keys.data(),
         keyCount,
@@ -242,6 +268,8 @@ mask::core::OutputBatchItem ParallelOutputHub::BuildKeyboardBatchItemLocked(
         0U,
         isSim
     );
+    item.keySend = static_cast<uint8_t>(sendOf_[ofVk & 0xFFU]);
+    return item;
 }
 
 mask::core::OutputBatchItem ParallelOutputHub::BuildGamepadMergedItemLocked(
@@ -338,11 +366,12 @@ bool ParallelOutputHub::SetKeyDown(
     uint8_t tier,
     uint16_t vk,
     int32_t ruleIdx,
-    uint64_t benchToken
+    uint64_t benchToken,
+    KeySend send
 ) noexcept {
-    HubSubmit r = TryKeyDown(workerId, tier, vk, ruleIdx, benchToken);
+    HubSubmit r = TryKeyDown(workerId, tier, vk, ruleIdx, benchToken, send);
     for (int i = 0; i < kFullLaneRetries && r == HubSubmit::Full && workerId < kHubWorkerLegacyCoord; ++i) {
-        r = TryKeyDown(workerId, tier, vk, ruleIdx, benchToken);
+        r = TryKeyDown(workerId, tier, vk, ruleIdx, benchToken, send);
     }
     if (r == HubSubmit::Full) CountRejectedPress(NormalizeHubVk(vk));
     return r == HubSubmit::Ok;
@@ -353,7 +382,8 @@ HubSubmit ParallelOutputHub::TryKeyDown(
     uint8_t tier,
     uint16_t vk,
     int32_t ruleIdx,
-    uint64_t benchToken
+    uint64_t benchToken,
+    KeySend send
 ) noexcept {
     if (workerId >= kMaxHubWorkers) {
         return HubSubmit::Refused;
@@ -434,8 +464,9 @@ HubSubmit ParallelOutputHub::TryKeyDown(
     }
 
     // Keyboard lane
-    if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, false, workerId)) return HubSubmit::Full;
+    if (!AcquireKeysWithRoom(2U, false, workerId)) return HubSubmit::Full;
     const uint8_t prevTier = activeTier_[normVk];
+    if (prevTier == kHubUnheldTier) sendOf_[normVk] = ResolveSend(send);
     if (prevTier == kHubUnheldTier && KeyboardFull(normVk)) {
         ReleaseSpin(kbGuard_);
         return HubSubmit::Full;
@@ -455,10 +486,10 @@ HubSubmit ParallelOutputHub::TryKeyDown(
         }
         const uint64_t noExclude[4]{};
         mask::core::OutputBatchItem pressItem = BuildKeyboardBatchItemLocked(
-            noExclude, nowTsc, benchToken, ruleIdx, isSim);
+            normVk, noExclude, nowTsc, benchToken, ruleIdx, isSim);
         pressItem.SetTransition(true);
         sharedState_.activeKeyModifierMask.store(pressItem.modifiersMask, std::memory_order_release);
-        ok = PushToLaneLocked(kbLane_, kbWakeEvent_, pressItem);
+        ok = PushToLaneLocked(KeyLane(normVk), KeyWake(normVk), pressItem);
     } else if (clampedTier > prevTier) {
         activeTier_[normVk] = clampedTier;
         if (!isSim) {
@@ -468,18 +499,18 @@ HubSubmit ParallelOutputHub::TryKeyDown(
         uint64_t excludeMask[4]{};
         excludeMask[normVk >> 6U] = (1ULL << (normVk & 63U));
         mask::core::OutputBatchItem relItem = BuildKeyboardBatchItemLocked(
-            excludeMask, nowTsc, 0ULL, ruleIdx, isSim);
+            normVk, excludeMask, nowTsc, 0ULL, ruleIdx, isSim);
         relItem.SetTransition(true);
         relItem.SetRequireAck(true);
 
         const uint64_t noExclude[4]{};
         mask::core::OutputBatchItem pressItem = BuildKeyboardBatchItemLocked(
-            noExclude, nowTsc, benchToken, ruleIdx, isSim);
+            normVk, noExclude, nowTsc, benchToken, ruleIdx, isSim);
         pressItem.SetTransition(true);
         sharedState_.activeKeyModifierMask.store(pressItem.modifiersMask, std::memory_order_release);
 
-        ok = PushToLaneLocked(kbLane_, kbWakeEvent_, relItem) &&
-             PushToLaneLocked(kbLane_, kbWakeEvent_, pressItem);
+        ok = PushToLaneLocked(KeyLane(normVk), KeyWake(normVk), relItem) &&
+             PushToLaneLocked(KeyLane(normVk), KeyWake(normVk), pressItem);
     }
 
     ReleaseSpin(kbGuard_);
@@ -560,7 +591,7 @@ bool ParallelOutputHub::SetKeyUp(
     }
 
     // Keyboard lane
-    if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, true, workerId)) AcquireSpin(kbGuard_);
+    if (!AcquireKeysWithRoom(2U, true, workerId)) AcquireSpin(kbGuard_);
     const uint8_t prevTier = activeTier_[normVk];
     tierOwners_[normVk][clampedTier] &= ~workerBit;
     const uint8_t newHighestTier = HighestOwnerTier(tierOwners_[normVk]);
@@ -579,10 +610,10 @@ bool ParallelOutputHub::SetKeyUp(
             }
             const uint64_t noExclude[4]{};
             mask::core::OutputBatchItem relItem = BuildKeyboardBatchItemLocked(
-                noExclude, nowTsc, benchToken, ruleIdx, isSim);
+                normVk, noExclude, nowTsc, benchToken, ruleIdx, isSim);
             relItem.SetTransition(true);
             sharedState_.activeKeyModifierMask.store(relItem.modifiersMask, std::memory_order_release);
-            ok = PushToLaneLocked(kbLane_, kbWakeEvent_, relItem);
+            ok = PushToLaneLocked(KeyLane(normVk), KeyWake(normVk), relItem);
         } else if (newHighestTier < prevTier) {
             activeTier_[normVk] = newHighestTier;
             if (!isSim) {
@@ -592,18 +623,18 @@ bool ParallelOutputHub::SetKeyUp(
             uint64_t excludeMask[4]{};
             excludeMask[normVk >> 6U] = (1ULL << (normVk & 63U));
             mask::core::OutputBatchItem relItem = BuildKeyboardBatchItemLocked(
-                excludeMask, nowTsc, 0ULL, ruleIdx, isSim);
+                normVk, excludeMask, nowTsc, 0ULL, ruleIdx, isSim);
             relItem.SetTransition(true);
             relItem.SetRequireAck(true);
 
             const uint64_t noExclude[4]{};
             mask::core::OutputBatchItem pressItem = BuildKeyboardBatchItemLocked(
-                noExclude, nowTsc, benchToken, ruleIdx, isSim);
+                normVk, noExclude, nowTsc, benchToken, ruleIdx, isSim);
             pressItem.SetTransition(true);
             sharedState_.activeKeyModifierMask.store(pressItem.modifiersMask, std::memory_order_release);
 
-            ok = PushToLaneLocked(kbLane_, kbWakeEvent_, relItem) &&
-                 PushToLaneLocked(kbLane_, kbWakeEvent_, pressItem);
+            ok = PushToLaneLocked(KeyLane(normVk), KeyWake(normVk), relItem) &&
+                 PushToLaneLocked(KeyLane(normVk), KeyWake(normVk), pressItem);
         }
     }
 
@@ -844,7 +875,15 @@ bool ParallelOutputHub::SetSeamlessSwap(
     }
 
     // Both keyboard on same device (atomic single-frame swap for SOCD)
-    if (!AcquireWithRoom(kbGuard_, kbLane_, kbWakeEvent_, 2U, true, workerId)) AcquireSpin(kbGuard_);
+    if (!AcquireKeysWithRoom(2U, true, workerId)) AcquireSpin(kbGuard_);
+    if (activeTier_[prsVk] == kHubUnheldTier) sendOf_[prsVk] = ResolveSend(KeySend::Settings);
+    if (activeTier_[relVk] != kHubUnheldTier && ViaWindows(relVk) != ViaWindows(prsVk)) {
+        // The two keys go out different ways: press first so there is no gap, then release.
+        ReleaseSpin(kbGuard_);
+        const bool pressed  = SetKeyDown(workerId, tier, prsVk, ruleIdx);
+        const bool released = SetKeyUp(workerId, tier, relVk, ruleIdx);
+        return pressed && released;
+    }
     {
         // The released key frees its slot only if nobody else holds it.
         const uint64_t relBit = 1ULL << (relVk & 63U);
@@ -912,18 +951,18 @@ bool ParallelOutputHub::SetSeamlessSwap(
     bool ok = true;
     if (needPreEdge) {
         mask::core::OutputBatchItem preRel = BuildKeyboardBatchItemLocked(
-            edgeExclude, nowTsc, 0ULL, ruleIdx, isSim);
+            prsVk, edgeExclude, nowTsc, 0ULL, ruleIdx, isSim);
         preRel.SetTransition(true);
         preRel.SetRequireAck(true);
-        ok = PushToLaneLocked(kbLane_, kbWakeEvent_, preRel);
+        ok = PushToLaneLocked(KeyLane(prsVk), KeyWake(prsVk), preRel);
     }
 
     const uint64_t noExclude[4]{};
     mask::core::OutputBatchItem swapItem = BuildKeyboardBatchItemLocked(
-        noExclude, nowTsc, 0ULL, ruleIdx, isSim);
+        prsVk, noExclude, nowTsc, 0ULL, ruleIdx, isSim);
     swapItem.SetTransition(true);
     sharedState_.activeKeyModifierMask.store(swapItem.modifiersMask, std::memory_order_release);
-    ok = ok && PushToLaneLocked(kbLane_, kbWakeEvent_, swapItem);
+    ok = ok && PushToLaneLocked(KeyLane(prsVk), KeyWake(prsVk), swapItem);
 
     ReleaseSpin(kbGuard_);
     return ok;

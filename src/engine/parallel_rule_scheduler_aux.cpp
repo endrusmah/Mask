@@ -71,7 +71,7 @@ void ParallelRuleScheduler::ExecuteAuxOutputCommand(const mask::core::AuxOutputC
     switch (static_cast<mask::core::AuxActionKind>(cmd.kind)) {
         case mask::core::AuxActionKind::KeyDown:
             if (cmd.vk != 0U) {
-                (void)outputHub_.SetKeyDown(kCoordinatorWorkerId, 1U, cmd.vk);
+                (void)outputHub_.SetKeyDown(kCoordinatorWorkerId, 1U, cmd.vk, -1, 0ULL, cmd.send);
             }
             break;
 

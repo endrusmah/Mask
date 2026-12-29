@@ -361,6 +361,16 @@ public:
     // administrator rights. Switching lets go of whatever the other path still holds.
     void SetWindowsInput(bool on) noexcept;
     [[nodiscard]] bool WindowsInputOn() const noexcept { return windowsInputOn_.load(std::memory_order_acquire); }
+    // A key action can ask for either way itself, whatever the setting says.
+    [[nodiscard]] bool UsesWindowsInput(const mask::core::OutputBatchItem& item) const noexcept {
+        if (item.IsGamepad()) return false;
+        if (!item.IsKeyboard() || item.Send() == mask::core::KeySend::Settings) return WindowsInputOn();
+        return item.Send() != mask::core::KeySend::Device;
+    }
+    // Consecutive key reports for Windows, sent without merging any (see WindowsInput::SendKeys). `done`
+    // grows by the reports Windows took, also when the result is not Written.
+    [[nodiscard]] SubmitResult SubmitKeyRun(
+        const mask::core::OutputBatchItem* items, size_t n, const SubmitWait& wait, size_t& done) noexcept;
     // Mouse and keyboard output reaches real apps right now.
     [[nodiscard]] bool CanReachApps() const noexcept { return AreControllersLive() || WindowsInputOn(); }
 
@@ -561,9 +571,6 @@ private:
     SubmitResult SubmitNeutralLocked(SlotChannel& slot, size_t roleIdx) noexcept;
 
     [[nodiscard]] SubmitResult SubmitWindowsInput(mask::core::OutputBatchItem& item, const SubmitWait& wait) noexcept;
-    [[nodiscard]] bool UsesWindowsInput(const mask::core::OutputBatchItem& item) const noexcept {
-        return !item.IsGamepad() && WindowsInputOn();
-    }
 
     uint8_t RefreshKeyboardLeds(SlotChannel& kbSlot) const noexcept;
 
@@ -581,6 +588,8 @@ private:
     std::atomic<bool>     loopbackActive_{false};
     std::atomic<bool>     simulateOnly_{false};
     std::atomic<bool>     windowsInputOn_{false};
+    std::atomic<bool>     windowsBlocked_{false};  // torn down: nothing goes to Windows until the next start
+    std::atomic<bool>     keysViaWindows_{false};  // a key action sent through Windows by its own choice
     WindowsInput          windowsInput_{};
     std::atomic<bool>     ackWaitEnabled_{false};
     std::atomic<uint64_t> tscTicksPerUs_{3000ULL};

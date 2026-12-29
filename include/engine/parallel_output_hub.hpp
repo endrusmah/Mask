@@ -27,6 +27,8 @@ inline constexpr uint8_t kHubWorkerBench        = 59U;
 
 inline constexpr uint8_t kHubUnheldTier         = 0xFFU;
 
+using mask::core::KeySend;
+
 // Lane entries only releases may use, so a full lane can refuse presses but never strands one held.
 inline constexpr size_t  kHubReleaseReserve     = 512U;
 // How far timed and repeating rules may run ahead of the device, in edges.
@@ -46,7 +48,7 @@ enum class HubPriorityTier : uint8_t {
 };
 
 /**
- * @brief 3-Lane Parallel Output Hub (Mouse / Keyboard / Gamepad) with MMCSS "Pro Audio"
+ * @brief Parallel Output Hub (Mouse / Keyboard / Keyboard through Windows / Gamepad) with MMCSS "Pro Audio"
  *        dedicated device threads, adaptive HID ack pacing, and priority-tiered 64-worker
  *        ownership bitmask compositing.
  */
@@ -73,21 +75,27 @@ public:
 
     // ---- Priority-Tiered Per-Worker Compositor --------------------------------------
     // Only for zero-duration taps. A held key still uses the tier compositor.
-    [[nodiscard]] uint64_t PendingEdges(uint16_t vk) const noexcept;
+    [[nodiscard]] uint64_t PendingEdges(uint16_t vk, KeySend send = KeySend::Settings) const noexcept;
 
     // Try* tell "full, try again" from "never", so a caller that can wait loses nothing. The bool
     // versions below count a refused press in DeliveryStats::rejected.
-    [[nodiscard]] HubSubmit TryTapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept;
+    [[nodiscard]] HubSubmit TryTapInstant(
+        uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx, KeySend send = KeySend::Settings) noexcept;
     [[nodiscard]] HubSubmit TryKeyDown(
-        uint8_t workerId, uint8_t tier, uint16_t vk, int32_t ruleIdx = -1, uint64_t benchToken = 0ULL) noexcept;
+        uint8_t workerId, uint8_t tier, uint16_t vk, int32_t ruleIdx = -1, uint64_t benchToken = 0ULL,
+        KeySend send = KeySend::Settings) noexcept;
     static void CountRejectedPress(uint16_t vk) noexcept;
-    bool TapInstant(uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx) noexcept;
+    bool TapInstant(
+        uint8_t worker, uint8_t tier, uint16_t vk, int32_t ruleIdx, KeySend send = KeySend::Settings) noexcept;
+    // `send` only matters for the press that puts a keyboard key down: every later change of that key,
+    // its release included, goes the same way. Mouse buttons follow the setting.
     bool SetKeyDown(
         uint8_t workerId,
         uint8_t tier,
         uint16_t vk,
         int32_t ruleIdx = -1,
-        uint64_t benchToken = 0ULL
+        uint64_t benchToken = 0ULL,
+        KeySend send = KeySend::Settings
     ) noexcept;
 
     bool SetKeyUp(
@@ -202,9 +210,17 @@ private:
     [[nodiscard]] bool AcquireWithRoom(
         std::atomic_flag& guard, DeviceLane& lane, HANDLE wakeEvent, size_t need, bool release, uint8_t workerId) noexcept;
     uint64_t stallGiveUpUs_{2'000'000ULL}; // device silent this long = its backlog is lost (shorter in tests)
+    [[nodiscard]] static KeySend ResolveSend(KeySend send) noexcept; // never Settings
+    [[nodiscard]] bool ViaWindows(uint16_t vk) const noexcept { return sendOf_[vk & 0xFFU] >= KeySend::Windows; }
+    [[nodiscard]] DeviceLane& KeyLane(uint16_t vk) noexcept { return ViaWindows(vk) ? winKeyLane_ : kbLane_; }
+    [[nodiscard]] HANDLE KeyWake(uint16_t vk) const noexcept { return ViaWindows(vk) ? winKeyWakeEvent_ : kbWakeEvent_; }
+    // Takes kbGuard_ once both keyboard lanes have room.
+    [[nodiscard]] bool AcquireKeysWithRoom(size_t need, bool release, uint8_t workerId) noexcept;
     [[nodiscard]] bool KeyboardFull(uint16_t extraVk) const noexcept;
     void StartDiscardLocked(DeviceLane& lane) noexcept;
     [[nodiscard]] bool WaitForEdgeSpacing(DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept;
+    [[nodiscard]] uint64_t EdgeDueTsc(
+        const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
     void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
     void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
@@ -213,7 +229,9 @@ private:
         const mask::core::OutputBatchItem& item
     ) noexcept;
 
+    // What the keyboard `vk` goes out on should hold down now.
     [[nodiscard]] mask::core::OutputBatchItem BuildKeyboardBatchItemLocked(
+        uint16_t vk,
         const uint64_t excludeMask[4],
         uint64_t nowTsc,
         uint64_t benchToken,
@@ -244,10 +262,12 @@ private:
 
     HANDLE mouseWakeEvent_{nullptr};
     HANDLE kbWakeEvent_{nullptr};
+    HANDLE winKeyWakeEvent_{nullptr};
     HANDLE gamepadWakeEvent_{nullptr};
 
     std::thread mouseThread_{};
     std::thread keyboardThread_{};
+    std::thread winKeyThread_{};
     std::thread gamepadThread_{};
 
     alignas(mask::core::kCacheLineSize) std::atomic_flag mouseGuard_   = ATOMIC_FLAG_INIT;
@@ -264,6 +284,7 @@ private:
 
     // Keyboard-guarded state
     uint64_t heldKbVkBits_[4]{};
+    std::array<KeySend, 256> sendOf_{}; // how each key went down (Device, Windows or WindowsSingle)
 
     // Gamepad-guarded state
     std::array<GamepadContribution, kMaxHubWorkers> gamepadSlots_{};
@@ -272,6 +293,7 @@ private:
     // Isolated per-device SPSC lanes
     DeviceLane mouseLane_{};
     DeviceLane kbLane_{};
+    DeviceLane winKeyLane_{}; // keys that go through Windows, so neither way waits for the other
     DeviceLane gamepadLane_{};
 };
 

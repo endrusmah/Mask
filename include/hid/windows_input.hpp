@@ -1,8 +1,8 @@
 #pragma once
 
-// WindowsInput: the experimental "send input through Windows" path, and the only place Mask calls SendInput.
-// Off unless the user turns it on. It takes the same full-state reports as the virtual devices and sends
-// Windows only what changed, all of one report in one call.
+// WindowsInput: the "send through Windows" path, and the only place Mask calls SendInput. Used only when the
+// user picks it, for one key node or in Settings. It takes the same full-state reports as the virtual
+// devices and sends Windows only what changed.
 
 #include <windows.h>
 #include <array>
@@ -16,6 +16,19 @@ public:
     using SendFn = UINT(WINAPI*)(UINT, LPINPUT, int);
 
     explicit WindowsInput(SendFn send = &::SendInput) noexcept : send_(send) {}
+
+    struct KeyReport {
+        uint8_t                modifiers{0};
+        uint8_t                count{0};
+        std::array<uint8_t, 6> usages{};
+    };
+    static constexpr size_t kMaxRun = 8U; // reports in one SendKeys
+
+    // Sends the changes from each report to the next, in order and without merging any: all in one call, or
+    // one call per change. Returns how many reports Windows took whole; call again with the rest.
+    [[nodiscard]] size_t SendKeys(const KeyReport* reports, size_t n, bool oneCall, uint32_t& edges) noexcept;
+    // Tests only, while nothing is being sent.
+    void SetSender(SendFn send) noexcept { send_ = send; }
 
     // True once Windows has taken every change. False if some are left: calling again with the same report
     // sends only those. `edges` grows by the key or button changes Windows took.
@@ -33,7 +46,7 @@ public:
     [[nodiscard]] static bool RunSelfTest() noexcept;
 
 private:
-    static constexpr size_t kMaxKeyEvents = 32U;
+    static constexpr size_t kMaxKeyEvents = 32U; // one report changes 28 at most: six keys and eight modifiers each way
 
     [[nodiscard]] static INPUT KeyEvent(uint8_t usage, bool down) noexcept;
     [[nodiscard]] static INPUT ButtonEvent(uint32_t button, bool down) noexcept;

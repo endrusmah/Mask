@@ -778,6 +778,19 @@ void FlowEmitter::EmitMouseClick(const GraphNode& n) {
 
 void FlowEmitter::EmitKeystroke(const GraphNode& n) {
     namespace P = p::Keystroke;
+    using mask::core::KeySend;
+    KeySend send = KeySend::Settings;
+    switch (static_cast<KeySendOpt>(ParamInt(n, P::Send))) {
+    case KeySendOpt::VirtualKeyboard: send = KeySend::Device; break;
+    case KeySendOpt::Windows: send = ParamInt(n, P::Batch) != 0 ? KeySend::Windows : KeySend::WindowsSingle; break;
+    case KeySendOpt::Settings:
+    default: break;
+    }
+    const auto makeKey = [send](KeyActionMode mode, uint16_t key, double downMs, double upMs, uint8_t jitterPct) {
+        ActionNode a = MakeKey(mode, key, downMs, upMs, jitterPct);
+        a.keyAction.send = send;
+        return a;
+    };
     const auto vk = static_cast<uint16_t>(ParamInt(n, P::Key));
     if (vk == 0U) {
         Diag(DiagSeverity::Warning, n.id, kInvalidLink, L"Pick a key to press");
@@ -789,24 +802,24 @@ void FlowEmitter::EmitKeystroke(const GraphNode& n) {
     case KeyModeOpt::Tap: {
         const auto times = static_cast<uint32_t>(std::clamp(ParamInt(n, P::Times), 1, 100000));
         if (times <= 1U) {
-            Push(MakeKey(KeyActionMode::Tap, vk, hold, 0.0, jitter), n.id);
+            Push(makeKey(KeyActionMode::Tap, vk, hold, 0.0, jitter), n.id);
             return;
         }
         ActionNode loop = Kind(ActionNodeKind::LoopStart);
         loop.loopStart.count = times;
         Push(std::move(loop), n.id);
-        Push(MakeKey(KeyActionMode::Tap, vk, hold, ParamNum(n, P::GapMs), jitter), n.id);
+        Push(makeKey(KeyActionMode::Tap, vk, hold, ParamNum(n, P::GapMs), jitter), n.id);
         Push(Kind(ActionNodeKind::LoopEnd), kInvalidNode);
         return;
     }
     case KeyModeOpt::HoldFor:
-        Push(MakeKey(KeyActionMode::Tap, vk, hold, 0.0, jitter), n.id);
+        Push(makeKey(KeyActionMode::Tap, vk, hold, 0.0, jitter), n.id);
         return;
     case KeyModeOpt::Press:
-        Push(MakeKey(KeyActionMode::DownOnly, vk, 0.0, 0.0, 0U), n.id);
+        Push(makeKey(KeyActionMode::DownOnly, vk, 0.0, 0.0, 0U), n.id);
         return;
     case KeyModeOpt::Release:
-        Push(MakeKey(KeyActionMode::UpOnly, vk, 0.0, 0.0, 0U), n.id);
+        Push(makeKey(KeyActionMode::UpOnly, vk, 0.0, 0.0, 0U), n.id);
         return;
     case KeyModeOpt::FollowTrigger:
     default:
@@ -814,7 +827,7 @@ void FlowEmitter::EmitKeystroke(const GraphNode& n) {
             Diag(DiagSeverity::Warning, n.id, kInvalidLink,
                  L"Follow trigger works when the trigger fires While held");
         }
-        Push(MakeKey(KeyActionMode::HoldWhileHeld, vk, 0.0, 0.0, 0U), n.id);
+        Push(makeKey(KeyActionMode::HoldWhileHeld, vk, 0.0, 0.0, 0U), n.id);
         return;
     }
 }

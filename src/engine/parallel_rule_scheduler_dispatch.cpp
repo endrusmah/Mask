@@ -260,7 +260,7 @@ void ParallelRuleScheduler::EvaluateCompositeAndAlwaysActive(
                                                       : (isToggleDynamic ? "Toggle+Cond Rising" : "Hold+Cond Rising"));
             } else {
                 // Held-true completion: re-arm/fire cleanly when no worker is running & cooldown ready
-                if (r.isAtomicSingleTap && outputHub_.PendingEdges(r.atomicTapVk) >= mask::hid::kHubPacedBacklog) continue;
+                if (r.isAtomicSingleTap && outputHub_.PendingEdges(r.atomicTapVk, r.atomicTapSend) >= mask::hid::kHubPacedBacklog) continue;
                 const bool atomicReleasePending =
                     r.isAtomicSingleTap && HasActiveAuxTimedReleaseForVk(r.atomicTapVk);
                 if (!isContinuousHold &&
@@ -322,14 +322,16 @@ void ParallelRuleScheduler::TriggerRuleChain(
             !mask::input::InputDispatcher::IsWheelVirtualKey(rule.atomicTapVk) &&
             !HasActiveAuxTimedReleaseForVk(rule.atomicTapVk)) {
             (void)outputHub_.TapInstant(kCoordinatorWorkerId, static_cast<uint8_t>(rule.priority),
-                                        rule.atomicTapVk, static_cast<int32_t>(ruleIndex));
+                                        rule.atomicTapVk, static_cast<int32_t>(ruleIndex), rule.atomicTapSend);
             return;
         }
         (void)outputHub_.SetKeyDown(
             kCoordinatorWorkerId,
             static_cast<uint8_t>(rule.priority),
             rule.atomicTapVk,
-            static_cast<int32_t>(ruleIndex));
+            static_cast<int32_t>(ruleIndex),
+            0ULL,
+            rule.atomicTapSend);
         if (!mask::input::InputDispatcher::IsWheelVirtualKey(rule.atomicTapVk)) {
             const uint64_t downNsEff = (rule.atomicTapDownNs > 0ULL)
                 ? rule.atomicTapDownNs

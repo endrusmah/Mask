@@ -326,6 +326,22 @@ GraphCompileResult CompileGraph(const GraphData& data, const std::string& profil
         cc.chain.conditions.nodes.push_back(MakeVarCondition(FlowOffVar(group), CompareOp::Eq, 0.0));
     }
 
+    // A key pressed two ways at once: the ways do not wait for each other, so its presses could mix.
+    std::unordered_map<int, int> sendOfKey;
+    for (const GraphNode& n : data.nodes) {
+        namespace P = p::Keystroke;
+        if (n.kind != NodeKind::Keystroke || n.disabled || !touched.contains(n.id) ||
+            static_cast<KeyModeOpt>(static_cast<int>(ParamNum(n, P::Mode))) == KeyModeOpt::Release) {
+            continue;
+        }
+        const int send = static_cast<int>(ParamNum(n, P::Send));
+        const auto [it, first] = sendOfKey.try_emplace(static_cast<int>(ParamNum(n, P::Key)), send);
+        if (!first && it->second != send) {
+            r.diagnostics.push_back({DiagSeverity::Warning, n.id, kInvalidLink,
+                                     L"Another node presses this key with a different Send with; pick the same in both"});
+        }
+    }
+
     // Diagnostics for nodes no enabled trigger reaches.
     for (const GraphNode& n : data.nodes) {
         if (!IsTriggerKind(n.kind) && !touched.contains(n.id)) {

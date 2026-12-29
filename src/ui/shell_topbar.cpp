@@ -94,9 +94,9 @@ namespace shell {
 
 StatusText DescribeStatus(const UiFrame& f) noexcept {
     if (f.hardware == HardwareState::AdminRequired) {
-        return {L"Needs administrator", L"Mask can't send input yet",
+        return {L"Needs administrator", L"Virtual mouse and keyboard are off",
                 L"Its virtual mouse and keyboard need administrator rights. Restart Mask as administrator to turn them on. "
-                L"You can keep editing until then.", true};
+                L"Until then, only keys set to send with Windows work.", true};
     }
     if (f.hardware == HardwareState::Disconnected) {
         return {L"Not connected", L"Virtual devices are not connected",

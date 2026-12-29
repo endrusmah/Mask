@@ -159,6 +159,11 @@ public:
         return true;
     }
 
+    // Stands in for Windows, so nothing is typed into real apps.
+    static void SetSender(WindowsInput::SendFn send) { NativeHidTransport::Instance().windowsInput_.SetSender(send); }
+    static void SetBlocked(bool on) { NativeHidTransport::Instance().windowsBlocked_.store(on); }
+    static void ForgetWindowsKeys() { NativeHidTransport::Instance().keysViaWindows_.store(false); }
+
     std::unique_ptr<mask::core::EngineSharedState> state{};
     std::unique_ptr<ParallelOutputHub> hub{};
 
@@ -527,7 +532,8 @@ class ToggleFlow {
 public:
     // `watch` adds a second loop beside it that never waits: G is held while Q is down, else let go.
     // `stopOnRelease` is the profile's "When released: stop", which must not end a toggled flow.
-    ToggleFlow(RegistrationRig& rig, double downMs, double upMs, bool watch = false, bool stopOnRelease = false) : rig_(rig) {
+    ToggleFlow(RegistrationRig& rig, double downMs, double upMs, bool watch = false, bool stopOnRelease = false,
+               KeySend send = KeySend::Settings) : rig_(rig) {
         using namespace mask::rules;
         RuleProfile prof{};
         prof.EnsureBaseLayer();
@@ -544,6 +550,7 @@ public:
         tap.keyAction.vkCode = 'F';
         tap.keyAction.downMs = downMs;
         tap.keyAction.upMs = upMs;
+        tap.keyAction.send = send;
         ActionNode end{};
         end.kind = ActionNodeKind::LoopEnd;
         rc.settings.releaseToAbort = stopOnRelease;
@@ -730,6 +737,134 @@ private:
         ? true : Fail("repeats of a held key", true);
 }
 
+// What the stand-in for Windows was given. `calls` counts SendInput calls that took something.
+struct FakeWindows {
+    std::mutex lock;
+    std::vector<std::pair<uint16_t, bool>> got; // scan code, down
+    std::vector<Clock::time_point> at;
+    uint32_t calls{0};
+    std::atomic<int> refuse{0};       // calls to refuse first
+    std::atomic<uint32_t> stallMs{0}; // the next call takes this long, so more input piles up behind it
+
+    static FakeWindows& Get() { static FakeWindows f; return f; }
+    static UINT WINAPI Send(UINT n, LPINPUT in, int) {
+        auto& f = Get();
+        if (const uint32_t ms = f.stallMs.exchange(0U); ms != 0U) Sleep(ms);
+        if (f.refuse.load() > 0) { f.refuse.fetch_sub(1); return 0U; }
+        const std::lock_guard g(f.lock);
+        for (UINT i = 0; i < n; ++i) {
+            f.got.emplace_back(in[i].ki.wScan, (in[i].ki.dwFlags & KEYEVENTF_KEYUP) == 0U);
+            f.at.push_back(Clock::now());
+        }
+        ++f.calls;
+        return n;
+    }
+    void Clear() { const std::lock_guard g(lock); got.clear(); at.clear(); calls = 0U; }
+    [[nodiscard]] bool Is(std::initializer_list<std::pair<uint16_t, bool>> want) {
+        const std::lock_guard g(lock);
+        return std::equal(got.begin(), got.end(), want.begin(), want.end());
+    }
+};
+
+// Each key goes out, and is let go of, the way its own node asked for; batching never merges or reorders.
+[[nodiscard]] bool KeysChooseTheirWay() {
+    constexpr uint16_t kA = 0x1EU, kS = 0x1FU, kD = 0x20U; // scan codes
+    struct Swap {
+        Swap() { RegistrationRig::SetSender(&FakeWindows::Send); }
+        ~Swap() {
+            (void)NativeHidTransport::Instance().ReleaseAllNeutral();
+            RegistrationRig::SetBlocked(false);
+            RegistrationRig::ForgetWindowsKeys();
+            RegistrationRig::SetSender(&::SendInput);
+        }
+    } const swap;
+    auto& win = FakeWindows::Get();
+    auto& transport = NativeHidTransport::Instance();
+    const bool settingWas = transport.WindowsInputOn();
+    RigConfig cfg{};
+    cfg.keyboard = true;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("own way: start", true);
+    auto& hub = *rig.hub;
+    const auto down = [&hub](uint16_t vk, KeySend send) { return hub.SetKeyDown(1U, 1U, vk, -1, 0ULL, send); };
+    const auto up = [&hub](uint16_t vk) { return hub.SetKeyUp(1U, 1U, vk); };
+    const auto device = [&rig](std::initializer_list<std::pair<int, bool>> want) {
+        const auto got = rig.Received();
+        return std::equal(got.begin(), got.end(), want.begin(), want.end(),
+                          [](const RigEdge& e, const auto& w) { return e.code == w.first && e.down == w.second; });
+    };
+
+    // Two keys held at once on two ways: neither sees the other, and a stop lets go of both.
+    win.Clear();
+    bool ok = down('A', KeySend::Device) && down('S', KeySend::Windows) && down('D', KeySend::WindowsSingle) && up('A') && up('S') && up('D') && rig.Drain(1000U);
+    if (!ok || !device({{4, true}, {4, false}}) || !win.Is({{kS, true}, {kD, true}, {kS, false}, {kD, false}})) return Fail("own way: two keys", true);
+    win.Clear();
+    ok = down('A', KeySend::Device) && down('S', KeySend::Windows) && rig.Drain(1000U);
+    hub.ReleaseAllNeutral();
+    ok = ok && rig.Drain(1000U);
+    if (!ok || rig.Received().size() != 4U || !win.Is({{kS, true}, {kS, false}})) return Fail("own way: stop", true);
+
+    // The setting only decides for keys that leave it to the setting, and a held key keeps its way.
+    win.Clear();
+    transport.SetWindowsInput(true);
+    ok = down('A', KeySend::Device) && down('S', KeySend::Settings) && up('A') && up('S') && rig.Drain(1000U);
+    transport.SetWindowsInput(settingWas);
+    if (!ok || rig.Received().size() != 6U || !win.Is({{kS, true}, {kS, false}})) return Fail("own way: with the setting on", true);
+
+    // Four taps that pile up while Windows is busy: batched they share calls, single they never do.
+    for (const KeySend send : {KeySend::Windows, KeySend::WindowsSingle}) {
+        win.Clear();
+        win.stallMs = 40U;
+        ok = down('D', send);
+        for (const char vk : {'A', 'S', 'A', 'S'}) ok = ok && hub.TryTapInstant(1U, 1U, static_cast<uint16_t>(vk), -1, send) == HubSubmit::Ok;
+        ok = ok && rig.Drain(1000U) && up('D') && rig.Drain(1000U);
+        const bool order = win.Is({{kD, true}, {kA, true}, {kA, false}, {kS, true}, {kS, false}, {kA, true}, {kA, false}, {kS, true}, {kS, false}, {kD, false}});
+        if (!ok || !order || (send == KeySend::Windows ? win.calls > 6U : win.calls != 10U)) {
+            std::printf("    %u calls, order %d\n", win.calls, order ? 1 : 0);
+            return Fail("own way: batches", true);
+        }
+    }
+
+    // A hold that piled up keeps its length, in a batch too.
+    win.Clear();
+    win.stallMs = 30U;
+    ok = down('D', KeySend::Windows) && down('S', KeySend::Windows);
+    BusyWaitUs(5'000U);
+    ok = ok && up('S') && up('D') && rig.Drain(1000U);
+    if (!ok || win.got.size() != 4U || win.at[2] - win.at[1] < std::chrono::microseconds(4'500)) return Fail("own way: hold length", true);
+
+    // Refused for a moment (the lock screen): nothing is lost, doubled or reordered.
+    win.Clear();
+    win.refuse = 3;
+    ok = hub.TryTapInstant(1U, 1U, 'A', -1, KeySend::Windows) == HubSubmit::Ok &&
+         hub.TryTapInstant(1U, 1U, 'S', -1, KeySend::Windows) == HubSubmit::Ok && rig.Drain(2000U);
+    if (!ok || !win.Is({{kA, true}, {kA, false}, {kS, true}, {kS, false}}) || rig.LostDelta() != 0U) return Fail("own way: refused", true);
+
+    // A whole flow keeps its rate, and leaves nothing down.
+    for (const KeySend send : {KeySend::Windows, KeySend::WindowsSingle}) {
+        bool good = false;
+        for (int attempt = 0; attempt < 3 && !good; ++attempt) { // a busy PC can delay the test itself
+            ToggleFlow flow(rig, 5.0, 0.0, false, false, send);
+            win.Clear();
+            flow.Toggle();
+            Sleep(150U);
+            flow.Toggle();
+            for (int n = 0; n < 50 && flow.Running() != 0U; ++n) Sleep(1U);
+            ok = rig.Drain(1000U);
+            const std::lock_guard g(win.lock);
+            good = ok && win.got.size() >= 50U && !win.got.back().second;
+            for (size_t i = 0; i < win.got.size(); ++i) good = good && win.got[i] == std::pair<uint16_t, bool>{uint16_t{0x21}, i % 2U == 0U};
+        }
+        if (!good) return Fail("own way: flow", true);
+    }
+
+    // After a teardown nothing more goes to Windows.
+    win.Clear();
+    RegistrationRig::SetBlocked(true);
+    ok = down('S', KeySend::Windows) && up('S') && rig.Drain(1000U);
+    return ok && win.got.empty() && rig.Received().size() == 6U ? true : Fail("own way: after a teardown", true);
+}
+
 } // namespace
 
 bool RunRegistrationSelfTest() noexcept {
@@ -774,7 +909,7 @@ bool RunRegistrationSelfTest() noexcept {
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        return ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage();
+        return KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage();
     } catch (...) {
         return false;
     }

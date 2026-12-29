@@ -187,10 +187,11 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
     };
     // Timed and repeating output never runs more than a few edges ahead of the device: otherwise a slow
     // device keeps clicking long after the rule stopped. Waits outside the compositor lock.
-    auto waitForBacklog = [&](uint16_t vk, uint64_t limit, bool checkHold) noexcept {
+    using mask::core::KeySend;
+    auto waitForBacklog = [&](uint16_t vk, uint64_t limit, bool checkHold, KeySend send) noexcept {
         const uint64_t nap = timingEngine_.MicrosecondsToTsc(200ULL);
         const uint64_t start = mask::timing::TimingEngine::ReadTsc();
-        for (unsigned spins = 0; outputHub_.PendingEdges(vk) + 2ULL > limit; ++spins) {
+        for (unsigned spins = 0; outputHub_.PendingEdges(vk, send) + 2ULL > limit; ++spins) {
             if (isCancelled() || !outputHub_.IsRunning()) return false;
             if (checkHold && !IsPhysicallyHeld(triggerVk)) return false;
             if ((spins & 63U) != 63U) {
@@ -217,30 +218,30 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         }
         return true;
     };
-    auto press = [&](uint8_t owner, uint16_t vk) noexcept {
-        return offer(vk, [&]() noexcept { return outputHub_.TryKeyDown(owner, tier, vk, ruleIdxInt); });
+    auto press = [&](uint8_t owner, uint16_t vk, KeySend send) noexcept {
+        return offer(vk, [&]() noexcept { return outputHub_.TryKeyDown(owner, tier, vk, ruleIdxInt, 0ULL, send); });
     };
-    auto pacedPress = [&](uint16_t vk) noexcept {
-        return waitForBacklog(vk, mask::hid::kHubPacedBacklog, false) && press(workerId, vk);
+    auto pacedPress = [&](uint16_t vk, KeySend send) noexcept {
+        return waitForBacklog(vk, mask::hid::kHubPacedBacklog, false, send) && press(workerId, vk, send);
     };
-    auto tapOnce = [&](uint16_t vk) noexcept {
-        return offer(vk, [&]() noexcept { return outputHub_.TryTapInstant(workerId, tier, vk, ruleIdxInt); });
+    auto tapOnce = [&](uint16_t vk, KeySend send) noexcept {
+        return offer(vk, [&]() noexcept { return outputHub_.TryTapInstant(workerId, tier, vk, ruleIdxInt, send); });
     };
-    auto repeatInstant = [&](uint16_t vk, uint32_t count, bool checkHold) noexcept {
+    auto repeatInstant = [&](uint16_t vk, uint32_t count, bool checkHold, KeySend send) noexcept {
         const bool forever = !count;
         const uint64_t limit = (forever || checkHold || rule.releaseToAbort) ? mask::hid::kHubPacedBacklog : 128ULL;
         // Recheck the shared depth only after using up this worker's local allowance.
         uint64_t allowance = 0;
         do {
             if (!allowance) {
-                if (!waitForBacklog(vk, limit, checkHold)) return false;
-                const auto pending = outputHub_.PendingEdges(vk);
+                if (!waitForBacklog(vk, limit, checkHold, send)) return false;
+                const auto pending = outputHub_.PendingEdges(vk, send);
                 allowance = pending + 2 <= limit ? (limit - pending) / 2 : 1;
             }
             --allowance;
             if (isCancelled()) return false;
             if (checkHold && !IsPhysicallyHeld(triggerVk)) return true;
-            if (!tapOnce(vk)) return false;
+            if (!tapOnce(vk, send)) return false;
         } while (forever || --count);
         return true;
     };
@@ -316,11 +317,11 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
                 if (mode == mask::rules::KeyActionMode::Tap) {
                     if (instantTap(act)) {
-                        if (!tapOnce(act.vkCode)) return;
+                        if (!tapOnce(act.vkCode, act.send)) return;
                         ++pc;
                         break;
                     }
-                    if (act.vkCode != 0U && !pacedPress(act.vkCode)) {
+                    if (act.vkCode != 0U && !pacedPress(act.vkCode, act.send)) {
                         return;
                     }
                     const uint64_t downTsc = ApplyJitterAndSpeedTsc(
@@ -346,7 +347,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                     }
                 } else if (mode == mask::rules::KeyActionMode::HoldWhileHeld) {
                     if (act.vkCode != 0U) {
-                        if (!press(workerId, act.vkCode)) {
+                        if (!press(workerId, act.vkCode, act.send)) {
                             return;
                         }
                         if (!mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {
@@ -356,9 +357,9 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 } else if (mode == mask::rules::KeyActionMode::DownOnly) {
                     if (act.vkCode != 0U) {
                         // Paced like a tap, or a loop of presses and releases would run far ahead of the device.
-                        if (!isDown(act.vkCode) && !waitForBacklog(act.vkCode, mask::hid::kHubPacedBacklog, false)) return;
+                        if (!isDown(act.vkCode) && !waitForBacklog(act.vkCode, mask::hid::kHubPacedBacklog, false, act.send)) return;
                         leftDown[(act.vkCode & 0xFFU) >> 6U] |= 1ULL << (act.vkCode & 63U);
-                        if (!press(kCoordinatorWorkerId, act.vkCode)) {
+                        if (!press(kCoordinatorWorkerId, act.vkCode, act.send)) {
                             return;
                         }
                     }
@@ -379,7 +380,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 if (instantTap(act) && !act.deltaX && !act.deltaY) {
                     const bool checkHold = infinite && triggeredByHold && !triggeredByAlwaysActive &&
                         rule.triggerMode == mask::rules::TriggerMode::Hold && triggerVk;
-                    if (!repeatInstant(act.vkCode, remaining, checkHold) || (checkHold && !IsPhysicallyHeld(triggerVk))) return;
+                    if (!repeatInstant(act.vkCode, remaining, checkHold, act.send) || (checkHold && !IsPhysicallyHeld(triggerVk))) return;
                     ++pc;
                     break;
                 }
@@ -401,7 +402,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                         triggerVk != 0U && !IsPhysicallyHeld(triggerVk)) {
                         return;
                     }
-                    if (act.vkCode != 0U && !pacedPress(act.vkCode)) {
+                    if (act.vkCode != 0U && !pacedPress(act.vkCode, act.send)) {
                         return;
                     }
                     if (act.deltaX != 0 || act.deltaY != 0) {
@@ -522,7 +523,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                             if (tap.telemetrySlot != mask::core::kNoTelemetrySlot) {
                                 graphTelemetry.Stamp(tap.telemetrySlot, mask::timing::TimingEngine::ReadTsc());
                             }
-                            if (!repeatInstant(tap.vkCode, act.repeatCount, act.flagA && triggerVk)) return;
+                            if (!repeatInstant(tap.vkCode, act.repeatCount, act.flagA && triggerVk, tap.send)) return;
                             pc += 3U;
                             break;
                         }

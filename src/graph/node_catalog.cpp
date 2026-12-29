@@ -58,6 +58,8 @@ constexpr std::array<EnumOption, 2> kClickTiming{{
     {L"Hold / release", 0}, {L"Clicks per second", 1}}};
 constexpr std::array<EnumOption, 5> kKeyModes{{
     {L"Tap", 0}, {L"Hold for", 1}, {L"Press", 2}, {L"Release", 3}, {L"Follow trigger", 4}}};
+constexpr std::array<EnumOption, 3> kKeySends{{
+    {L"Same as Settings", 0}, {L"Virtual keyboard", 1}, {L"Windows", 2}}};
 constexpr std::array<EnumOption, 2> kMoveModes{{
     {L"By amount", 0}, {L"To a spot", 1}}};
 constexpr std::array<EnumOption, 4> kScrollDirs{{
@@ -193,6 +195,9 @@ constexpr ParamDesc kKeystrokeParams[] = {
     B("times", L"Times", ParamType::Int, 1, 1, 100000, 1).If(1, Bit(0)),
     B("gap_ms", L"Gap between taps", ParamType::Float, 15, 0, 60000, 0.01, L"ms").If(1, Bit(0)).Fl(kParamSubMs | kParamHazard | kParamLogScale),
     B("jitter", L"Vary timing", ParamType::Enum, 0).Opt(kJitter),
+    // A release goes the way its press went, so "Release" has nothing to choose.
+    B("send", L"Send with", ParamType::Enum, 0).Opt(kKeySends).If(1, ~Bit(3)).Sec(L"Sending"),
+    B("batch", L"Send in batches", ParamType::Bool, 1).If(6, Bit(2)),
 };
 constexpr ParamDesc kMouseMoveParams[] = {
     B("mode", L"Move", ParamType::Enum, 0).Opt(kMoveModes).Sec(L"Move"),
@@ -506,6 +511,9 @@ bool IsParamVisible(const NodeDesc& desc, const std::vector<ParamValue>& params,
         return true;
     }
     const auto src = static_cast<size_t>(pd.showIfParam);
+    if (src < idx && !IsParamVisible(desc, params, static_cast<uint16_t>(src))) {
+        return false; // what it depends on is hidden itself
+    }
     const double v = src < params.size() ? params[src].num : desc.params[src].def;
     const int iv = static_cast<int>(v);
     if (iv < 0 || iv > 31) {

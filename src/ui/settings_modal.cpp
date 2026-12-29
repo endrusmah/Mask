@@ -318,7 +318,7 @@ void TabHardware(Flow& f, const AppSettings& s) {
 
     insp::Section(f, L"Experimental");
     insp::ToggleRow(f, L"Send input through Windows", s.windowsInput != 0U, Tog(SettingsFlag::WindowsInput));
-    insp::Paragraph(f, L"Works without administrator rights. Apps can tell this input is simulated, and apps running as "
+    insp::Paragraph(f, L"Works without administrator rights. A key node can choose for itself under Send with. Apps can tell this input is simulated, and apps running as "
                        L"administrator may ignore it.", pal.inkSecondary);
 
     insp::Section(f, L"What the virtual devices look like");

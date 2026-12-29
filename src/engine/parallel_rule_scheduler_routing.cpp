@@ -197,7 +197,7 @@ uint64_t ParallelRuleScheduler::GetNextCoordinatorDeadlineTsc() const noexcept {
                     sharedState_.spinPolicy.load(std::memory_order_relaxed) == 1U &&
                     !sharedState_.automationPaused.load(std::memory_order_acquire) && !TriggersSuppressed() &&
                     !HasActiveAuxTimedReleaseForVk(r.atomicTapVk)) {
-                    const auto retry = outputHub_.PendingEdges(r.atomicTapVk) < 8 ?
+                    const auto retry = outputHub_.PendingEdges(r.atomicTapVk, r.atomicTapSend) < 8 ?
                         nowTsc : nowTsc + timingEngine_.MicrosecondsToTsc(5);
                     earliest = (std::min)(earliest, retry);
                 }

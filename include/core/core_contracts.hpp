@@ -126,6 +126,14 @@ enum class AuxActionKind : uint8_t {
     TriggerComplexSeq = 9
 };
 
+// How a key reaches apps. Chosen per key action; a key goes up the way it went down.
+enum class KeySend : uint8_t {
+    Settings      = 0, // whatever the "Send input through Windows" setting says
+    Device        = 1, // the virtual keyboard
+    Windows       = 2, // through Windows; changes that are due together share one call
+    WindowsSingle = 3  // through Windows, one call per change
+};
+
 struct alignas(32) AuxOutputCommand {
     uint64_t timestampTsc{0};
     int32_t  argX{0};
@@ -134,7 +142,8 @@ struct alignas(32) AuxOutputCommand {
     uint16_t vk{0};
     uint8_t  kind{0};
     uint8_t  auxIndex{0};
-    uint8_t  reserved[4]{0, 0, 0, 0};
+    KeySend  send{KeySend::Settings}; // KeyDown
+    uint8_t  reserved[3]{0, 0, 0};
 };
 
 static_assert(sizeof(AuxOutputCommand) == 32, "AuxOutputCommand must remain 32 bytes.");
@@ -272,7 +281,7 @@ struct alignas(8) OutputBatchItem {
     int32_t  pan{0};           // offset 20: Mouse horizontal pan delta
     uint8_t  hidKeyCodes[6]{}; // offset 24: Keyboard USB HID Usage Page 0x07 keycodes
     uint8_t  simulatedFlag{0}; // offset 30: Bit-flags (kOutputFlagSimulated | kOutputFlagRequireAck | kOutputFlagTransition)
-    uint8_t  reserved{0};      // offset 31: Reserved (zero)
+    uint8_t  keySend{0};       // offset 31: KeySend (keyboard items; 0 = as the setting says)
     uint64_t enqueueTsc{0};    // offset 32: Enqueue RDTSC timestamp (for --bench / Inspector latency)
     uint64_t benchToken{0};    // offset 40: Benchmark correlation token (non-zero in --bench)
     uint16_t gpButtons{0};     // offset 48: Gamepad digital button bitmask (Xbox / XInput layout)
@@ -296,6 +305,7 @@ struct alignas(8) OutputBatchItem {
     [[nodiscard]] constexpr bool IsGamepad() const noexcept {
         return kind == static_cast<uint8_t>(OutputBatchKind::Gamepad);
     }
+    [[nodiscard]] constexpr KeySend Send() const noexcept { return static_cast<KeySend>(keySend); }
     [[nodiscard]] constexpr bool IsSimulated() const noexcept {
         return (simulatedFlag & kOutputFlagSimulated) != 0U;
     }
@@ -807,6 +817,13 @@ public:
         outItem = buffer_[currentHead];
         head_.store((currentHead + 1) & kIndexMask, std::memory_order_release);
         return true;
+    }
+
+    // Consumer-only: the item try_pop would return next, or null.
+    [[nodiscard]] const T* peek() noexcept {
+        const size_t h = head_.load(std::memory_order_relaxed);
+        if (h == tailCache_) tailCache_ = tail_.load(std::memory_order_acquire);
+        return h == tailCache_ ? nullptr : &buffer_[h];
     }
 
     [[nodiscard]] size_t size_approx() const noexcept {

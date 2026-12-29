@@ -1,4 +1,4 @@
-// WindowsInput: turns full-state reports into SendInput calls (experimental, off by default).
+// WindowsInput: turns full-state reports into SendInput calls, only where the user picked that.
 
 #include "hid/windows_input.hpp"
 
@@ -75,36 +75,60 @@ INPUT WindowsInput::ButtonEvent(uint32_t button, bool down) noexcept {
 }
 
 bool WindowsInput::SendKeyboard(uint8_t modifiers, const uint8_t* usages, size_t count, uint32_t& edges) noexcept {
-    std::array<uint64_t, 4> want{};
-    want[3] = static_cast<uint64_t>(modifiers) << 32U;
-    for (size_t i = 0; i < (std::min)(count, size_t{6}); ++i) {
-        const uint8_t u = usages[i];
-        if (kScan[u] != 0U) want[u >> 6U] |= 1ULL << (u & 63U);
-    }
+    KeyReport r{};
+    r.modifiers = modifiers;
+    r.count = static_cast<uint8_t>((std::min)(count, r.usages.size()));
+    for (size_t i = 0; i < r.count; ++i) r.usages[i] = usages[i];
+    return SendKeys(&r, 1U, true, edges) == 1U;
+}
 
+size_t WindowsInput::SendKeys(const KeyReport* reports, size_t n, bool oneCall, uint32_t& edges) noexcept {
     AcquireSRWLockExclusive(&keyLock_);
     std::array<INPUT, kMaxKeyEvents>   in{};
     std::array<uint8_t, kMaxKeyEvents> code{};
-    UINT n = 0U;
-    // Keys up, modifiers up, modifiers down, keys down: a shortcut never loses or gains a modifier.
-    const auto add = [&](bool mods, bool down) noexcept {
-        for (size_t w = 0; w < want.size(); ++w) {
-            const uint64_t have = keysDown_[w].load(std::memory_order_relaxed);
-            const uint64_t modMask = w == 3U ? 0xFFULL << 32U : 0ULL;
-            uint64_t diff = (down ? want[w] & ~have : have & ~want[w]) & (mods ? modMask : ~modMask);
-            for (; diff != 0ULL && n < kMaxKeyEvents; diff &= diff - 1ULL) {
-                code[n] = static_cast<uint8_t>(w * 64U + static_cast<size_t>(std::countr_zero(diff)));
-                in[n] = KeyEvent(code[n], down);
-                ++n;
-            }
-        }
-    };
-    add(false, false);
-    add(true, false);
-    add(true, true);
-    add(false, true);
+    std::array<UINT, kMaxRun>          endOf{}; // events up to and including each report
+    std::array<uint64_t, 4>            have{};
+    for (size_t w = 0; w < have.size(); ++w) have[w] = keysDown_[w].load(std::memory_order_relaxed);
 
-    const UINT sent = n != 0U ? (std::min)(send_(n, in.data(), sizeof(INPUT)), n) : 0U;
+    UINT   count = 0U;
+    size_t taken = 0U; // reports that fit
+    for (; taken < (std::min)(n, kMaxRun); ++taken) {
+        const KeyReport& r = reports[taken];
+        std::array<uint64_t, 4> want{};
+        want[3] = static_cast<uint64_t>(r.modifiers) << 32U;
+        for (size_t i = 0; i < (std::min<size_t>)(r.count, r.usages.size()); ++i) {
+            const uint8_t u = r.usages[i];
+            if (kScan[u] != 0U) want[u >> 6U] |= 1ULL << (u & 63U);
+        }
+        size_t changes = 0U;
+        for (size_t w = 0; w < want.size(); ++w) changes += static_cast<size_t>(std::popcount(want[w] ^ have[w]));
+        if (taken != 0U && count + changes > kMaxKeyEvents) break;
+        // Keys up, modifiers up, modifiers down, keys down: a shortcut never loses or gains a modifier.
+        const auto add = [&](bool mods, bool down) noexcept {
+            for (size_t w = 0; w < want.size(); ++w) {
+                const uint64_t modMask = w == 3U ? 0xFFULL << 32U : 0ULL;
+                uint64_t diff = (down ? want[w] & ~have[w] : have[w] & ~want[w]) & (mods ? modMask : ~modMask);
+                for (; diff != 0ULL && count < kMaxKeyEvents; diff &= diff - 1ULL) {
+                    code[count] = static_cast<uint8_t>(w * 64U + static_cast<size_t>(std::countr_zero(diff)));
+                    in[count] = KeyEvent(code[count], down);
+                    ++count;
+                }
+            }
+        };
+        add(false, false);
+        add(true, false);
+        add(true, true);
+        add(false, true);
+        have = want;
+        endOf[taken] = count;
+    }
+
+    UINT sent = 0U;
+    if (oneCall) {
+        if (count != 0U) sent = (std::min)(send_(count, in.data(), sizeof(INPUT)), count);
+    } else {
+        while (sent < count && send_(1U, &in[sent], sizeof(INPUT)) == 1U) ++sent;
+    }
     for (UINT i = 0; i < sent; ++i) {
         const uint64_t bit = 1ULL << (code[i] & 63U);
         if ((in[i].ki.dwFlags & KEYEVENTF_KEYUP) != 0U) {
@@ -115,7 +139,9 @@ bool WindowsInput::SendKeyboard(uint8_t modifiers, const uint8_t* usages, size_t
     }
     ReleaseSRWLockExclusive(&keyLock_);
     edges += sent;
-    return sent == n;
+    size_t whole = 0U;
+    while (whole < taken && endOf[whole] <= sent) ++whole;
+    return whole;
 }
 
 bool WindowsInput::SendMouse(
@@ -254,6 +280,27 @@ bool WindowsInput::RunSelfTest() noexcept {
     accept = 1U;
     if (w.SendKeyboard(0U, two, 2U, edges) || got.size() != 1U) return false;
     if (!w.SendKeyboard(0U, two, 2U, edges) || got.size() != 2U || got[0].ki.wScan == got[1].ki.wScan || edges != 6U) return false;
+
+    // Several reports: every change in order, in one call or one call each, and a half-taken run goes on
+    // from where Windows stopped. A tap keeps both its edges.
+    if (!w.ReleaseAll()) return false;
+    const KeyReport tap[4] = {{0U, 1U, {f}}, {}, {0U, 1U, {0x04U}}, {}};
+    for (const bool oneCall : {true, false}) {
+        got.clear();
+        calls = 0;
+        accept = 1000U;
+        if (w.SendKeys(tap, 4U, oneCall, edges) != 4U || calls != (oneCall ? 1 : 4) || got.size() != 4U ||
+            !key(0, 0x21, true) || !key(1, 0x21, false) || !key(2, 0x1E, true) || !key(3, 0x1E, false)) return false;
+    }
+    got.clear();
+    accept = 3U;
+    if (w.SendKeys(tap, 4U, true, edges) != 3U) return false;
+    accept = 1000U;
+    if (w.SendKeys(tap + 3, 1U, true, edges) != 1U || got.size() != 4U || !key(3, 0x1E, false)) return false;
+    got.clear();
+    if (!w.SendKeyboard(0U, two, 2U, edges)) return false;
+    edges = 6U;
+    accept = 1U;
 
     // Mouse: motion is never repeated, buttons go down once, side buttons are told apart.
     got.clear();

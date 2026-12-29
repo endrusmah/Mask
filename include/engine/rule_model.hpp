@@ -336,6 +336,7 @@ struct KeyActionData {
     double                      downMs{15.0}; // 0 ms supported (no floor cap)
     double                      upMs{0.0};    // 0 ms supported (no floor cap)
     std::optional<JitterConfig> jitterOverride;
+    mask::core::KeySend         send{mask::core::KeySend::Settings};
 };
 
 enum class RepeatTimingMode : uint8_t {

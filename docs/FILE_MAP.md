@@ -118,7 +118,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 
 ### `include/hid/`
 - `native_hid_transport.hpp` -- Verified `#pragma pack(1)` HIDMaestro v2.1.0 shared-memory IPC layout (`SharedInput`, `SharedAck`, `SharedSignal`, `SharedOutput`, `SharedVersion`) and native C++23 transport API.
-- `windows_input.hpp` -- `WindowsInput`: the experimental "send input through Windows" path, the only user of `SendInput`.
+- `windows_input.hpp` -- `WindowsInput`: the "send through Windows" path (a setting, or one key node's choice), the only user of `SendInput`.
 - `edge_ledger.hpp` -- `EdgeLedger`: matches edges sent with edges Windows reports back.
 - `hidmaestro_bridge.hpp` -- Native host facade (`HIDMaestroHost`), VK-to-HIDMaestro keycode mapping, and mouse/keyboard/gamepad constants (zero `.NET` on hot path).
 
