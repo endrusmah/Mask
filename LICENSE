@@ -8,6 +8,13 @@ interface designs, architecture documents, assets, and compiled binaries
 comprising the Mask project (collectively, the "Software"), is the exclusive
 proprietary property of endrusmah (the "Author").
 
+PERMISSION TO USE:
+
+You may download, install, and run the official compiled release of the Software
+free of charge, on any number of your own devices. This permission covers use
+only, is not transferable, and ends if you break any of the restrictions below.
+Everything not expressly permitted here is reserved by the Author.
+
 STRICT RESTRICTIONS:
 
 1. No Commercial Use or Sale:
@@ -36,9 +43,10 @@ STRICT RESTRICTIONS:
    intellectual property rights, and all permissions to use, modify, sell,
    relicense, or distribute the Software without limitation.
 
-Limited viewing of this repository on GitHub does NOT grant any license, right,
-or permission to use, copy, modify, or incorporate the Software unless
-expressly authorized in writing by endrusmah.
+Viewing this repository on GitHub does NOT grant any license, right, or
+permission to use, copy, modify, or incorporate the source code. Beyond running
+the official compiled release as permitted above, any use requires written
+authorization from endrusmah.
 
 -------------------------------------------------------------------------------
 DISCLAIMER OF WARRANTY
