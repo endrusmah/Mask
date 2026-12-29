@@ -135,6 +135,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed documentation covering the `
 
 This project is proprietary software owned exclusively by **endrusmah**.
 
+- **Free to use:** you may download and run the official release at no cost
 - **No Selling or Commercial Use**
 - **No Modification or Derivative Works**
 - **No Copying or Use in Other Projects**
