@@ -175,17 +175,36 @@ void WakeOutput() noexcept {
     }
 }
 
-bool IsSyntheticVirtualDeviceInfo(const GameInputDeviceInfo* info) noexcept {
-    if (info == nullptr) {
-        return false;
+namespace {
+
+struct ReadingGuard { // deviceStates and the combined key state are shared by the callback and polling threads
+    ReadingGuard() noexcept {
+        while (GameInputGlobalContext::readingLock.test_and_set(std::memory_order_acquire)) _mm_pause();
     }
+    ~ReadingGuard() { GameInputGlobalContext::readingLock.clear(std::memory_order_release); }
+    ReadingGuard(const ReadingGuard&) = delete;
+    ReadingGuard& operator=(const ReadingGuard&) = delete;
+};
+
+// With readingLock held. Null if this device has not been seen yet.
+[[nodiscard]] PerDeviceInputState* FindPhysicalDeviceSlot(const APP_LOCAL_DEVICE_ID& deviceId) noexcept {
+    for (auto& entry : GameInputGlobalContext::deviceStates) {
+        if (entry.active && entry.hasDeviceId && std::memcmp(&entry.deviceId, &deviceId, sizeof(deviceId)) == 0) return &entry;
+    }
+    return nullptr;
+}
+
+// A device's name never changes, so this is asked once for each device.
+[[nodiscard]] bool IsNamedAsOurs(const GameInputDeviceInfo& info) noexcept {
+    return info.displayName != nullptr && info.displayName->data != nullptr &&
+           ContainsAsciiIgnoreCase(info.displayName->data,
+                                   info.displayName->sizeInBytes > 0U ? info.displayName->sizeInBytes : 128U,
+                                   "HIDMaestro");
+}
+
+// Asked for every reading that matters: the IDs in use only become known once our devices are set up.
+[[nodiscard]] bool HasVirtualIds(const GameInputDeviceInfo* info) noexcept {
     if (info->deviceFamily == GameInputFamilyVirtual) {
-        return true;
-    }
-    if (info->displayName != nullptr && info->displayName->data != nullptr &&
-        ContainsAsciiIgnoreCase(info->displayName->data,
-                                info->displayName->sizeInBytes > 0U ? info->displayName->sizeInBytes : 128U,
-                                "HIDMaestro")) {
         return true;
     }
     const uint16_t vid = info->vendorId;
@@ -219,6 +238,12 @@ bool IsSyntheticVirtualDeviceInfo(const GameInputDeviceInfo* info) noexcept {
         }
     }
     return false;
+}
+
+} // namespace
+
+bool IsSyntheticVirtualDeviceInfo(const GameInputDeviceInfo* info) noexcept {
+    return info != nullptr && (HasVirtualIds(info) || IsNamedAsOurs(*info));
 }
 
 bool IsSyntheticVirtualDevice(IGameInputDevice* device) noexcept {
@@ -427,12 +452,7 @@ PerDeviceInputState* FindOrAllocatePhysicalDeviceSlot(
 int CopyPhysicalDeviceInventory(
     std::array<PhysicalDeviceInfo, kMaxPhysicalGameInputDevices>& outList
 ) noexcept {
-    while (GameInputGlobalContext::readingLock.test_and_set(std::memory_order_acquire)) {
-        _mm_pause();
-    }
-    struct InventoryUnlock {
-        ~InventoryUnlock() noexcept { GameInputGlobalContext::readingLock.clear(std::memory_order_release); }
-    } unlock;
+    const ReadingGuard guard;
 
     int count = 0;
     for (size_t i = 0; i < kMaxPhysicalGameInputDevices; ++i) {
@@ -514,51 +534,6 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
     if (state == nullptr) {
         return;
     }
-    const EngineBorrow borrow;
-
-    // Check if the reading came from one of our own HIDMaestro virtual controllers,
-    // copying deviceId and metadata before releasing the COM pointer so zero COM refs are ever held.
-    IGameInputDevice* device = nullptr;
-    reading->GetDevice(&device);
-    bool isVirtual = false;
-    bool hasDeviceId = false;
-    APP_LOCAL_DEVICE_ID deviceId{};
-    uint16_t vendorId = 0;
-    uint16_t productId = 0;
-    bool infoIsKeyboard = false;
-    bool infoIsMouse = false;
-    char rawDisplayName[128]{};
-    if (device != nullptr) {
-        const GameInputDeviceInfo* info = device->GetDeviceInfo();
-        if (info != nullptr) {
-            isVirtual = IsSyntheticVirtualDeviceInfo(info);
-            if (!isVirtual) {
-                deviceId = info->deviceId;
-                hasDeviceId = true;
-                vendorId = info->vendorId;
-                productId = info->productId;
-                infoIsKeyboard = ((info->supportedInput & GameInputKindKeyboard) != 0) || (info->keyboardInfo != nullptr);
-                infoIsMouse    = ((info->supportedInput & GameInputKindMouse) != 0)    || (info->mouseInfo != nullptr);
-                if (info->displayName != nullptr && info->displayName->data != nullptr && info->displayName->data[0] != '\0') {
-                    const size_t maxCopy = sizeof(rawDisplayName) - 1;
-                    size_t limit = info->displayName->sizeInBytes;
-                    if (limit == 0U || limit > maxCopy) {
-                        limit = maxCopy;
-                    }
-                    size_t i = 0;
-                    for (; i < limit && info->displayName->data[i] != '\0'; ++i) {
-                        rawDisplayName[i] = info->displayName->data[i];
-                    }
-                    rawDisplayName[i] = '\0';
-                }
-            }
-        }
-        device->Release();
-        device = nullptr;
-    }
-    if (isVirtual) {
-        return;
-    }
 
     const GameInputKind kind = reading->GetInputKind();
     const bool readingIsKb    = (kind & GameInputKindKeyboard) != 0;
@@ -567,29 +542,57 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         return;
     }
 
+    struct DeviceRef { // released on every way out, so no reference outlives this call
+        IGameInputDevice* device{nullptr};
+        ~DeviceRef() { if (device != nullptr) device->Release(); }
+    } ref;
+    reading->GetDevice(&ref.device);
+    const GameInputDeviceInfo* const info = (ref.device != nullptr) ? ref.device->GetDeviceInfo() : nullptr;
+
+    GameInputMouseState mouseState{};
+    const bool haveMouseState = readingIsMouse && reading->GetMouseState(&mouseState);
+
+    // Most readings only say that the mouse moved, up to 8000 times a second. With no button changed on a
+    // device already seen there is nothing to do, whosever device it is.
+    if (haveMouseState && !readingIsKb && info != nullptr) {
+        const ReadingGuard guard;
+        auto* const known = FindPhysicalDeviceSlot(info->deviceId);
+        if (known != nullptr && known->hasMouseReading && known->mouseButtons == static_cast<uint32_t>(mouseState.buttons)) {
+            known->lastTouchSeq = ++GameInputGlobalContext::deviceTouchCounter;
+            return;
+        }
+    }
+
+    // Our own virtual devices report here too.
+    if (info != nullptr && HasVirtualIds(info)) {
+        return;
+    }
+    const EngineBorrow borrow;
+
+    const bool hasDeviceId = info != nullptr;
+    const APP_LOCAL_DEVICE_ID deviceId = hasDeviceId ? info->deviceId : APP_LOCAL_DEVICE_ID{};
+
     struct PendingPerDeviceEvent {
-        uint8_t  deviceKind{0};
-        uint16_t vk{0};
-        bool     isDown{false};
+        uint8_t  deviceKind;
+        uint16_t vk;
+        bool     isDown;
     };
     const auto perDevCb = GameInputGlobalContext::perDeviceCallback.load(std::memory_order_acquire);
     const bool inspOn   = state->inspectorEnabled.load(std::memory_order_acquire);
     const bool collectPerDevice = (perDevCb != nullptr) || inspOn;
-    PendingPerDeviceEvent pendingDevEvents[40]{};
+    PendingPerDeviceEvent pendingDevEvents[40]; // the first pendingDevCount are set
     size_t pendingDevCount = 0;
     uint8_t devIdBytesCopy[32]{};
     uint8_t devSlotIdx = 0U;
     uint64_t nowTsc = 0;
+    bool needsName = false;
 
     {
-        // Short critical section: the callback thread and the polling thread both update per-device state.
-        while (GameInputGlobalContext::readingLock.test_and_set(std::memory_order_acquire)) {
-            _mm_pause();
-        }
-        struct ReadingUnlock {
-            ~ReadingUnlock() noexcept { GameInputGlobalContext::readingLock.clear(std::memory_order_release); }
-        } readingUnlock;
+        const ReadingGuard guard;
 
+        if (hasDeviceId && FindPhysicalDeviceSlot(deviceId) == nullptr && IsNamedAsOurs(*info)) {
+            return;
+        }
         PerDeviceInputState* slot = FindOrAllocatePhysicalDeviceSlot(hasDeviceId, deviceId);
         devSlotIdx = static_cast<uint8_t>(slot - GameInputGlobalContext::deviceStates.data());
         const uint64_t readingTs = reading->GetTimestamp();
@@ -597,21 +600,16 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         unsigned int aux = 0;
         nowTsc = __rdtscp(&aux);
         if (!slot->hasMetadata) {
-            PopulatePhysicalDeviceMetadata(
-                *slot,
-                vendorId,
-                productId,
-                infoIsKeyboard || readingIsKb,
-                infoIsMouse || readingIsMouse,
-                rawDisplayName);
-        } else {
-            if (readingIsKb) {
-                slot->isKeyboard = true;
-            }
-            if (readingIsMouse) {
-                slot->isMouse = true;
+            needsName = true;
+            if (info != nullptr) {
+                slot->vendorId  = info->vendorId;
+                slot->productId = info->productId;
+                slot->isKeyboard |= ((info->supportedInput & GameInputKindKeyboard) != 0) || info->keyboardInfo != nullptr;
+                slot->isMouse    |= ((info->supportedInput & GameInputKindMouse) != 0) || info->mouseInfo != nullptr;
             }
         }
+        slot->isKeyboard |= readingIsKb;
+        slot->isMouse    |= readingIsMouse;
 
         if (perDevCb != nullptr) {
             std::memcpy(devIdBytesCopy, slot->deviceId.value, sizeof(devIdBytesCopy));
@@ -702,11 +700,10 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         // 2. Process Mouse Reading
         if (readingIsMouse) {
             if (!slot->hasMouseReading || readingTs != slot->lastMouseTimestamp) {
-                GameInputMouseState ms{};
-                if (reading->GetMouseState(&ms)) {
+                if (haveMouseState) {
                     slot->hasMouseReading = true;
                     slot->lastMouseTimestamp = readingTs;
-                    const uint32_t newDevButtons = static_cast<uint32_t>(ms.buttons);
+                    const uint32_t newDevButtons = static_cast<uint32_t>(mouseState.buttons);
                     const uint32_t devDiffMask = newDevButtons ^ slot->mouseButtons;
                     slot->mouseButtons = newDevButtons;
 
@@ -769,6 +766,33 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
                     pde.isDown,
                     nowTsc);
             }
+        }
+    }
+
+    // A new device's name is for the device list only, so it waits until the input has been dealt with, and is
+    // written out with the lock free.
+    if (needsName) {
+        PerDeviceInputState named{};
+        const auto* const name = (info != nullptr) ? info->displayName : nullptr;
+        char utf8[128]{};
+        if (name != nullptr && name->data != nullptr) {
+            const size_t limit = (name->sizeInBytes == 0U) ? sizeof(utf8) - 1U : (std::min<size_t>)(name->sizeInBytes, sizeof(utf8) - 1U);
+            for (size_t i = 0; i < limit && name->data[i] != '\0'; ++i) utf8[i] = name->data[i];
+        }
+        PerDeviceInputState& slot = GameInputGlobalContext::deviceStates[devSlotIdx];
+        bool isKeyboard = false;
+        bool isMouse    = false;
+        {
+            const ReadingGuard guard;
+            isKeyboard = slot.isKeyboard;
+            isMouse    = slot.isMouse;
+        }
+        PopulatePhysicalDeviceMetadata(named, (info != nullptr) ? info->vendorId : uint16_t{0},
+                                       (info != nullptr) ? info->productId : uint16_t{0}, isKeyboard, isMouse, utf8);
+        const ReadingGuard guard;
+        if (slot.active && slot.hasDeviceId == hasDeviceId && std::memcmp(&slot.deviceId, &deviceId, sizeof(deviceId)) == 0) {
+            std::wmemcpy(slot.displayName, named.displayName, std::size(slot.displayName));
+            slot.hasMetadata = true;
         }
     }
 }
