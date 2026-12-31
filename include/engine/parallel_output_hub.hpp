@@ -34,6 +34,9 @@ inline constexpr size_t  kHubReleaseReserve     = 512U;
 // How far timed and repeating rules may run ahead of the device, in edges.
 inline constexpr uint64_t kHubPacedBacklog      = 8U;
 
+// Every control an item can hold down: mouse buttons, HID key usages + modifiers, or pad buttons.
+using LaneControls = std::array<uint64_t, 5>;
+
 enum class HubSubmit : uint8_t {
     Ok      = 0,
     Full    = 1, // no room in the lane, or six keys already down; nothing was sent or changed
@@ -217,8 +220,8 @@ private:
         bool     pairSuppressed{false};
         bool     inPair{false};
         mask::core::OutputBatchItem resync{};
-        std::array<uint64_t, 5>     downBits{};    // controls now down on the device
-        std::array<uint64_t, 5>     askedBits{};   // controls down after the last item taken, sent or not
+        LaneControls                downBits{};    // controls now down on the device
+        LaneControls                askedBits{};   // controls down after the last item taken, sent or not
         std::array<uint64_t, 264>   changeTsc{};   // when each last changed on the device
         std::array<uint64_t, 264>   changeEnqTsc{};// when the rule asked for that change
     };
@@ -243,14 +246,14 @@ private:
     void StartDiscardLocked(DeviceLane& lane) noexcept;
     // With mayWait false it returns false when the item cannot go out this instant.
     [[nodiscard]] bool WaitForEdgeSpacing(
-        DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait = true) noexcept;
+        DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t index, bool mayWait = true) noexcept;
     [[nodiscard]] size_t SendDirectLocked(DeviceLane& lane, const mask::core::OutputBatchItem* items, size_t n) noexcept;
     [[nodiscard]] bool SendNow(DeviceLane& lane, const mask::core::OutputBatchItem& next) noexcept;
     void NoteWritten(uint64_t benchToken) noexcept;
     [[nodiscard]] uint64_t EdgeDueTsc(
-        const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
-    void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
-    [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
+        const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
+    void NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc) noexcept;
+    [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept;
     void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
         DeviceLane& lane,

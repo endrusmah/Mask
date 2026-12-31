@@ -167,8 +167,8 @@ constexpr uint64_t kCatchUpUs            = 200ULL;
 constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
 
 // Every control an item can hold down: mouse buttons, HID key usages + modifiers, or pad buttons.
-[[nodiscard]] std::array<uint64_t, 5> ControlsOf(const mask::core::OutputBatchItem& item) noexcept {
-    std::array<uint64_t, 5> bits{};
+[[nodiscard]] inline LaneControls ControlsOf(const mask::core::OutputBatchItem& item) noexcept {
+    LaneControls bits{};
     if (item.IsMouse()) {
         bits[0] = item.buttonsMask;
     } else if (item.IsKeyboard()) {
@@ -187,8 +187,8 @@ constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
 
 // When the changes in `item` may go out, 0 if at once. Also gives the change that decides it.
 uint64_t ParallelOutputHub::EdgeDueTsc(
-    const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept {
-    const auto now = ControlsOf(item);
+    const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now,
+    uint64_t& base, uint8_t& code, bool& wasDown) const noexcept {
     const bool frameSafe = sharedState_.registrationMode.load(std::memory_order_relaxed) ==
         static_cast<uint8_t>(mask::core::RegistrationMode::FrameSafe);
     const uint64_t minHold = frameSafe
@@ -224,17 +224,19 @@ uint64_t ParallelOutputHub::EdgeDueTsc(
 // time the rule asked for (a stall must not squash a 20 ms press into nothing) and, in FrameSafe mode,
 // the minimum hold and gap. Order never changes. Returns false if a stop cancelled the item.
 bool ParallelOutputHub::WaitForEdgeSpacing(
-    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait) noexcept {
-    if (ControlsOf(item) == lane.downBits) return true;
-    const bool viaWindows = NativeHidTransport::Instance().UsesWindowsInput(item);
+    DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t index, bool mayWait) noexcept {
+    if (now == lane.downBits) return true;
     uint64_t base = 0ULL;
     uint8_t  dueCode = 0U;
     bool     dueWasDown = false;
-    uint64_t due = EdgeDueTsc(lane, item, base, dueCode, dueWasDown);
+    uint64_t due = EdgeDueTsc(lane, item, now, base, dueCode, dueWasDown);
     const uint64_t slack = timingEngine_.MicrosecondsToTsc(kSpacingSlackUs);
+    // Nothing to keep apart, as for nearly every press: due the moment the last change was made.
+    if (due <= base + slack) return true;
+    const bool viaWindows = NativeHidTransport::Instance().UsesWindowsInput(item);
     // The target's clock starts when the change arrives, not when it was sent. This change will take about
     // as long to get there, so only a change that is later than usual moves the next one.
-    bool settling = due > base + slack && !item.IsGamepad();
+    bool settling = !item.IsGamepad();
     const uint64_t need = due - base;
     const uint64_t margin = timingEngine_.MicrosecondsToTsc(kReportMarginUs);
     const uint64_t overdue = timingEngine_.MicrosecondsToTsc(kOverdueLimitUs);
@@ -283,23 +285,21 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
 }
 
 // How many keys or buttons this item changes compared with the item before it.
-uint32_t ParallelOutputHub::TakeAskedEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
-    const auto now = ControlsOf(item);
+uint32_t ParallelOutputHub::TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept {
     uint32_t edges = 0U;
     for (size_t w = 0; w < now.size(); ++w) edges += static_cast<uint32_t>(std::popcount(now[w] ^ lane.askedBits[w]));
     lane.askedBits = now;
     return edges;
 }
 
-void ParallelOutputHub::NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
-    const auto now = ControlsOf(item);
+void ParallelOutputHub::NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc) noexcept {
     if (now == lane.downBits) return;
     const uint64_t t = mask::timing::TimingEngine::ReadTsc();
     for (size_t w = 0; w < now.size(); ++w) {
         for (uint64_t diff = now[w] ^ lane.downBits[w]; diff != 0ULL; diff &= diff - 1ULL) {
             const size_t c = w * 64U + FirstSetBitIndex64(diff);
             lane.changeTsc[c]    = t;
-            lane.changeEnqTsc[c] = item.enqueueTsc;
+            lane.changeEnqTsc[c] = askedTsc;
         }
     }
     lane.downBits = now;
@@ -310,7 +310,7 @@ void ParallelOutputHub::RetryResync(DeviceLane& lane) noexcept {
     const SubmitWait wait{lane.resync.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate, nullptr, 0ULL};
     const SubmitResult r = NativeHidTransport::Instance().SubmitLaneItem(lane.resync, false, wait);
     if (r == SubmitResult::Busy || r == SubmitResult::Cancelled) return;
-    if (r == SubmitResult::Written) NoteEdges(lane, lane.resync);
+    if (r == SubmitResult::Written) NoteEdges(lane, ControlsOf(lane.resync), lane.resync.enqueueTsc);
     lane.resyncPending = false;
     lane.stalled       = false;
     lane.stallSinceTsc = 0ULL;
@@ -364,7 +364,8 @@ bool ParallelOutputHub::SendNow(DeviceLane& lane, const mask::core::OutputBatchI
     if (transport.UsesWindowsInput(next) ||
         transport.SuppressesWrites(next, sharedState_.benchDryRunOutput.load(std::memory_order_relaxed),
                                    sharedState_.simulateOnly.load(std::memory_order_acquire))) return false;
-    if (next.IsTransition() && !WaitForEdgeSpacing(lane, next, index, false)) return false;
+    const LaneControls controls = ControlsOf(next);
+    if (next.IsTransition() && !WaitForEdgeSpacing(lane, next, controls, index, false)) return false;
 
     mask::core::OutputBatchItem item = next;
     const bool pairStart = (item.simulatedFlag & kPairStart) != 0U;
@@ -374,8 +375,8 @@ bool ParallelOutputHub::SendNow(DeviceLane& lane, const mask::core::OutputBatchI
 
     lane.inPair         = pairStart;
     lane.pairSuppressed = false;
-    (void)TakeAskedEdges(lane, item);
-    NoteEdges(lane, item);
+    lane.askedBits = controls;
+    NoteEdges(lane, controls, item.enqueueTsc);
     lane.stallSinceTsc = 0ULL;
     NoteWritten(item.benchToken);
     ++lane.popped;
@@ -419,8 +420,9 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
     size_t inRun = 1U; // items this submit covers
     size_t sentRun = 0U;
     std::array<uint32_t, WindowsInput::kMaxRun> asked{}; // edges of each item in the run
-    asked[0] = TakeAskedEdges(lane, item);
-    if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, index)) {
+    LaneControls controls = ControlsOf(item); // of `whole`
+    asked[0] = TakeAskedEdges(lane, controls);
+    if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, controls, index)) {
         // Keys on their way to Windows: whatever else is waiting and due now shares the call. Every press
         // and release stays its own event, in order.
         std::array<mask::core::OutputBatchItem, WindowsInput::kMaxRun> run{};
@@ -429,7 +431,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
         const uint64_t runStart = mask::timing::TimingEngine::ReadTsc();
         run[0] = item;
         if (viaRun && !neutral && !lane.stalled && item.Send() == KeySend::Windows && item.IsTransition()) {
-            NoteEdges(lane, item);
+            NoteEdges(lane, controls, item.enqueueTsc);
             while (inRun < run.size()) {
                 const mask::core::OutputBatchItem* next = lane.fifo.peek();
                 if (next == nullptr || (next->simulatedFlag & kNeutral) != 0U || next->Send() != KeySend::Windows ||
@@ -438,15 +440,17 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
                 uint64_t base = 0ULL;
                 uint8_t code = 0U;
                 bool wasDown = false;
-                if (EdgeDueTsc(lane, *next, base, code, wasDown) >
+                const LaneControls nextControls = ControlsOf(*next);
+                if (EdgeDueTsc(lane, *next, nextControls, base, code, wasDown) >
                     mask::timing::TimingEngine::ReadTsc() + timingEngine_.MicrosecondsToTsc(kSpacingSlackUs)) break;
                 (void)lane.fifo.try_pop(run[inRun]);
                 ++lane.popped;
                 lane.inPair = (run[inRun].simulatedFlag & kPairStart) != 0U;
                 run[inRun].simulatedFlag &= static_cast<uint8_t>(~kPairStart);
                 whole = run[inRun];
-                asked[inRun] = TakeAskedEdges(lane, whole);
-                NoteEdges(lane, whole);
+                controls = nextControls;
+                asked[inRun] = TakeAskedEdges(lane, controls);
+                NoteEdges(lane, controls, whole.enqueueTsc);
                 ++inRun;
             }
         }
@@ -501,7 +505,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
 
     if (result == SubmitResult::Written) {
         if (!suppress) {
-            NoteEdges(lane, whole);
+            NoteEdges(lane, controls, whole.enqueueTsc);
             lane.stallSinceTsc = 0ULL;
             lane.resyncPending = false;
             if (!item.IsGamepad()) lane.stalled = false;
