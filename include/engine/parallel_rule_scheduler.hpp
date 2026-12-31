@@ -137,6 +137,9 @@ private:
         std::atomic<uint32_t> cancelGen{0U};
         std::atomic<bool>     stopRequested{false};
         std::atomic<bool>     parked{false};  // waiting for a job: only then does a new one need the event
+        // The job is only "keep this key down", already done by the launching thread: the worker sleeps on. Whoever
+        // takes this flag back to false lets the key go and frees the slot.
+        std::atomic<bool>     holdsAlone{false};
         std::atomic<bool>     holding{false}; // nothing left to do but keep the output down until cancelled
 
         std::atomic<uint32_t> assignedRuleIndex{kInvalidIndex};
@@ -152,6 +155,7 @@ private:
         uint32_t jobRuleIndex{0U};
         uint32_t jobExpectedCancelGen{0U};
         uint16_t jobTriggerVk{0U};
+        uint16_t jobHoldVk{0U}; // for holdsAlone
         uint8_t  jobChordIndex{0xFFU};
         uint8_t  jobPriorityTier{1U};
         bool     jobTriggeredByHold{false};
@@ -260,6 +264,8 @@ private:
 
     // `letGoHere` only from the thread that launches workers: the slot must not get a new job meanwhile.
     void CancelWorkerSlot(size_t slotIdx, bool letGoHere = false) noexcept;
+    void EndHoldAlone(size_t slotIdx) noexcept; // only after winning holdsAlone
+    void FreeWorkerSlot(size_t slotIdx) noexcept;
     void WakeWorkers() noexcept; // does the wakes noted above
     struct WakeAtExit {
         ParallelRuleScheduler& scheduler;

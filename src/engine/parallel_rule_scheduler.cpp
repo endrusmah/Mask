@@ -112,11 +112,7 @@ void ParallelRuleScheduler::AbortAllWorkers() noexcept {
     for (auto& w : workers_) {
         w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
     }
-    ForEachBusyWorker([](size_t, const WorkerSlot& w) noexcept {
-        if (w.wakeEvent != nullptr) {
-            (void)SetEvent(w.wakeEvent);
-        }
-    });
+    ForEachBusyWorker([this](size_t i, const WorkerSlot&) noexcept { CancelWorkerSlot(i); });
 
     // Wait briefly for active workers to abort (<1us typical) and run ReleaseAllOwnedByWorker
     const uint64_t waitLimitTsc = mask::timing::TimingEngine::ReadTsc() +

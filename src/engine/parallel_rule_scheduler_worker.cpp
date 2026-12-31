@@ -96,16 +96,22 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
             ReleaseMomentaryLayers(slot.momentaryLayerMask);
         }
 
-        slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
-        slot.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
-        slot.assignedTriggerVk.store(0U, std::memory_order_release);
-        slot.assignedChordIndex.store(0xFFU, std::memory_order_release);
-        slot.assignedTriggeredByHold.store(false, std::memory_order_release);
-        slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
-        busyWorkers_.fetch_and(~(1U << slotIdx), std::memory_order_release);
+        FreeWorkerSlot(slotIdx);
     }
 
     mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
+}
+
+// The last thing anybody does with a job: the slot may be given a new one from here on.
+void ParallelRuleScheduler::FreeWorkerSlot(size_t slotIdx) noexcept {
+    auto& slot = workers_[slotIdx];
+    slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
+    slot.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
+    slot.assignedTriggerVk.store(0U, std::memory_order_release);
+    slot.assignedChordIndex.store(0xFFU, std::memory_order_release);
+    slot.assignedTriggeredByHold.store(false, std::memory_order_release);
+    slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
+    busyWorkers_.fetch_and(~(1U << slotIdx), std::memory_order_release);
 }
 
 bool ParallelRuleScheduler::WaitPhaseLocked(
@@ -891,6 +897,17 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     }
     auto& w = workers_[slotIdx];
     w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
+    if (w.holdsAlone.load(std::memory_order_seq_cst) && w.holdsAlone.exchange(false, std::memory_order_acq_rel)) {
+        if (!letGoHere || outputHub_.HasSlack()) {
+            EndHoldAlone(slotIdx);
+            return;
+        }
+        // Output is backed up and the engine must not wait for it: a job without a snapshot makes the worker let go.
+        sharedState_.graphTelemetry.activeInstances.fetch_sub(1U, std::memory_order_relaxed);
+        w.commandGen.fetch_add(1U, std::memory_order_release);
+        launchedToWake_ |= 1U << slotIdx;
+        return;
+    }
     // A worker that only keeps something down has nothing more to add: let go from here, without waiting for
     // it to wake. It then finds nothing left to release.
     if (letGoHere && w.holding.load(std::memory_order_seq_cst) && outputHub_.HasSlack()) {
@@ -901,6 +918,14 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     } else if (w.wakeEvent != nullptr) {
         (void)SetEvent(w.wakeEvent);
     }
+}
+
+void ParallelRuleScheduler::EndHoldAlone(size_t slotIdx) noexcept {
+    const auto& w = workers_[slotIdx];
+    (void)outputHub_.SetKeyUp(
+        static_cast<uint8_t>(slotIdx), w.jobPriorityTier, w.jobHoldVk, static_cast<int32_t>(w.jobRuleIndex));
+    sharedState_.graphTelemetry.activeInstances.fetch_sub(1U, std::memory_order_relaxed);
+    FreeWorkerSlot(slotIdx);
 }
 
 void ParallelRuleScheduler::WakeWorkers() noexcept {

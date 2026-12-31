@@ -471,7 +471,6 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.assignedTriggeredByHold.store(triggeredByHold, std::memory_order_release);
     w.assignedTriggeredByAlwaysActive.store(triggeredByAlwaysActive, std::memory_order_release);
 
-    w.jobSnapshot                 = ownedSnapshot_;
     w.jobLaunchTsc                = launchTsc;
     w.jobRuleIndex                = ruleIndex;
     w.jobTriggerVk                = triggerVk;
@@ -481,9 +480,29 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.jobTriggeredByAlwaysActive = triggeredByAlwaysActive;
     w.jobSkipFirstAction          = skipFirstAction;
 
-    // Only this thread writes it, so a plain store publishes the job. WakeWorkers orders it before `parked`.
-    w.commandGen.store(w.commandGen.load(std::memory_order_relaxed) + 1U, std::memory_order_release);
-    launchedToWake_ |= 1U << freeIdx;
+    const uint32_t firstIdx = rule.firstActionIdx + (skipFirstAction ? 1U : 0U);
+    const auto* only = w.jobFirstPressDone && triggeredByHold && firstIdx + 1U == rule.firstActionIdx + rule.actionCount
+        ? &ownedSnapshot_->actions[firstIdx] : nullptr;
+    if (only != nullptr && only->subMode == static_cast<uint8_t>(mask::rules::KeyActionMode::HoldWhileHeld) &&
+        !mask::input::InputDispatcher::IsWheelVirtualKey(only->vkCode)) {
+        // The flow is nothing but this key, held until cancelled. Waking a thread to wait for that, and again to
+        // find the key already released, is work for nothing.
+        w.jobHoldVk = only->vkCode;
+        sharedState_.graphTelemetry.activeInstances.fetch_add(1U, std::memory_order_relaxed);
+        sharedState_.graphTelemetry.Stamp(only->telemetrySlot, launchTsc);
+        w.holdsAlone.store(true, std::memory_order_seq_cst);
+        // A stop from another thread bumps cancelGen, then looks at holdsAlone. This looks the other way round,
+        // so one of the two always lets go.
+        if (w.cancelGen.load(std::memory_order_seq_cst) != w.jobExpectedCancelGen &&
+            w.holdsAlone.exchange(false, std::memory_order_acq_rel)) {
+            EndHoldAlone(freeIdx);
+        }
+    } else {
+        w.jobSnapshot = ownedSnapshot_;
+        // Only this thread launches, so a plain store publishes the job. WakeWorkers orders it before `parked`.
+        w.commandGen.store(w.commandGen.load(std::memory_order_relaxed) + 1U, std::memory_order_release);
+        launchedToWake_ |= 1U << freeIdx;
+    }
 
     if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
         NoteGraphTriggerFired(*ownedSnapshot_, rule, launchTsc, false);
