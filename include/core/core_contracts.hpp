@@ -844,7 +844,7 @@ private:
  * Capacity must be a power of two >= 2.
  */
 template <typename T, size_t Capacity>
-class alignas(kCacheLineSize) MPSCQueue {
+class alignas(kApart) MPSCQueue {
     static_assert((Capacity >= 2) && ((Capacity & (Capacity - 1)) == 0),
                   "MPSCQueue Capacity must be a power of 2 >= 2.");
     static_assert(std::is_trivially_copyable_v<T>,
@@ -920,15 +920,15 @@ private:
     static constexpr size_t kIndexMask = Capacity - 1;
 
     // Producer-shared cache line (claimed via CAS by concurrent producers)
-    alignas(kCacheLineSize) std::atomic<size_t> tail_{0};
-    uint8_t padProducer_[kCacheLineSize - sizeof(std::atomic<size_t>)]{};
+    alignas(kApart) std::atomic<size_t> tail_{0};
+    uint8_t padProducer_[kApart - sizeof(std::atomic<size_t>)]{};
 
     // Consumer-owned cache line (advanced solely by the single consumer)
-    alignas(kCacheLineSize) std::atomic<size_t> head_{0};
-    uint8_t padConsumer_[kCacheLineSize - sizeof(std::atomic<size_t>)]{};
+    alignas(kApart) std::atomic<size_t> head_{0};
+    uint8_t padConsumer_[kApart - sizeof(std::atomic<size_t>)]{};
 
-    // Data storage aligned to cache line boundary
-    alignas(kCacheLineSize) std::array<Cell, Capacity> buffer_{};
+    // Neighbouring entries share a line on purpose: giving each its own made a hand-off slower.
+    alignas(kApart) std::array<Cell, Capacity> buffer_{};
 };
 
 /**

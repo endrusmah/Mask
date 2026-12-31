@@ -42,7 +42,7 @@ inline constexpr uint8_t kCoordinatorWorkerId  = 56U;
  *   while active (with 50ms idle grace before reverting), and paces every action delay, dwell, recovery,
  *   wait, and Bezier slice with an absolute __rdtscp() phase-locked clock via WaitUntilTscOrCancel().
  */
-class alignas(mask::core::kCacheLineSize) ParallelRuleScheduler {
+class alignas(mask::core::kApart) ParallelRuleScheduler {
 public:
     using ComplexSeqTriggerCallback = void(*)(uint8_t sequenceIndex) noexcept;
     using RuntimeBridgeCallback     = void(*)(const RuntimeBridgeCommand& cmd) noexcept;

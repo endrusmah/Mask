@@ -18,7 +18,9 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
     const WakeAtExit wakes{*this};
     SyncSnapshotAtTickBoundary();
 
-    if (sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
+    // Look first: writing on every pass would take the line of flags away from every thread that reads it.
+    if (sharedState_.flushAllRequested.load(std::memory_order_acquire) &&
+        sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
         AbortAllWorkers(true);
     }
 
