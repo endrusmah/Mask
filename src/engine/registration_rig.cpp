@@ -147,6 +147,11 @@ public:
             slot_->ledger.Outstanding() == 0U;
     }
     [[nodiscard]] RigMotion Motion() { const std::lock_guard lock(queueLock_); return motion_; }
+    // How long after key `a` the lane remembers key `b` being asked for.
+    [[nodiscard]] double AskedApartUs(uint8_t a, uint8_t b) const {
+        const auto& t = hub->kbLane_.changeEnqTsc;
+        return static_cast<double>(static_cast<int64_t>(t[b] - t[a])) * 1e6 / static_cast<double>(SharedTiming().GetTscFrequencyHz());
+    }
     [[nodiscard]] double NowMs() const { return std::chrono::duration<double, std::milli>(Clock::now() - start_).count(); }
     [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
     [[nodiscard]] uint32_t Repeats() const noexcept { return repeats_.load(); }
@@ -655,6 +660,56 @@ namespace {
     return Fail("motion totals", false);
 }
 
+// Keys pressed while the driver is busy may share a report. Each press and release still arrives, presses in
+// the order they were made, and a modifier pressed after a key stays after it.
+[[nodiscard]] bool JoinedKeys() {
+    RigConfig cfg{};
+    cfg.keyboard = true;
+    cfg.driverUs = 200U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("joined keys: start", true);
+    constexpr uint8_t kCtrl = 224U, kA = 4U, kC = 6U, kD = 7U, kS = 22U;
+    constexpr uint32_t kRounds = 40U;
+    bool ok = true;
+    for (uint32_t i = 0; i < kRounds && ok; ++i) {
+        for (const uint16_t vk : {uint16_t{'S'}, uint16_t{'D'}, uint16_t{'A'}}) ok = ok && rig.hub->SetKeyDown(1U, 1U, vk);
+        ok = ok && rig.hub->SetKeyDown(1U, 1U, VK_LCONTROL) && rig.hub->SetKeyDown(1U, 1U, 'C');
+        for (const uint16_t vk : {uint16_t{'C'}, uint16_t{VK_LCONTROL}, uint16_t{'A'}, uint16_t{'S'}, uint16_t{'D'}}) {
+            ok = ok && rig.hub->SetKeyUp(1U, 1U, vk);
+        }
+    }
+    ok = ok && rig.Drain(4000U);
+    const auto got = rig.Received();
+    ok = ok && got.size() == 10ULL * kRounds;
+    constexpr std::array<uint8_t, 5> kOrder{kS, kD, kA, kCtrl, kC};
+    for (size_t i = 0; i < got.size() && ok; i += 10U) {
+        std::array<bool, 256> up{};
+        for (size_t k = 0; k < 5U; ++k) {
+            ok = ok && got[i + k].down && got[i + k].code == kOrder[k] && !got[i + 5U + k].down && !up[got[i + 5U + k].code];
+            up[got[i + 5U + k].code] = true;
+        }
+    }
+    const uint32_t frames = rig.Seen() / 2U;
+    if (!ok || frames >= 7U * kRounds || rig.LostDelta() != 0U || rig.SentDelta() != 10ULL * kRounds) {
+        std::printf("    received %zu of %u in %u reports\n", got.size(), 10U * kRounds, frames);
+        return Fail("joined keys", true);
+    }
+
+    // Two holds that shared their press keep their own lengths: S was asked for 5 ms after A.
+    RigConfig stall = cfg;
+    stall.stallAtFrame = 1U;
+    stall.stallMs = 30U;
+    rig.Stop();
+    RegistrationRig late(stall);
+    if (!late.Start()) return Fail("joined holds: start", true);
+    ok = late.hub->SetKeyDown(1U, 1U, 'D') && late.hub->SetKeyDown(1U, 1U, 'A');
+    BusyWaitUs(5'000U);
+    ok = ok && late.hub->SetKeyDown(1U, 1U, 'S') && late.Drain(1000U) && late.Seen() == 4U &&
+        late.AskedApartUs(kA, kS) >= 4'900.0;
+    for (const uint16_t vk : {uint16_t{'A'}, uint16_t{'S'}, uint16_t{'D'}}) ok = ok && late.hub->SetKeyUp(1U, 1U, vk);
+    return ok && late.Drain(1000U) && late.Received().size() == 6U ? true : Fail("joined holds", true);
+}
+
 // E toggles an endless loop of one timed key press, as the graph compiler emits it ("hold for" has no
 // pause between a release and the next press). Runs through the real scheduler, hub and transport.
 class ToggleFlow {
@@ -1038,7 +1093,7 @@ bool RunRegistrationSelfTest() noexcept {
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        return MotionTotals() && KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage() &&
+        return MotionTotals() && JoinedKeys() && KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage() &&
                LostSwapsCountBothKeys();
     } catch (...) {
         return false;

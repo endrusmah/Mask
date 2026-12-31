@@ -254,7 +254,15 @@ private:
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
     void NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc) noexcept;
     [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept;
-    void JoinWaiting(DeviceLane& lane, mask::core::OutputBatchItem& item, bool dryRun, bool simOnly) noexcept;
+    // The key changes that share one report: at most one step per key, six keys and eight modifiers.
+    struct JoinedKeys {
+        struct Step { LaneControls controls; uint64_t askedTsc; };
+        std::array<Step, 14> steps; // the first is the item itself; left unset for anything but keys
+        size_t               count{1U};
+        uint32_t             edges{0U}; // added since the item's own
+    };
+    void JoinWaiting(
+        DeviceLane& lane, mask::core::OutputBatchItem& item, JoinedKeys& keys, bool dryRun, bool simOnly) noexcept;
     void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
         DeviceLane& lane,

@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <numeric>
+#include <utility>
 
 namespace mask::hid {
 
@@ -402,13 +403,66 @@ static bool JoinMotion(mask::core::OutputBatchItem& item, const mask::core::Outp
     return true;
 }
 
+// Adds the presses in `next` to the presses in `item`, or releases to releases, for keys only: Windows turns
+// one key report into one event per key, but one mouse report into one event for all its buttons, which some
+// games read only in part. A press never shares a report with a release, so every change stays visible.
+// Within a report Windows takes modifiers first and then the keys in their order, so new keys go to the end,
+// and a modifier may not join a key pressed before it.
+static bool JoinKeys(const LaneControls& down, mask::core::OutputBatchItem& item, const LaneControls& now,
+                     const mask::core::OutputBatchItem& next, const LaneControls& then) noexcept {
+    if (!next.IsKeyboard() || !next.IsTransition() || next.benchToken != 0ULL || (next.simulatedFlag & kNeutral) != 0U ||
+        next.deviceSlot != item.deviceSlot) return false;
+    LaneControls first{};
+    LaneControls second{};
+    uint64_t pressed = 0ULL;
+    uint64_t released = 0ULL;
+    uint64_t twice = 0ULL;
+    for (size_t w = 0; w < first.size(); ++w) {
+        first[w]  = now[w] ^ down[w];
+        second[w] = then[w] ^ now[w];
+        pressed  |= (first[w] & now[w]) | (second[w] & then[w]);
+        released |= (first[w] & down[w]) | (second[w] & now[w]);
+        twice    |= first[w] & second[w];
+    }
+    if (twice != 0ULL || (pressed != 0ULL) == (released != 0ULL)) return false;
+    if (pressed != 0ULL && second[4] != 0ULL) {
+        if ((first[0] | first[1] | first[2] | first[3]) != 0ULL || (second[4] & (~second[4] + 1ULL)) < first[4]) return false;
+    }
+    mask::core::OutputBatchItem joined = next;
+    if (pressed != 0ULL) {
+        joined.keyCount = item.keyCount;
+        for (size_t i = 0; i < 6U; ++i) joined.hidKeyCodes[i] = item.hidKeyCodes[i];
+        for (uint8_t i = 0; i < next.keyCount && i < 6U; ++i) {
+            const uint8_t k = next.hidKeyCodes[i];
+            if (k == 0U || ((now[k >> 6U] >> (k & 63U)) & 1ULL) != 0ULL) continue;
+            if (joined.keyCount >= 6U) return false;
+            joined.hidKeyCodes[joined.keyCount++] = k;
+        }
+    }
+    item = joined;
+    item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
+    return true;
+}
+
 // The device was behind and can take a report now: what is already queued and may share it, does. Stops at
 // the first item that may not, so nothing is ever overtaken.
-void ParallelOutputHub::JoinWaiting(DeviceLane& lane, mask::core::OutputBatchItem& item, bool dryRun, bool simOnly) noexcept {
+void ParallelOutputHub::JoinWaiting(
+    DeviceLane& lane, mask::core::OutputBatchItem& item, JoinedKeys& keys, bool dryRun, bool simOnly) noexcept {
     const auto& transport = NativeHidTransport::Instance();
     while (const mask::core::OutputBatchItem* const next = lane.fifo.peek()) {
         if (lane.discardBefore.load(std::memory_order_acquire) > lane.popped || transport.UsesWindowsInput(*next) ||
-            transport.SuppressesWrites(*next, dryRun, simOnly) || !JoinMotion(item, *next)) return;
+            transport.SuppressesWrites(*next, dryRun, simOnly)) return;
+        if (item.IsMouse()) {
+            if (!JoinMotion(item, *next)) return;
+        } else {
+            // Each key keeps its own due time and its own asked time, so joining never shortens a hold.
+            const LaneControls then = ControlsOf(*next);
+            if (keys.count == keys.steps.size() || !WaitForEdgeSpacing(lane, *next, then, lane.popped, false) ||
+                !JoinKeys(lane.downBits, item, keys.steps[keys.count - 1U].controls, *next, then)) return;
+            keys.steps[keys.count++] = {then, next->enqueueTsc};
+            keys.edges += TakeAskedEdges(lane, then);
+            lane.inPair = (next->simulatedFlag & kPairStart) != 0U;
+        }
         mask::core::OutputBatchItem taken{};
         (void)lane.fifo.try_pop(taken);
         ++lane.popped;
@@ -489,7 +543,10 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
         const auto role = static_cast<HidDeviceRole>(item.kind);
         SubmitWait wait{SubmitWait::Mode::Normal, &lane.discardBefore, index};
         if (neutral) wait = SubmitWait{SubmitWait::Mode::Release, nullptr, 0ULL};
-        const bool joins = !suppress && !neutral && !pairStart && OnlyMoves(item);
+        const bool joinsKeys = &lane == &kbLane_ && !suppress && !neutral && !pairStart && item.IsTransition() && item.benchToken == 0ULL;
+        const bool joins = joinsKeys || (!suppress && !neutral && !pairStart && OnlyMoves(item));
+        JoinedKeys keys;
+        if (joinsKeys) keys.steps[0] = {controls, item.enqueueTsc};
         for (;;) {
             if (joins && !lane.stalled) {
                 // At once if the device keeps up. If not, wait for it first and only then settle what to send.
@@ -503,7 +560,12 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
                     result = transport.SubmitLaneItem(item, false, step);
                 }
                 if (result == SubmitResult::Room) {
-                    JoinWaiting(lane, item, dryRun, simOnly);
+                    JoinWaiting(lane, item, keys, dryRun, simOnly);
+                    if (keys.count > 1U) {
+                        whole = item;
+                        controls = keys.steps[keys.count - 1U].controls;
+                        asked[0] += std::exchange(keys.edges, 0U);
+                    }
                     continue;
                 }
             } else {
@@ -545,6 +607,10 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
         } else if (viaRun) {
             // Some of it may be down: a stop must not take this lane for empty.
             for (size_t w = 0; w < lane.downBits.size(); ++w) lane.downBits[w] |= heldBefore[w];
+        }
+        if (result == SubmitResult::Written) {
+            // In turn, as if they had gone out one by one, so each key's hold is measured from its own request.
+            for (size_t i = 0; i + 1U < keys.count; ++i) NoteEdges(lane, keys.steps[i].controls, keys.steps[i].askedTsc);
         }
         if (result == SubmitResult::Busy) {
             lane.resync = whole;
