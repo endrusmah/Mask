@@ -212,6 +212,8 @@ private:
     [[nodiscard]] std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> GetSnapshotCopy() const noexcept;
     [[nodiscard]] static bool IsMouseCurveNonIdentity(const mask::runtime::LayerMouseCurve& curve) noexcept;
     void ResetMouseCurveTracking() noexcept;
+    void NoteSnapshotCurves() noexcept; // snapLock_ held
+    [[nodiscard]] bool MouseMovesAreUntouched() const noexcept;
     void StampVirtualMouseMoveEcho(uint64_t nowTsc) noexcept;
     [[nodiscard]] bool ConsumeVirtualMouseMoveEcho(uint64_t nowTsc) noexcept;
     void ApplyNicknamesLocked() noexcept;
@@ -343,10 +345,11 @@ private:
     std::array<mask::core::RemapRuleConfig, mask::core::kMaxRemapRules> rules_{};
 
     mutable SRWLOCK snapLock_{};
-    mask::runtime::CompiledSnapshotHolder* snapshotHolder_{nullptr};
+    std::atomic<mask::runtime::CompiledSnapshotHolder*> snapshotHolder_{nullptr}; // written with snapLock_ held
     std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> activeSnapshot_{};
     std::atomic<uint64_t> cachedSnapshotGen_{0ULL};
 
+    std::atomic<bool>     snapshotHasCurves_{false}; // some layer changes mouse movement
     mutable SRWLOCK mouseCurveLock_{};
     uint8_t               lastCurveLayer_{0xFFU};
     bool                  lastCurveEnabled_{false};

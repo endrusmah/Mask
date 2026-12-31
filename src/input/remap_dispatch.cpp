@@ -331,10 +331,11 @@ bool RemapEngine::EvaluateCompiledRuleConditions(
             break;
 
         case mask::rules::ConditionKind::ScreenRoi:
-            if (evaluateDynamic && snapshotHolder_ != nullptr &&
+            if (const auto* const holder = snapshotHolder_.load(std::memory_order_acquire);
+                evaluateDynamic && holder != nullptr &&
                 cond.screenRoiIndex != mask::runtime::kInvalidIndex) {
                 evaluated = true;
-                matched   = snapshotHolder_->IsScreenRoiMatched(snap.generation, cond.screenRoiIndex);
+                matched   = holder->IsScreenRoiMatched(snap.generation, cond.screenRoiIndex);
             }
             break;
 
@@ -723,7 +724,7 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
     const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
     if (wParam == WM_MOUSEMOVE) {
         RemapEngine* self = activeInstance_.load(std::memory_order_acquire);
-        if (self == nullptr) {
+        if (self == nullptr || self->MouseMovesAreUntouched()) {
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         }
         if ((ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0U) {

@@ -432,10 +432,11 @@ void RemapEngine::SetSnapshotHolder(mask::runtime::CompiledSnapshotHolder* holde
     std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> acquired;
     uint64_t newGen = 0ULL;
     if (holder != nullptr) {
+        newGen   = holder->PublishedGeneration(); // first: if a newer one lands in between, it is picked up later
         acquired = holder->AcquireSnapshot();
-        newGen   = holder->PublishedGeneration();
     }
     activeSnapshot_ = acquired;
+    NoteSnapshotCurves();
     cachedSnapshotGen_.store(newGen, std::memory_order_release);
     ReleaseSRWLockExclusive(&snapLock_);
 
@@ -448,6 +449,7 @@ void RemapEngine::SetCompiledSnapshot(std::shared_ptr<const mask::runtime::Compi
     AcquireSRWLockExclusive(&snapLock_);
     snapshotHolder_ = nullptr;
     activeSnapshot_ = std::move(snapshot);
+    NoteSnapshotCurves();
     cachedSnapshotGen_.store(newGen, std::memory_order_release);
     ReleaseSRWLockExclusive(&snapLock_);
 
@@ -456,10 +458,7 @@ void RemapEngine::SetCompiledSnapshot(std::shared_ptr<const mask::runtime::Compi
 }
 
 void RemapEngine::SyncSnapshotIfChanged() noexcept {
-    mask::runtime::CompiledSnapshotHolder* holder = nullptr;
-    AcquireSRWLockShared(&snapLock_);
-    holder = snapshotHolder_;
-    ReleaseSRWLockShared(&snapLock_);
+    mask::runtime::CompiledSnapshotHolder* const holder = snapshotHolder_.load(std::memory_order_acquire);
     if (holder == nullptr) {
         return;
     }
@@ -469,12 +468,31 @@ void RemapEngine::SyncSnapshotIfChanged() noexcept {
         AcquireSRWLockExclusive(&snapLock_);
         if (snapshotHolder_ == holder) {
             activeSnapshot_ = std::move(acquired);
+            NoteSnapshotCurves();
             cachedSnapshotGen_.store(pubGen, std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&snapLock_);
         ResetMouseCurveTracking();
         RecomputeSuppressedMask();
     }
+}
+
+void RemapEngine::NoteSnapshotCurves() noexcept {
+    bool any = false;
+    if (activeSnapshot_ != nullptr) {
+        for (const auto& c : activeSnapshot_->layerMouseCurves) any |= IsMouseCurveNonIdentity(c);
+    }
+    snapshotHasCurves_.store(any, std::memory_order_relaxed);
+}
+
+// True for the usual profile, which leaves mouse movement alone on every layer: a fast mouse sends thousands of
+// moves a second and none needs more than this. The generation is stored after the flag, so seeing the current
+// one here means the flag belongs to it. A snapshot that does have curves resets the tracked cursor position
+// when it arrives, so not following it meanwhile is safe.
+bool RemapEngine::MouseMovesAreUntouched() const noexcept {
+    const auto* const holder = snapshotHolder_.load(std::memory_order_acquire);
+    if (holder != nullptr && holder->PublishedGeneration() != cachedSnapshotGen_.load(std::memory_order_acquire)) return false;
+    return !snapshotHasCurves_.load(std::memory_order_relaxed);
 }
 
 std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> RemapEngine::GetSnapshotCopy() const noexcept {
