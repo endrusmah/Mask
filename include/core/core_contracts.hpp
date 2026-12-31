@@ -13,6 +13,7 @@
 namespace mask::core {
 
 inline constexpr size_t kCacheLineSize = 64;
+inline constexpr size_t kApart         = 128; // the CPU fetches lines in pairs, so what threads fight over stays two lines apart
 inline constexpr size_t kMaxMacroSlots = 64;
 inline constexpr size_t kMaxSequenceSteps = 8;
 inline constexpr size_t kMaxComplexSequences = 16;
@@ -934,10 +935,12 @@ private:
  * @brief Shared Engine State across GameInput Thread, Real-Time Engine Thread, Watchdog Thread, and UI Thread.
  * Strictly pre-allocated and cache-line segregated.
  */
-struct alignas(kCacheLineSize) EngineSharedState {
-    // Cache Line 0: Lifecycle, Watchdog Heartbeat & Interactive Key-Binding Capture State
-    alignas(kCacheLineSize) std::atomic<uint64_t> heartbeatCounter{0};
-    std::atomic<bool>     engineRunning{true};
+struct alignas(kApart) EngineSharedState {
+    // Written on every engine pass, so nothing else lives here.
+    alignas(kApart) std::atomic<uint64_t> heartbeatCounter{0};
+
+    // What every trigger reads on its way to the device and hardly anybody writes: one line, so one miss.
+    alignas(kApart) std::atomic<bool> engineRunning{true};
     std::atomic<bool>     emergencyPanicTriggered{false}; // Set by the input thread on the panic chord; consumed by the watchdog
     std::atomic<bool>     automationPaused{false};
     std::atomic<bool>     flushAllRequested{false};
@@ -948,10 +951,21 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<uint16_t> capturedVk{0};              // Written by GameInput or UI when captureBindTarget != 0
     std::atomic<uint32_t> captureSerial{0};           // Incremented every time a new key-capture session starts
     std::atomic<uint32_t> outputFailureStreak{0};     // Consecutive failed hardware report submissions
-    std::atomic<uint64_t> lastSyntheticHardwareWriteTsc{0}; // Used by GameInput pipeline as secondary echo guard
+    std::atomic<uint16_t> globalPauseVk{kVkDefaultPause};
+    std::atomic<uint16_t> globalStopAllVk{0};
+    std::atomic<bool>     simulateOnly{false};
+    std::atomic<bool>     inspectorEnabled{false};
+    std::atomic<bool>     benchDryRunOutput{false};
+    std::atomic<uint8_t>  registrationMode{0};        // core::RegistrationMode
+    std::atomic<uint8_t>  frameSafeHoldMs{20};        // FrameSafe: shortest press
+    std::atomic<uint8_t>  frameSafeGapMs{20};         // FrameSafe: shortest gap before the same press again
+    std::atomic<uint32_t> foregroundExeSeq{0U};       // guards foregroundExeLower
+
+    // Written by every press and release.
+    alignas(kApart) std::atomic<uint64_t> lastSyntheticHardwareWriteTsc{0}; // Used by GameInput pipeline as secondary echo guard
     std::atomic<uint32_t> activeMouseButtonMask{0};         // Tracked HMMouseButtons bitmask currently held on virtual mouse
     std::atomic<uint8_t>  activeKeyModifierMask{0};         // Tracked HMKeyModifiers bitmask currently held on virtual keyboard
-    std::atomic<uint64_t> telemetrySequence{0};
+    alignas(kApart) std::atomic<uint64_t> telemetrySequence{0};
     TelemetrySnapshot     telemetry{};
 
     // Keys the input thread must verify by polling (macro triggers + built-in hotkeys). Written by the UI thread.
@@ -959,16 +973,11 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<bool>     anyMacroEnabled{false};
 
     // Global runtime policy, hotkeys, and remapping layer state (written by UI/Input, read across threads)
-    alignas(kCacheLineSize) std::atomic<uint16_t> globalPauseVk{kVkDefaultPause};
-    std::atomic<uint16_t> globalStopAllVk{0};
-    std::atomic<uint8_t>  activeRemapLayer{0};
+    alignas(kCacheLineSize) std::atomic<uint8_t> activeRemapLayer{0};
     std::atomic<bool>     remapUnlocked{true};
     std::atomic<bool>     lowPowerUiMode{false};
     std::atomic<uint32_t> armedPollIntervalUs{1000};
     std::atomic<uint32_t> spinPolicy{0};              // 0=Auto, 1=MaxPrecision, 2=Eco
-    std::atomic<uint8_t>  registrationMode{0};        // core::RegistrationMode
-    std::atomic<uint8_t>  frameSafeHoldMs{20};        // FrameSafe: shortest press
-    std::atomic<uint8_t>  frameSafeGapMs{20};         // FrameSafe: shortest gap before the same press again
     std::atomic<bool>     panicChordEnabled{true};
     std::atomic<bool>     soundFeedbackEnabled{false};
 
@@ -996,16 +1005,13 @@ struct alignas(kCacheLineSize) EngineSharedState {
     SPSCQueue<OutputBatchItem, 4096>   outputBatchQueue{};
 
     // Benchmark Instrumentation (--bench E2E latency & dry-run verification)
-    alignas(kCacheLineSize) std::atomic<bool> benchDryRunOutput{false};
-    std::atomic<uint64_t> benchLastCompleteTsc{0};
+    alignas(kCacheLineSize) std::atomic<uint64_t> benchLastCompleteTsc{0};
     std::atomic<uint64_t> benchLastCompleteToken{0};
     std::atomic<uint64_t> benchCompletedCount{0};
     std::atomic<uint64_t> benchTotalBatches{0};
 
     // Schema v3 Runtime Controls, Multi-Layer Mask, Audio Peaks, Radial Menu & Live Inspector
-    alignas(kCacheLineSize) std::atomic<bool> simulateOnly{false};
-    std::atomic<bool>     inspectorEnabled{false};
-    std::atomic<uint32_t> activeLayerMask{1U};        // Bitmask across up to 32 layers (bit 0 = Base)
+    alignas(kCacheLineSize) std::atomic<uint32_t> activeLayerMask{1U};        // Bitmask across up to 32 layers (bit 0 = Base)
     std::array<std::atomic<int32_t>, 4> audioPeakDbX100{}; // Full(0)/Low(1)/Mid(2)/High(3) peak in dBFS * 100
     std::atomic<uint64_t> compiledSnapshotGen{0ULL};
     std::atomic<bool>     radialMenuVisible{false};
@@ -1016,9 +1022,8 @@ struct alignas(kCacheLineSize) EngineSharedState {
     GraphTelemetry graphTelemetry{};
 
     // Foreground app tracking & lock-free wakeup sequence counters
-    alignas(kCacheLineSize) std::atomic<uint32_t> foregroundExeSeq{0U};
-    char                  foregroundExeLower[64]{};
-    std::atomic<uint32_t> engineWakeSeq{0U};
+    alignas(kCacheLineSize) char foregroundExeLower[64]{};
+    alignas(kApart) std::atomic<uint32_t> engineWakeSeq{0U}; // bumped by every input event
     std::atomic<uint32_t> sensorWakeSeq{0U};
 
     EngineSharedState() noexcept {
