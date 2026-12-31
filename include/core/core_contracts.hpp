@@ -1000,7 +1000,6 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<uint64_t> benchLastCompleteTsc{0};
     std::atomic<uint64_t> benchLastCompleteToken{0};
     std::atomic<uint64_t> benchCompletedCount{0};
-    std::atomic<uint64_t> benchTotalBatches{0};
 
     // Schema v3 Runtime Controls, Multi-Layer Mask, Audio Peaks, Radial Menu & Live Inspector
     alignas(kCacheLineSize) std::atomic<bool> simulateOnly{false};
@@ -1026,7 +1025,6 @@ struct alignas(kCacheLineSize) EngineSharedState {
         benchLastCompleteTsc.store(0, std::memory_order_relaxed);
         benchLastCompleteToken.store(0, std::memory_order_relaxed);
         benchCompletedCount.store(0, std::memory_order_relaxed);
-        benchTotalBatches.store(0, std::memory_order_relaxed);
         simulateOnly.store(false, std::memory_order_relaxed);
         inspectorEnabled.store(false, std::memory_order_relaxed);
         activeLayerMask.store(1U, std::memory_order_relaxed);

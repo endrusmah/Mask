@@ -204,8 +204,7 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
             }
         }
         slot.lastState = edges.state;
-        // Written only under spinGuard: no locked add needed.
-        slot.sentEdges.store(slot.sentEdges.load(std::memory_order_relaxed) + edges.total, std::memory_order_relaxed);
+        BumpGuarded<uint64_t>(slot.sentEdges, edges.total);
         slot.unacceptedEdges.store(edges.total, std::memory_order_relaxed);
         slot.unacceptedUnseen = edges.total - edges.confirmable;
     }
@@ -257,7 +256,7 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         (void)SetEvent(hCEv);
     }
 
-    submittedPackets_.fetch_add(1ULL, std::memory_order_release);
+    BumpGuarded<uint64_t>(slot.packets, 1ULL);
     return SubmitResult::Written;
 }
 
@@ -770,10 +769,8 @@ SubmitResult NativeHidTransport::SubmitLaneItem(
     const SubmitResult r = UsesWindowsInput(item) ? SubmitResult::Cancelled
         : slot.attached.load(std::memory_order_acquire) ? SubmitItemLocked(slot, item, true, wait)
         : SubmitResult::Unavailable;
+    if (r == SubmitResult::Written) BumpGuarded<uint64_t>(slot.batches, 1ULL);
     ReleaseSpin(slot.spinGuard);
-    if (r == SubmitResult::Written) {
-        submittedBatches_.fetch_add(1ULL, std::memory_order_release);
-    }
     return r;
 }
 
@@ -980,8 +977,8 @@ void NativeHidTransport::QueryTelemetry(NativeHidTelemetry& out) const noexcept 
     out.ackEnabled       = ackWaitEnabled_.load(std::memory_order_acquire);
     out.profileCount     = profileCount_.load(std::memory_order_acquire);
     out.ackTimeouts = ackTimeouts_.load(std::memory_order_relaxed);
-    out.submittedPackets = submittedPackets_.load(std::memory_order_acquire);
-    out.submittedBatches = submittedBatches_.load(std::memory_order_acquire);
+    out.submittedPackets = SubmittedPackets();
+    out.submittedBatches = SubmittedBatches();
     out.simulatedPackets = simulatedPackets_.load(std::memory_order_acquire);
     out.dryRunSink       = dryRunSink_.load(std::memory_order_relaxed);
 

@@ -317,8 +317,7 @@ void ParallelOutputHub::RetryResync(DeviceLane& lane) noexcept {
 }
 
 // A frame went out: what every path has to record, apart from the lane's own state.
-void ParallelOutputHub::NoteWritten(uint64_t benchToken, size_t items) noexcept {
-    sharedState_.benchTotalBatches.fetch_add(items, std::memory_order_release);
+void ParallelOutputHub::NoteWritten(uint64_t benchToken) noexcept {
     if (benchToken != 0ULL) {
         sharedState_.benchLastCompleteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
         sharedState_.benchLastCompleteToken.store(benchToken, std::memory_order_release);
@@ -359,7 +358,7 @@ bool ParallelOutputHub::TrySendInline(DeviceLane& lane) noexcept {
     (void)TakeAskedEdges(lane, item);
     NoteEdges(lane, item);
     lane.stallSinceTsc = 0ULL;
-    NoteWritten(item.benchToken, 1U);
+    NoteWritten(item.benchToken);
     (void)lane.fifo.try_pop(item);
     lane.completedCount.store(++lane.popped, std::memory_order_release);
     return true;
@@ -489,7 +488,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             lane.resyncPending = false;
             if (!item.IsGamepad()) lane.stalled = false;
         }
-        NoteWritten(item.benchToken, inRun);
+        NoteWritten(item.benchToken);
     } else if (result != SubmitResult::Cancelled && !dryRun && !simOnly && !item.IsSimulated() &&
                (item.IsMouse() || item.IsKeyboard()) && (transport.CanReachApps() || transport.UsesWindowsInput(item))) {
         const uint32_t prev = sharedState_.outputFailureStreak.load(std::memory_order_relaxed);

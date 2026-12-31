@@ -392,10 +392,14 @@ public:
 
     // ---- Telemetry & Inspection -----------------------------------------------------
     [[nodiscard]] uint64_t SubmittedPackets() const noexcept {
-        return submittedPackets_.load(std::memory_order_acquire);
+        uint64_t n = submittedPackets_.load(std::memory_order_acquire);
+        for (const SlotChannel& s : slots_) n += s.packets.load(std::memory_order_acquire);
+        return n;
     }
     [[nodiscard]] uint64_t SubmittedBatches() const noexcept {
-        return submittedBatches_.load(std::memory_order_acquire);
+        uint64_t n = submittedBatches_.load(std::memory_order_acquire);
+        for (const SlotChannel& s : slots_) n += s.batches.load(std::memory_order_acquire);
+        return n;
     }
     [[nodiscard]] uint64_t SimulatedPackets() const noexcept {
         return simulatedPackets_.load(std::memory_order_acquire);
@@ -517,6 +521,9 @@ private:
         uint64_t                  lastWriteTsc{0};
         std::atomic<uint32_t>     unacceptedEdges{0};      // edges in the frame now in shared memory
         uint32_t                  unacceptedUnseen{0};     // of those, the ones Windows never reports back
+        std::atomic<uint64_t>     packets{0};              // written under spinGuard, never reset
+        std::atomic<uint64_t>     batches{0};
+        std::atomic<uint64_t>     windowsEdges{0};         // sent through Windows, which takes no spinGuard
         std::atomic<uint64_t>     sentEdges{0};
         std::atomic<uint64_t>     acceptedEdges{0};
         std::atomic<uint64_t>     lostEdges{0};
@@ -605,7 +612,7 @@ private:
 
     std::atomic<int32_t>  profileCount_{0};
     std::atomic<uint64_t> ackTimeouts_{0};
-    std::atomic<uint64_t> submittedPackets_{0};
+    std::atomic<uint64_t> submittedPackets_{0}; // apart from those counted per slot
     std::atomic<uint64_t> submittedBatches_{0};
     std::atomic<uint64_t> simulatedPackets_{0};
     std::atomic<uint64_t> dryRunSink_{0};

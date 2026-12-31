@@ -165,9 +165,12 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
         }
         if (!delivered) return false;
         if (acked) {
-            const uint32_t taken = slot.unacceptedEdges.exchange(0U, std::memory_order_relaxed);
+            // Runs on every look at the device, so no locked instruction unless there is something to move.
+            if (const uint32_t taken = slot.unacceptedEdges.load(std::memory_order_relaxed); taken != 0U) {
+                slot.unacceptedEdges.store(0U, std::memory_order_relaxed);
+                BumpGuarded<uint64_t>(slot.acceptedEdges, taken);
+            }
             slot.unacceptedUnseen = 0U;
-            if (taken != 0U) slot.acceptedEdges.fetch_add(taken, std::memory_order_relaxed);
         }
         return gentle || legacyOverwrite_ || PaceAllows(slot, edges, now);
     };
@@ -271,8 +274,7 @@ SubmitResult NativeHidTransport::SubmitWindowsInput(
         if (!WindowsInputOn()) return SubmitResult::Cancelled; // the lane tries again through the device
         uint32_t edges = 0U;
         const bool done = windowsInput_.SendMouse(item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, edges);
-        slot.sentEdges.fetch_add(edges, std::memory_order_relaxed);
-        slot.acceptedEdges.fetch_add(edges, std::memory_order_relaxed);
+        slot.windowsEdges.fetch_add(edges, std::memory_order_relaxed);
         if (!WindowsInputOn()) (void)windowsInput_.ReleaseAll(); // switched off, or torn down, during the call
         if (done) {
             submittedPackets_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -310,8 +312,7 @@ SubmitResult NativeHidTransport::SubmitKeyRun(
         if (own && edges != 0U) keysViaWindows_.store(true, std::memory_order_relaxed);
         next += took;
         done += took;
-        slot.sentEdges.fetch_add(edges, std::memory_order_relaxed);
-        slot.acceptedEdges.fetch_add(edges, std::memory_order_relaxed);
+        slot.windowsEdges.fetch_add(edges, std::memory_order_relaxed);
         // Switched off, or torn down, during the call.
         if (windowsBlocked_.load(std::memory_order_seq_cst) || (!own && !WindowsInputOn())) (void)windowsInput_.ReleaseAll();
         if (took != 0U) submittedPackets_.fetch_add(took, std::memory_order_relaxed);
@@ -356,8 +357,9 @@ mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
         d.inFlight    = slot.ledger.Outstanding();
         d.lost        = slot.ledger.Lost() + slot.lostEdges.load(std::memory_order_relaxed);
         d.rejected    = slot.rejectedPresses.load(std::memory_order_relaxed);
-        d.driverAccepted = slot.acceptedEdges.load(std::memory_order_relaxed);
-        d.sent        = slot.sentEdges.load(std::memory_order_relaxed);
+        const uint64_t viaWin = slot.windowsEdges.load(std::memory_order_relaxed);
+        d.driverAccepted = slot.acceptedEdges.load(std::memory_order_relaxed) + viaWin;
+        d.sent        = slot.sentEdges.load(std::memory_order_relaxed) + viaWin;
         const bool attached = slot.attached.load(std::memory_order_acquire);
         // Windows reports none of its own back, so a mix of both ways cannot be checked either.
         const bool viaWindows = WindowsInputOn() ||

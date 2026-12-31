@@ -245,7 +245,7 @@ private:
     [[nodiscard]] bool WaitForEdgeSpacing(
         DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait = true) noexcept;
     [[nodiscard]] bool TrySendInline(DeviceLane& lane) noexcept;
-    void NoteWritten(uint64_t benchToken, size_t items) noexcept;
+    void NoteWritten(uint64_t benchToken) noexcept;
     [[nodiscard]] uint64_t EdgeDueTsc(
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
     void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
