@@ -919,14 +919,7 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     auto& w = workers_[slotIdx];
     w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
     if (w.holdsAlone.load(std::memory_order_seq_cst) && w.holdsAlone.exchange(false, std::memory_order_acq_rel)) {
-        if (!letGoHere || outputHub_.HasSlack()) {
-            EndHoldAlone(slotIdx);
-            return;
-        }
-        // Output is backed up and the engine must not wait for it: a job without a snapshot makes the worker let go.
-        sharedState_.graphTelemetry.activeInstances.fetch_sub(1U, std::memory_order_relaxed);
-        w.commandGen.fetch_add(1U, std::memory_order_release);
-        launchedToWake_ |= 1U << slotIdx;
+        EndHoldAlone(slotIdx, letGoHere);
         return;
     }
     // Let go from here, without waiting for the worker to wake. It then finds nothing left to release.
@@ -947,12 +940,23 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     }
 }
 
-void ParallelRuleScheduler::EndHoldAlone(size_t slotIdx) noexcept {
-    const auto& w = workers_[slotIdx];
-    (void)outputHub_.SetKeyUp(
-        static_cast<uint8_t>(slotIdx), w.jobPriorityTier, w.jobHoldVk, static_cast<int32_t>(w.jobRuleIndex));
+void ParallelRuleScheduler::EndHoldAlone(size_t slotIdx, bool launching) noexcept {
+    auto& w = workers_[slotIdx];
     sharedState_.graphTelemetry.activeInstances.fetch_sub(1U, std::memory_order_relaxed);
-    FreeWorkerSlot(slotIdx);
+    if (outputHub_.HasSlack()) {
+        (void)outputHub_.SetKeyUp(
+            static_cast<uint8_t>(slotIdx), w.jobPriorityTier, w.jobHoldVk, static_cast<int32_t>(w.jobRuleIndex));
+        FreeWorkerSlot(slotIdx);
+        return;
+    }
+    // Output is backed up, and a refused key-up would leave the key down for good. A job without a snapshot makes
+    // the worker let go: it can wait for room, and counts what it cannot deliver. The slot stays busy until then.
+    w.commandGen.fetch_add(1U, std::memory_order_release);
+    if (launching) {
+        launchedToWake_ |= 1U << slotIdx;
+    } else if (w.wakeEvent != nullptr) {
+        (void)SetEvent(w.wakeEvent);
+    }
 }
 
 void ParallelRuleScheduler::WakeWorkers() noexcept {

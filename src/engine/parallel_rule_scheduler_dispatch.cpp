@@ -498,7 +498,7 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
         // so one of the two always lets go.
         if (w.cancelGen.load(std::memory_order_seq_cst) != w.jobExpectedCancelGen &&
             w.holdsAlone.exchange(false, std::memory_order_acq_rel)) {
-            EndHoldAlone(freeIdx);
+            EndHoldAlone(freeIdx, true);
         }
     } else {
         w.jobSnapshot = ownedSnapshot_;

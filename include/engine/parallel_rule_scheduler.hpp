@@ -275,7 +275,7 @@ private:
 
     // `letGoHere` only from the thread that launches workers: the slot must not get a new job meanwhile.
     void CancelWorkerSlot(size_t slotIdx, bool letGoHere = false) noexcept;
-    void EndHoldAlone(size_t slotIdx) noexcept; // only after winning holdsAlone
+    void EndHoldAlone(size_t slotIdx, bool launching) noexcept; // only after winning holdsAlone
     void FreeWorkerSlot(size_t slotIdx) noexcept;
     void WakeWorkers() noexcept; // does the wakes noted above
     struct WakeAtExit {
