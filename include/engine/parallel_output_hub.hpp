@@ -252,7 +252,7 @@ private:
     void NoteWritten(uint64_t benchToken) noexcept;
     [[nodiscard]] uint64_t EdgeDueTsc(
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
-    void NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc) noexcept;
+    void NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc, uint64_t changedTsc = 0ULL) noexcept;
     [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept;
     // The key changes that share one report: at most one step per key, six keys and eight modifiers.
     struct JoinedKeys {

@@ -134,7 +134,7 @@ bool NativeHidTransport::PaceAllows(SlotChannel& slot, const EdgeSet& edges, uin
 }
 
 SubmitResult NativeHidTransport::WaitForRoomLocked(
-    SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait) noexcept {
+    SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait, uint64_t& nowTsc) noexcept {
     const uint64_t us = tscTicksPerUs_.load(std::memory_order_relaxed);
     const bool gentle = wait.mode == SubmitWait::Mode::Release || wait.mode == SubmitWait::Mode::Replace;
     bool acked = false;
@@ -143,7 +143,7 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
     const auto ready = [&]() noexcept -> bool {
         acked = slot.ackView != nullptr &&
             (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;
-        const uint64_t now = __rdtsc();
+        const uint64_t now = nowTsc = __rdtsc();
         if (acked) {
             delivered = PreviousDelivered(slot);
         } else if (legacyOverwrite_ || (slot.isLoopback && !slot.paceLikeLive)) {
@@ -222,6 +222,7 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
     if (!gentle && !legacyOverwrite_) return SubmitResult::Busy;
     if (legacyOverwrite_ && slot.isLoopback && ackWaitEnabled_.load(std::memory_order_relaxed)) return SubmitResult::Busy;
 
+    nowTsc = __rdtsc();
     // A stop or panic release replaces the undelivered frame. With confirmation the ledger finds out
     // whether that lost anything; without it, and for keys and buttons it never covers, assume it did.
     const uint32_t replaced = slot.unacceptedEdges.exchange(0U, std::memory_order_relaxed);

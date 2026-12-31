@@ -293,9 +293,9 @@ uint32_t ParallelOutputHub::TakeAskedEdges(DeviceLane& lane, const LaneControls&
     return edges;
 }
 
-void ParallelOutputHub::NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc) noexcept {
+void ParallelOutputHub::NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc, uint64_t changedTsc) noexcept {
     if (now == lane.downBits) return;
-    const uint64_t t = mask::timing::TimingEngine::ReadTsc();
+    const uint64_t t = changedTsc != 0ULL ? changedTsc : mask::timing::TimingEngine::ReadTsc();
     for (size_t w = 0; w < now.size(); ++w) {
         for (uint64_t diff = now[w] ^ lane.downBits[w]; diff != 0ULL; diff &= diff - 1ULL) {
             const size_t c = w * 64U + FirstSetBitIndex64(diff);
@@ -371,13 +371,14 @@ bool ParallelOutputHub::SendNow(DeviceLane& lane, const mask::core::OutputBatchI
     mask::core::OutputBatchItem item = next;
     const bool pairStart = (item.simulatedFlag & kPairStart) != 0U;
     item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
-    if (transport.SubmitLaneItem(item, false, SubmitWait{SubmitWait::Mode::Immediate, &lane.discardBefore, index, true}) !=
+    uint64_t writtenTsc = 0ULL;
+    if (transport.SubmitLaneItem(item, false, SubmitWait{SubmitWait::Mode::Immediate, &lane.discardBefore, index, true, &writtenTsc}) !=
         SubmitResult::Written) return false;
 
     lane.inPair         = pairStart;
     lane.pairSuppressed = false;
     lane.askedBits = controls;
-    NoteEdges(lane, controls, item.enqueueTsc);
+    NoteEdges(lane, controls, item.enqueueTsc, writtenTsc);
     lane.stallSinceTsc = 0ULL;
     NoteWritten(item.benchToken);
     ++lane.popped;

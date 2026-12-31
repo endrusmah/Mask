@@ -242,6 +242,7 @@ struct SubmitWait {
     const std::atomic<uint64_t>* discardBefore{nullptr};
     uint64_t index{0ULL};
     bool     inlineTry{false}; // report Busy rather than wait for anything, and do not call it a timeout
+    uint64_t* writtenTsc{nullptr}; // gets the time a report was written, so the caller need not read the clock again
     bool     roomOnly{false};  // wait as told, but leave the writing to a later call
 };
 
@@ -560,7 +561,8 @@ private:
         const SlotChannel& slot, size_t roleIdx, const uint8_t* ext, int32_t extLen, const uint8_t* data, int32_t dataLen) noexcept;
     [[nodiscard]] bool PreviousDelivered(const SlotChannel& slot) const noexcept;
     [[nodiscard]] bool PaceAllows(SlotChannel& slot, const EdgeSet& edges, uint64_t nowTsc) noexcept;
-    [[nodiscard]] SubmitResult WaitForRoomLocked(SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait) noexcept;
+    [[nodiscard]] SubmitResult WaitForRoomLocked(
+        SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait, uint64_t& nowTsc) noexcept;
     [[nodiscard]] SubmitResult SubmitItemLocked(
         SlotChannel& slot, mask::core::OutputBatchItem& item, bool waitForAck, const SubmitWait& wait) noexcept;
 

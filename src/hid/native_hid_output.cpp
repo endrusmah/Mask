@@ -157,11 +157,12 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
     const size_t roleIdx = static_cast<size_t>(&slot - slots_.data());
     const EdgeSet edges = DiffEdges(slot, roleIdx, extData, clampedExt, data, clampedData);
 
+    uint64_t writeTsc = 0ULL; // reading the clock costs as much as writing the frame, so do it once
     // The section holds one frame. On live hardware every write waits for the one before it; a
     // loopback with no reader waits only when asked to.
     if (!slot.isLoopback || slot.paceLikeLive ||
         (slot.ackView && (waitForAck || ackWaitEnabled_.load(std::memory_order_relaxed)))) {
-        const SubmitResult room = WaitForRoomLocked(slot, edges, wait);
+        const SubmitResult room = WaitForRoomLocked(slot, edges, wait, writeTsc);
         if (room != SubmitResult::Written) return room;
     }
     if (wait.roomOnly) return SubmitResult::Room;
@@ -192,7 +193,8 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         slot.tagEpoch = NextTagEpoch(slot.tagEpoch, static_cast<size_t>(&slot - slots_.data()));
     }
     slot.reportTag.store((static_cast<uint64_t>(slot.tagEpoch) << 32) | evenSeq, std::memory_order_release);
-    const uint64_t writeTsc = __rdtsc();
+    if (writeTsc == 0ULL) writeTsc = __rdtsc();
+    if (wait.writtenTsc != nullptr) *wait.writtenTsc = writeTsc;
     slot.lastWriteTsc = writeTsc;
     if (slot.paceTokens != 0U && (edges.confirmable == 0U || !slot.ledger.Heard())) --slot.paceTokens;
     if (edges.total != 0U) {
