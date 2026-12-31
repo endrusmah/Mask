@@ -284,6 +284,7 @@ public:
 
 private:
     static constexpr uint64_t kRetryBackoffUs = 1'000'000ULL;
+    static constexpr uint64_t kReadbackSpinUs = 1'500ULL;
 
     struct OutputSlot {
         IDXGIOutputDuplication* dup{nullptr};
@@ -331,7 +332,6 @@ private:
     ID3D11DeviceContext*                context_{nullptr};
     ID3D11Texture2D*                    stagingTex_{nullptr};
     ID3D11Texture2D*                    atomicStagingTex_{nullptr};
-    ID3D11Query*                        readbackFence_{nullptr};
     DXGI_FORMAT                         stagingFormat_{DXGI_FORMAT_B8G8R8A8_UNORM};
     std::array<OutputSlot, kMaxMonitors> outputs_{};
     size_t                              outputCount_{0};

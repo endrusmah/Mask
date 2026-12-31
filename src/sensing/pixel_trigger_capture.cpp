@@ -120,7 +120,6 @@ void DxgiDesktopCapture::Shutdown() noexcept {
     dirtyRectCount_    = 0U;
     moveRectCount_     = 0U;
     dirtyRectsSlotIdx_ = kMaxMonitors;
-    SafeRelease(readbackFence_);
     SafeRelease(atomicStagingTex_);
     SafeRelease(stagingTex_);
     stagingFormat_ = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -261,15 +260,6 @@ bool DxgiDesktopCapture::EnsureInitialized(uint64_t nowUs, const MonitorInfoEntr
         Shutdown();
         retryAfterUs_ = nowUs + kRetryBackoffUs;
         return false;
-    }
-
-    {
-        D3D11_QUERY_DESC qDesc{};
-        qDesc.Query     = D3D11_QUERY_EVENT;
-        qDesc.MiscFlags = 0U;
-        if (FAILED(device_->CreateQuery(&qDesc, &readbackFence_)) || readbackFence_ == nullptr) {
-            SafeRelease(readbackFence_);
-        }
     }
 
     IDXGIAdapter* activeAdapter = nullptr;
@@ -652,7 +642,7 @@ bool DxgiDesktopCapture::CopyRoiBatchFromAcquiredFrame(
             }
 
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            const HRESULT mapHr = MapStagingWithSpin(atomicStagingTex_, 250ULL, mapped);
+            const HRESULT mapHr = MapStagingWithSpin(atomicStagingTex_, kReadbackSpinUs, mapped);
             if (FAILED(mapHr) || mapped.pData == nullptr) {
                 return false;
             }
@@ -731,7 +721,7 @@ bool DxgiDesktopCapture::CopyRoiBatchFromAcquiredFrame(
         }
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const HRESULT mapHr = MapStagingWithSpin(stagingTex_, 150ULL, mapped);
+        const HRESULT mapHr = MapStagingWithSpin(stagingTex_, kReadbackSpinUs, mapped);
         if (FAILED(mapHr) || mapped.pData == nullptr) {
             return false;
         }
@@ -800,46 +790,8 @@ HRESULT DxgiDesktopCapture::MapStagingWithSpin(
     uint64_t spinBudgetUs,
     D3D11_MAPPED_SUBRESOURCE& outMapped
 ) noexcept {
-    if (readbackFence_ != nullptr) {
-        context_->End(readbackFence_);
-        context_->Flush();
-
-        BOOL signaled = FALSE;
-        HRESULT qHr = context_->GetData(
-            readbackFence_,
-            &signaled,
-            sizeof(signaled),
-            D3D11_ASYNC_GETDATA_DONOTFLUSH
-        );
-        if (qHr == S_FALSE) {
-            const uint64_t spinStartUs = QueryMonotonicUs();
-            uint32_t iter = 0U;
-            while (qHr == S_FALSE) {
-                _mm_pause();
-                ++iter;
-                if ((iter & 7U) == 0U && (QueryMonotonicUs() - spinStartUs) >= spinBudgetUs) {
-                    break;
-                }
-                qHr = context_->GetData(
-                    readbackFence_,
-                    &signaled,
-                    sizeof(signaled),
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH
-                );
-            }
-        }
-        if (FAILED(qHr)) {
-            return qHr; // device lost: the next acquire sees it and starts over
-        }
-        if (qHr == S_OK && signaled != FALSE) {
-            const HRESULT fastHr = context_->Map(tex, 0U, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &outMapped);
-            if (fastHr != DXGI_ERROR_WAS_STILL_DRAWING) {
-                return fastHr;
-            }
-        }
-        return context_->Map(tex, 0U, D3D11_MAP_READ, 0U, &outMapped);
-    }
-
+    // Asking for the copy itself sees it done sooner than a query placed behind it. The budget outlasts nearly
+    // every copy: once this thread sleeps in Map, waking up alone costs more than the rest of the check.
     context_->Flush();
     HRESULT mapHr = context_->Map(tex, 0U, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &outMapped);
     if (mapHr == DXGI_ERROR_WAS_STILL_DRAWING) {
