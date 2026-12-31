@@ -671,8 +671,34 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             }
         }
 
+        // Tells the engine which conditions match, if that changed. Runs as soon as one monitor's conditions are
+        // decided: the press goes out before the next monitor, the preview and giving the frame back.
+        const auto publishRois = [&]() noexcept {
+            if (holder == nullptr || localSnapshot == nullptr || roiRuntimes.empty()) return;
+            std::array<uint64_t, 4> matchedBits{};
+            if (!paused && !suppressed) {
+                for (size_t r = 0U; r < nRois; ++r) {
+                    if (roiRuntimes[r].publishedMatched) {
+                        const uint32_t roiIdx = localSnapshot->screenRois[r].roiIndex;
+                        if (roiIdx < mask::runtime::kMaxScreenRoiSensors) {
+                            matchedBits[roiIdx >> 6U] |= (1ULL << (roiIdx & 63U));
+                        }
+                    }
+                }
+            }
+            if (!hasPublishedRoiBits || matchedBits != prevPublishedRoiBits) {
+                const mask::input::EngineBorrow borrow;
+                holder->PublishScreenRoiStates(localSnapshot->generation, matchedBits.data(), matchedBits.size());
+                prevPublishedRoiBits = matchedBits;
+                hasPublishedRoiBits  = true;
+                mask::input::WakeEngine();
+            }
+        };
+
         const bool useBlockingDxgi = (anyArmed && !paused && neededMonitorCount == 1 && !anyDelaySoon);
         bool dxgiBlockedThisPass   = false;
+        std::array<size_t, kMaxMonitors> heldFrames;
+        heldFrames.fill(kMaxMonitors);
 
         for (int m = 0; m < monitorCount; ++m) {
             const size_t mu = static_cast<size_t>(m);
@@ -853,7 +879,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                         dxgiSlotIdx, batchReqs.data(), batchReqs.size()
                     );
                 }
-                dxgi.ReleaseAcquiredFrame(dxgiSlotIdx);
+                heldFrames[mu] = dxgiSlotIdx; // given back after the press: that call can take tens of microseconds
                 if (!batchOk) {
                     for (auto& job : monJobs) {
                         if (job.dxgiBatchQueued) {
@@ -1003,6 +1029,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                         rts.avgPipelineUs  = (rts.avgPipelineUs == 0U) ? pipeUs : ((rts.avgPipelineUs * 7U + pipeUs) / 8U);
                     }
                 } else {
+                    publishRois(); // the preview's own check is always the last job
                     EvaluateCompiledRoiSlot(
                         localPreviewDirectRoi,
                         localSnapshot.get(),
@@ -1028,29 +1055,12 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     }
                 }
             }
+            publishRois();
         }
 
-        // Publish debounced ScreenRoi bitmask to CompiledSnapshotHolder
-        if (holder != nullptr && localSnapshot != nullptr && !roiRuntimes.empty()) {
-            std::array<uint64_t, 4> matchedBits{};
-            if (!paused && !suppressed) {
-                for (size_t r = 0U; r < nRois; ++r) {
-                    if (roiRuntimes[r].publishedMatched) {
-                        const uint32_t roiIdx = localSnapshot->screenRois[r].roiIndex;
-                        if (roiIdx < mask::runtime::kMaxScreenRoiSensors) {
-                            matchedBits[roiIdx >> 6U] |= (1ULL << (roiIdx & 63U));
-                        }
-                    }
-                }
-            }
-            const bool changed = !hasPublishedRoiBits || (matchedBits != prevPublishedRoiBits);
-            if (changed) {
-                const mask::input::EngineBorrow borrow;
-                holder->PublishScreenRoiStates(localSnapshot->generation, matchedBits.data(), matchedBits.size());
-                prevPublishedRoiBits = matchedBits;
-                hasPublishedRoiBits  = true;
-                mask::input::WakeEngine();
-            }
+        publishRois(); // also when no monitor was looked at
+        for (size_t m = 0U; m < kMaxMonitors; ++m) {
+            if (heldFrames[m] < kMaxMonitors) captures[m].ReleaseAcquiredFrame(heldFrames[m]);
         }
 
         // Publish 15x15 live preview snapshot via lock-free seqlock
