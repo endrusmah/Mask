@@ -128,6 +128,14 @@ private:
         uint32_t whileConditionIdx{kInvalidIndex};
     };
 
+    // What a waiting worker promises: it looks at cancelGen again before it does anything else, so the thread that
+    // cancels it can release its output at once instead of waiting for it to wake.
+    enum class AtRest : uint8_t {
+        No      = 0,
+        Outputs = 1, // still has other things to undo: a layer, a lock, keys a "press" step left down
+        Fully   = 2  // its output is all there is, so the flow may start again elsewhere straight away
+    };
+
     struct alignas(mask::core::kCacheLineSize) WorkerSlot {
         std::thread thread{};
         HANDLE      wakeEvent{nullptr};
@@ -140,7 +148,7 @@ private:
         // The job is only "keep this key down", already done by the launching thread: the worker sleeps on. Whoever
         // takes this flag back to false lets the key go and frees the slot.
         std::atomic<bool>     holdsAlone{false};
-        std::atomic<bool>     holding{false}; // nothing left to do but keep the output down until cancelled
+        std::atomic<AtRest>   atRest{AtRest::No};
 
         std::atomic<uint32_t> assignedRuleIndex{kInvalidIndex};
         std::atomic<uint32_t> assignedSourceRuleIndex{kInvalidIndex};
@@ -167,6 +175,7 @@ private:
         uint64_t prngState{0x9E3779B97F4A7C15ULL};
         uint32_t momentaryLayerMask{0U};
         bool     exclusiveMouseLockHeld{false};
+        bool     leftKeysDown{false}; // a "press" step ran in this job
     };
 
     struct AuxTimedRelease {
@@ -252,6 +261,7 @@ private:
         uint64_t targetTsc,
         uint32_t expectedCancelGen
     ) const noexcept;
+    static void SetAtRest(WorkerSlot& slot) noexcept;
 
     [[nodiscard]] bool ExecuteBezierOnWorker(
         size_t slotIdx,

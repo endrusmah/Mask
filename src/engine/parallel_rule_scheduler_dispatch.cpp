@@ -352,6 +352,9 @@ void ParallelRuleScheduler::TriggerRuleChain(
 
             case mask::rules::ConcurrencyPolicy::Restart: {
                 CancelWorkersForRule(ruleIndex, false);
+                if (CountActiveWorkersForRule(ruleIndex) == 0U) {
+                    break; // was only waiting, and has let go already
+                }
                 WakeWorkers(); // the wait below is for them
                 const uint64_t waitLimit = mask::timing::TimingEngine::ReadTsc() +
                     timingEngine_.NanosecondsToTsc(2'000'000ULL);
