@@ -169,8 +169,6 @@ private:
         bool     hasGiId{false};
         uint8_t  rawIdBytes[32]{};
         uint8_t  giIdBytes[32]{};
-        char     rawIdHex[65]{};
-        char     giIdHex[65]{};
         uint16_t vendorId{0};
         uint16_t productId{0};
     };
@@ -292,7 +290,8 @@ private:
         uint8_t deviceKind,
         uint16_t vk,
         uint64_t nowTsc,
-        uint64_t windowTsc
+        uint64_t windowTsc,
+        bool wantVidPid
     ) const noexcept;
     [[nodiscard]] bool MatchesCorrelatedDevice(
         const mask::core::RemapRuleConfig& rule,

@@ -538,15 +538,15 @@ void RemapEngine::OnPhysicalDeviceTransition(
     const uint8_t highestLayer     = GetHighestActiveLayer();
     const bool unlocked            = sharedState_.remapUnlocked.load(std::memory_order_acquire);
 
+    const auto snap = GetSnapshotCopy();
     CorrelatedDevice corr{};
     if (deviceId != nullptr) {
         corr.hasGiId = true;
         std::memcpy(corr.giIdBytes, deviceId, 32U);
-        mask::input::FormatDeviceIdHex(corr.giIdBytes, corr.giIdHex);
-        ResolveAliasVidPidFromGi(deviceId, corr.vendorId, corr.productId);
+        if (!snap || snap->namesDevices) ResolveAliasVidPidFromGi(deviceId, corr.vendorId, corr.productId);
     }
 
-    if (const auto snap = GetSnapshotCopy()) {
+    if (snap) {
         bool remapExecutesAction = false;
         const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
             *snap, boundedVk, deviceKind, activeLayerMask, unlocked, corr, remapExecutesAction);

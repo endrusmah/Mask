@@ -343,6 +343,7 @@ void CompiledRuleSnapshot::BuildLookup() {
     tapDanceVkMask.fill(0ULL);
     hasTapDance        = false;
     readsForegroundApp = false;
+    namesDevices       = false;
 
     for (auto& r : rules) {
         r.hasLiveCondition = false;
@@ -353,6 +354,7 @@ void CompiledRuleSnapshot::BuildLookup() {
                                   kind == mask::rules::ConditionKind::StateCheck;
         }
         readsForegroundApp |= !r.appOverrideExeRef.Empty();
+        namesDevices       |= !r.anyDevice;
 
         const bool polled = r.triggerMode == mask::rules::TriggerMode::AlwaysActive ||
                             (r.hasLiveCondition && (r.triggerMode == mask::rules::TriggerMode::Hold ||

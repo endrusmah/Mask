@@ -381,6 +381,7 @@ struct alignas(mask::core::kCacheLineSize) CompiledRuleSnapshot {
     std::array<uint64_t, 4>               tapDanceVkMask{};        // keys with a tap-hold, double, triple or tap-then-hold rule
     bool                                  hasTapDance{false};
     bool                                  readsForegroundApp{false}; // some rule is limited to one app
+    bool                                  namesDevices{false};       // some rule is limited to one keyboard or mouse
 
     // Cold-path string -> slot lookup tables (compiled once per snapshot; runtime uses integer slots only)
     std::unordered_map<std::string, uint16_t> varNameToSlot;

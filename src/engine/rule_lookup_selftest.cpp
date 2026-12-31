@@ -38,14 +38,16 @@ using namespace mask::rules;
 
     scan.clear();
     bool app = false;
+    bool device = false;
     for (const auto& r : snap.rules) {
         const bool live = r.conditionCount != 0U;
         if (r.hasLiveCondition != live) return false;
         if (r.triggerMode == TriggerMode::AlwaysActive ||
             (live && (r.triggerMode == TriggerMode::Hold || r.triggerMode == TriggerMode::Toggle))) scan.push_back(r.ruleIndex);
         app |= !snap.GetString(r.appOverrideExeRef).empty();
+        device |= !r.anyDevice;
     }
-    return snap.polledRules == scan && snap.readsForegroundApp == app;
+    return snap.polledRules == scan && snap.readsForegroundApp == app && snap.namesDevices == device;
 }
 
 [[nodiscard]] RuleChain TapRule(uint16_t vk, TriggerMode mode) {
@@ -84,6 +86,7 @@ const char* ParallelRuleScheduler::RunRuleLookupSelfTest() {
             rc.enabled                = pick(5U) != 0U;
             rc.settings.layerGateMask = pick(2U) ? 0xFFFFFFFFU : (1U << pick(32U));
             if (pick(6U) == 0U) rc.settings.appOverrideExe = "game.exe";
+            if (pick(20U) == 0U) rc.settings.deviceId = "046D:C08B";
             if (pick(3U) == 0U) {
                 ConditionNode c{};
                 c.kind = static_cast<ConditionKind>(pick(3U));

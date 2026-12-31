@@ -381,13 +381,6 @@ bool RemapEngine::MatchesCompiledDevice(
     if (devStr.empty() || EqualsIgnoreCaseAscii(devStr, "any")) {
         return true;
     }
-    if (corr.hasRawId && EqualsIgnoreCaseAscii(devStr, corr.rawIdHex)) {
-        return true;
-    }
-    if (corr.hasGiId && EqualsIgnoreCaseAscii(devStr, corr.giIdHex)) {
-        return true;
-    }
-
     if (devStr.size() == 64U) {
         char tmpHex[65]{};
         std::memcpy(tmpHex, devStr.data(), 64U);
@@ -861,10 +854,11 @@ bool RemapEngine::ProcessHookKeyEvent(
     const uint32_t activeLayerMask = GetActiveLayerMask();
     const uint8_t  highestLayer    = GetHighestActiveLayer();
     const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const CorrelatedDevice corr    = GetCorrelatedDevice(1U, vk, nowTsc, winTsc);
+    const auto     snap            = GetSnapshotCopy();
+    const CorrelatedDevice corr    = GetCorrelatedDevice(1U, vk, nowTsc, winTsc, !snap || snap->namesDevices);
     const uint8_t* devBytes        = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
 
-    if (const auto snap = GetSnapshotCopy()) {
+    if (snap) {
         bool remapExecutesAction = false;
         const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
             *snap, vk, 1U, activeLayerMask, unlocked, corr, remapExecutesAction);
@@ -943,10 +937,11 @@ bool RemapEngine::ProcessHookMouseButtonEvent(
     const uint32_t activeLayerMask = GetActiveLayerMask();
     const uint8_t  highestLayer    = GetHighestActiveLayer();
     const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const CorrelatedDevice corr    = GetCorrelatedDevice(2U, vk, nowTsc, winTsc);
+    const auto     snap            = GetSnapshotCopy();
+    const CorrelatedDevice corr    = GetCorrelatedDevice(2U, vk, nowTsc, winTsc, !snap || snap->namesDevices);
     const uint8_t* devBytes        = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
 
-    if (const auto snap = GetSnapshotCopy()) {
+    if (snap) {
         bool remapExecutesAction = false;
         const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
             *snap, vk, 2U, activeLayerMask, unlocked, corr, remapExecutesAction);
@@ -1021,7 +1016,8 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
     uint8_t deviceKind,
     uint16_t vk,
     uint64_t nowTsc,
-    uint64_t windowTsc
+    uint64_t windowTsc,
+    bool wantVidPid // only a rule for one device needs it, and it can take a walk through every device
 ) const noexcept {
     CorrelatedDevice out{};
     auto isFresh = [nowTsc, windowTsc](uint64_t ts) noexcept -> bool {
@@ -1063,14 +1059,8 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
     }
     ReleaseSRWLockShared(&corrLock_);
 
-    if (out.hasGiId && out.vendorId == 0U && out.productId == 0U) {
+    if (wantVidPid && out.hasGiId && out.vendorId == 0U && out.productId == 0U) {
         ResolveAliasVidPidFromGi(out.giIdBytes, out.vendorId, out.productId);
-    }
-    if (out.hasRawId) {
-        mask::input::FormatDeviceIdHex(out.rawIdBytes, out.rawIdHex);
-    }
-    if (out.hasGiId) {
-        mask::input::FormatDeviceIdHex(out.giIdBytes, out.giIdHex);
     }
     return out;
 }
