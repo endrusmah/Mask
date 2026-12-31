@@ -729,6 +729,7 @@ void ParallelRuleScheduler::EmitBridgeCommand(
     cmd.resourceIndex   = (kind == RuntimeBridgeKind::RadialMenu) ? act.radialMenuIndex : act.commandIndex;
 
     (void)bridgeQueue_.try_push(cmd);
+    mask::input::WakeEngine(); // the engine thread hands it on, and may be asleep
     if (const auto cb = bridgeCallback_.load(std::memory_order_acquire)) {
         cb(cmd);
     }

@@ -172,10 +172,10 @@ uint64_t ParallelRuleScheduler::GetNextCoordinatorDeadlineTsc() const noexcept {
         }
     }
 
-    // Check if any AlwaysActive rules or armed Hold/Toggle+ROI rules need periodic dynamic evaluation
+    // AlwaysActive rules, and armed Hold/Toggle rules with a live condition, are looked at periodically.
+    // A plain toggle that is on runs in its worker and needs nothing from here.
     bool needsDynamicPoll =
-        ((holdArmedBits_[0] | holdArmedBits_[1] | holdArmedBits_[2] | holdArmedBits_[3]) != 0ULL) ||
-        ((ruleToggleBits_[0] | ruleToggleBits_[1] | ruleToggleBits_[2] | ruleToggleBits_[3]) != 0ULL);
+        ((holdArmedBits_[0] | holdArmedBits_[1] | holdArmedBits_[2] | holdArmedBits_[3]) != 0ULL);
     const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
     if (activeSnap_ != nullptr) {
         const size_t limit = (std::min)(activeSnap_->rules.size(), kMaxCompiledTrackedRules);
@@ -188,8 +188,8 @@ uint64_t ParallelRuleScheduler::GetNextCoordinatorDeadlineTsc() const noexcept {
             const uint64_t bit = 1ULL << (i & 63U);
             const bool isAlwaysActive = (r.triggerMode == mask::rules::TriggerMode::AlwaysActive);
             const bool holdArmed      = (holdArmedBits_[w] & bit) != 0ULL;
-            const bool toggleArmed    = (ruleToggleBits_[w] & bit) != 0ULL;
-            if (isAlwaysActive) {
+            const bool toggleArmed    = (ruleToggleBits_[w] & bit) != 0ULL && RuleHasDynamicConditions(*activeSnap_, r);
+            if (isAlwaysActive || toggleArmed) {
                 needsDynamicPoll = true;
             }
             if (isAlwaysActive || holdArmed || toggleArmed) {
@@ -197,7 +197,7 @@ uint64_t ParallelRuleScheduler::GetNextCoordinatorDeadlineTsc() const noexcept {
                     sharedState_.spinPolicy.load(std::memory_order_relaxed) == 1U &&
                     !sharedState_.automationPaused.load(std::memory_order_acquire) && !TriggersSuppressed() &&
                     !HasActiveAuxTimedReleaseForVk(r.atomicTapVk)) {
-                    const auto retry = outputHub_.PendingEdges(r.atomicTapVk, r.atomicTapSend) < 8 ?
+                    const auto retry = outputHub_.PendingEdges(r.atomicTapVk, r.atomicTapSend) < mask::hid::kHubPacedBacklog ?
                         nowTsc : nowTsc + timingEngine_.MicrosecondsToTsc(5);
                     earliest = (std::min)(earliest, retry);
                 }

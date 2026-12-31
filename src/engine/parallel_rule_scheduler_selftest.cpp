@@ -584,6 +584,9 @@ bool ParallelRuleScheduler::RunParallelSchedulerSelfTest() noexcept {
             if (sched->GetVarValue(togSlot) != baseTog || sched->GetActiveWorkerCount() != 0U) {
                 return fail("7b1. Toggle+ROI armed while ROI=false");
             }
+            if (sched->GetNextCoordinatorDeadlineTsc() > te->ReadTsc() + te->NanosecondsToTsc(1'000'000ULL)) {
+                return fail("7b1. An armed Toggle+ROI is looked at periodically");
+            }
 
             // ROI=true -> fires and holds 'N' even though 'M' is released
             const uint64_t roi0Bits[4]{1ULL, 0ULL, 0ULL, 0ULL};
@@ -611,6 +614,26 @@ bool ParallelRuleScheduler::RunParallelSchedulerSelfTest() noexcept {
             sched->EvaluateDynamicAndTimers(te->ReadTsc());
             if (sched->GetVarValue(togSlot) != baseTog + 1LL || sched->GetActiveWorkerCount() != 0U) {
                 return fail("7b4. Toggle+ROI stays off");
+            }
+
+            // The same toggle without a condition must let the engine thread sleep while it is on
+            togRoi.conditions.nodes.clear();
+            togRoi.actions = {incTog};
+            prof.rules = {togRoi};
+            const auto plain = RuleCompiler::Compile(prof, 202ULL);
+            holder.PublishSnapshot(plain, st.get());
+            sched->SyncSnapshotAtTickBoundary();
+            const uint16_t plainSlot = plain->FindVarSlot("toggle_roi_fires");
+            const int64_t  basePlain = sched->GetVarValue(plainSlot);
+            pushKey('M', true, te->ReadTsc());
+            sched->CoordinatorTick(te->ReadTsc());
+            pushKey('M', false, te->ReadTsc());
+            sched->CoordinatorTick(te->ReadTsc());
+            if (!waitUntilIdle(300U) || sched->GetVarValue(plainSlot) != basePlain + 1LL) {
+                return fail("7b5. Plain toggle fires");
+            }
+            if (sched->GetNextCoordinatorDeadlineTsc() < te->ReadTsc() + te->NanosecondsToTsc(1'000'000'000ULL)) {
+                return fail("7b6. A plain toggle that is on asks for no periodic look");
             }
             sched->SetSnapshotHolder(nullptr);
         }
