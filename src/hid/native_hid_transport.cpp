@@ -236,8 +236,7 @@ NativeHidTransport& NativeHidTransport::Instance() noexcept {
 }
 
 NativeHidTransport::NativeHidTransport() noexcept {
-    const uint64_t hz = mask::timing::TimingEngine::SharedTscFrequencyHz();
-    tscTicksPerUs_.store((std::max<uint64_t>)((hz + 500'000ULL) / 1'000'000ULL, 1ULL), std::memory_order_relaxed);
+    tscPerUsQ20_ = (mask::timing::TimingEngine::SharedTscFrequencyHz() << 20) / 1'000'000ULL;
 }
 
 NativeHidTransport::~NativeHidTransport() noexcept {

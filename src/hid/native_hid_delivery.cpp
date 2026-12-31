@@ -47,7 +47,7 @@ void NativeHidTransport::OpenSlotCountersLocked(SlotChannel& slot, size_t roleId
     slot.unacceptedEdges.store(0U, std::memory_order_relaxed);
     slot.unacceptedUnseen = 0U;
     slot.ledger.Reset(roleIdx == static_cast<size_t>(HidDeviceRole::Keyboard)
-        ? kRepeatFloorUs * tscTicksPerUs_.load(std::memory_order_relaxed) : 0ULL);
+        ? UsToTsc(kRepeatFloorUs) : 0ULL);
 }
 
 NativeHidTransport::EdgeSet NativeHidTransport::DiffEdges(
@@ -104,38 +104,36 @@ bool NativeHidTransport::PreviousDelivered(const SlotChannel& slot) const noexce
 
 bool NativeHidTransport::PaceAllows(SlotChannel& slot, const EdgeSet& edges, uint64_t nowTsc) noexcept {
     if (slot.isLoopback && !slot.paceLikeLive) return true;
-    const uint64_t us = tscTicksPerUs_.load(std::memory_order_relaxed);
     EdgeLedger& ledger = slot.ledger;
 
     if (edges.confirmable != 0U && ledger.Heard()) {
-        if (ledger.Outstanding() + edges.confirmable > kMaxInFlightEdges) ledger.Expire(nowTsc, edgeLostAfterUs_ * us);
+        if (ledger.Outstanding() + edges.confirmable > kMaxInFlightEdges) ledger.Expire(nowTsc, UsToTsc(edgeLostAfterUs_));
         const uint32_t after = ledger.Outstanding() + edges.confirmable;
-        if (!ledger.Silent(nowTsc, silentAfterUs_ * us)) return after <= kMaxInFlightEdges;
+        if (!ledger.Silent(nowTsc, UsToTsc(silentAfterUs_))) return after <= kMaxInFlightEdges;
         // Windows stopped reporting: it may be stalled with a filling queue, or be discarding these
         // edges. Keep trying slowly, and never hold back a release.
         bool anyPress = false;
         for (uint32_t i = 0; i < edges.confirmable; ++i) anyPress = anyPress || edges.edges[i].down;
-        return after <= kMaxSilentEdges && (!anyPress || nowTsc - slot.lastEdgeTsc >= kSilentProbeUs * us);
+        return after <= kMaxSilentEdges && (!anyPress || nowTsc - slot.lastEdgeTsc >= UsToTsc(kSilentProbeUs));
     }
 
     // Until the first report from Windows, or a moment without one, assume reports are coming: a burst
     // straight after the device appears must not outrun a reader that has only just started.
-    if (edges.confirmable != 0U && (slot.firstEdgeTsc == 0ULL || nowTsc - slot.firstEdgeTsc < silentAfterUs_ * us)) {
+    if (edges.confirmable != 0U && (slot.firstEdgeTsc == 0ULL || nowTsc - slot.firstEdgeTsc < UsToTsc(silentAfterUs_))) {
         return ledger.Outstanding() + edges.confirmable <= kMaxInFlightEdges;
     }
 
     // Nothing to steer by: spend a small burst, then a pace Windows' input thread easily keeps up with.
-    const uint64_t earned = (nowTsc - slot.paceTsc) / (kTokenUs * us);
+    const uint64_t earned = (nowTsc - slot.paceTsc) / UsToTsc(kTokenUs);
     if (earned != 0ULL) {
         slot.paceTokens = static_cast<uint32_t>((std::min<uint64_t>)(kTokenBurst, slot.paceTokens + earned));
-        slot.paceTsc += earned * kTokenUs * us;
+        slot.paceTsc += earned * UsToTsc(kTokenUs);
     }
     return slot.paceTokens != 0U;
 }
 
 SubmitResult NativeHidTransport::WaitForRoomLocked(
     SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait) noexcept {
-    const uint64_t us = tscTicksPerUs_.load(std::memory_order_relaxed);
     const bool gentle = wait.mode == SubmitWait::Mode::Release || wait.mode == SubmitWait::Mode::Replace;
     bool acked = false;
     bool delivered = false;
@@ -150,16 +148,16 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
             delivered = true;
         } else {
             // This driver never says a frame arrived. Give it time, and wait for Windows if it reports.
-            delivered = slot.lastWriteTsc == 0ULL || now - slot.lastWriteTsc >= kNoAckSpacingUs * us;
+            delivered = slot.lastWriteTsc == 0ULL || now - slot.lastWriteTsc >= UsToTsc(kNoAckSpacingUs);
             if (delivered && slot.ledger.Outstanding() != 0U) {
                 if (slot.ledger.Heard()) {
-                    delivered = slot.ledger.Silent(now, silentAfterUs_ * us);
+                    delivered = slot.ledger.Silent(now, UsToTsc(silentAfterUs_));
                     // One frame at a time here, so what is still open now was missed. Left open, it would
                     // be confirmed by the next tap of the same button and hold up every frame after it.
                     if (delivered) slot.ledger.Expire(now, 0ULL);
                 } else {
                     // The first report may still be coming; the driver may not even have started reading.
-                    delivered = now - slot.firstEdgeTsc >= silentAfterUs_ * us;
+                    delivered = now - slot.firstEdgeTsc >= UsToTsc(silentAfterUs_);
                 }
             }
         }
@@ -183,8 +181,8 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
     }
 
     if (wait.mode != SubmitWait::Mode::Immediate && wait.mode != SubmitWait::Mode::Replace) {
-        const uint64_t budget = us * (wait.mode == SubmitWait::Mode::Release
-            ? kReleaseWaitUs : static_cast<uint64_t>(ackTimeoutUs_.load(std::memory_order_relaxed)));
+        const uint64_t budget = UsToTsc(wait.mode == SubmitWait::Mode::Release
+            ? kReleaseWaitUs : ackTimeoutUs_.load(std::memory_order_relaxed));
         const uint64_t start = __rdtsc();
         bool nudge = slot.signalView != nullptr && slot.inputEvent != nullptr;
         for (;;) {
@@ -195,7 +193,7 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
             if (cancelled()) return SubmitResult::Cancelled;
             const uint64_t elapsed = __rdtsc() - start;
             if (elapsed >= budget) break;
-            if (elapsed < kSpinBeforeParkUs * us) continue;
+            if (elapsed < UsToTsc(kSpinBeforeParkUs)) continue;
             if (nudge && !delivered) {
                 // A parked driver may have missed the fast handoff. Wake it once without reissuing
                 // the relative motion or changing the sequence number.
@@ -236,7 +234,7 @@ NativeHidTransport::EdgeArrival NativeHidTransport::ArrivalOf(HidDeviceRole role
     if (slot.attached.load(std::memory_order_acquire) && (!slot.isLoopback || slot.paceLikeLive)) {
         const bool acked = slot.ackView != nullptr &&
             (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;
-        const uint64_t quiet = silentAfterUs_ * tscTicksPerUs_.load(std::memory_order_relaxed);
+        const uint64_t quiet = UsToTsc(silentAfterUs_);
         if (acked && !PreviousDelivered(slot)) {
             out = {};
         } else if (slot.ledger.Heard() && !slot.ledger.Silent(__rdtsc(), quiet)) {
@@ -261,8 +259,7 @@ SubmitResult NativeHidTransport::SubmitWindowsInput(
         return SubmitKeyRun(&item, 1U, wait, done);
     }
     SlotChannel& slot = slots_[item.kind];
-    const uint64_t giveUp = __rdtsc() + static_cast<uint64_t>(ackTimeoutUs_.load(std::memory_order_relaxed)) *
-        tscTicksPerUs_.load(std::memory_order_relaxed);
+    const uint64_t giveUp = __rdtsc() + UsToTsc(ackTimeoutUs_.load(std::memory_order_relaxed));
     for (;;) {
         if (wait.discardBefore != nullptr && wait.discardBefore->load(std::memory_order_acquire) > wait.index) {
             return SubmitResult::Cancelled;
@@ -298,8 +295,7 @@ SubmitResult NativeHidTransport::SubmitKeyRun(
         reports[i].count = items[i].keyCount;
         for (size_t k = 0; k < reports[i].usages.size(); ++k) reports[i].usages[k] = items[i].hidKeyCodes[k];
     }
-    const uint64_t giveUp = __rdtsc() + static_cast<uint64_t>(ackTimeoutUs_.load(std::memory_order_relaxed)) *
-        tscTicksPerUs_.load(std::memory_order_relaxed);
+    const uint64_t giveUp = __rdtsc() + UsToTsc(ackTimeoutUs_.load(std::memory_order_relaxed));
     size_t next = 0U;
     for (;;) {
         if (wait.discardBefore != nullptr && wait.discardBefore->load(std::memory_order_acquire) > wait.index) {
@@ -344,13 +340,12 @@ void NativeHidTransport::OnWindowsReportedEdge(HidDeviceRole role, uint8_t code,
 
 mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
     mask::core::DeliveryStats out{};
-    const uint64_t us = tscTicksPerUs_.load(std::memory_order_relaxed);
     // Only the views need the lifetime lock; skip them rather than wait for a device change.
     const bool viewsStable = TryAcquireSRWLockShared(&lifecycleLock_) != FALSE;
     const auto fill = [&](HidDeviceRole role, mask::core::LaneDelivery& d) noexcept {
         SlotChannel& slot = slots_[static_cast<size_t>(role)];
         const uint64_t now = __rdtsc();
-        slot.ledger.Expire(now, edgeLostAfterUs_ * us);
+        slot.ledger.Expire(now, UsToTsc(edgeLostAfterUs_));
         d.confirmed   = slot.ledger.Confirmed();
         d.confirmable = slot.ledger.Confirmable();
         d.inFlight    = slot.ledger.Outstanding();
@@ -363,7 +358,7 @@ mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
         const bool viaWindows = WindowsInputOn() ||
             (role == HidDeviceRole::Keyboard && keysViaWindows_.load(std::memory_order_relaxed));
         d.live = viaWindows || (attached && controllersLive_.load(std::memory_order_acquire));
-        d.confirmationAvailable = !viaWindows && attached && slot.ledger.Heard() && !slot.ledger.Silent(now, silentAfterUs_ * us);
+        d.confirmationAvailable = !viaWindows && attached && slot.ledger.Heard() && !slot.ledger.Silent(now, UsToTsc(silentAfterUs_));
         if (viewsStable && attached && slot.ackView != nullptr) {
             d.driverAckAvailable =
                 (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;
