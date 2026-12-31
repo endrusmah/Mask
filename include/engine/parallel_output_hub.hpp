@@ -254,6 +254,7 @@ private:
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
     void NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc) noexcept;
     [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept;
+    void JoinWaiting(DeviceLane& lane, mask::core::OutputBatchItem& item, bool dryRun, bool simOnly) noexcept;
     void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
         DeviceLane& lane,

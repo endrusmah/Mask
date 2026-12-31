@@ -225,7 +225,8 @@ enum class SubmitResult : uint8_t {
     Written     = 0, // in shared memory; the frame before it was delivered first
     Busy        = 1, // the frame before it is still undelivered: nothing was overwritten, try again
     Cancelled   = 2, // a stop or panic release took over
-    Unavailable = 3  // no such device attached
+    Unavailable = 3, // no such device attached
+    Room        = 4  // SubmitWait::roomOnly: the device can take this report now; nothing was written
 };
 
 // How long an attempt may wait for the frame before it.
@@ -240,7 +241,8 @@ struct SubmitWait {
     // Cancelled as soon as *discardBefore exceeds index.
     const std::atomic<uint64_t>* discardBefore{nullptr};
     uint64_t index{0ULL};
-    bool     inlineTry{false}; // the caller is not the lane thread: report Busy rather than wait for anything
+    bool     inlineTry{false}; // report Busy rather than wait for anything, and do not call it a timeout
+    bool     roomOnly{false};  // wait as told, but leave the writing to a later call
 };
 
 /**

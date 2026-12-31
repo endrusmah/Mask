@@ -164,6 +164,7 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         const SubmitResult room = WaitForRoomLocked(slot, edges, wait);
         if (room != SubmitResult::Written) return room;
     }
+    if (wait.roomOnly) return SubmitResult::Room;
 
     // 1. Transition SeqNo to ODD (write in progress).
     const uint32_t oddSeq = previous + 1U;
@@ -753,7 +754,7 @@ SubmitResult NativeHidTransport::SubmitLaneItem(
         return SubmitResult::Written;
     }
     if (UsesWindowsInput(item)) {
-        return SubmitWindowsInput(item, wait);
+        return wait.roomOnly ? SubmitResult::Room : SubmitWindowsInput(item, wait);
     }
     SlotChannel& slot = slots_[item.kind];
     if (!slot.attached.load(std::memory_order_acquire) ||

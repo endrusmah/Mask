@@ -23,6 +23,7 @@ struct RigEdge {
     uint8_t code{0};
     bool    down{false};
     double  atMs{0.0};
+    int64_t x{0};                   // mouse: how far it had moved when this happened
 };
 
 struct RigConfig {
@@ -48,6 +49,9 @@ void BusyWaitUs(uint32_t us) noexcept {
     const auto until = Clock::now() + std::chrono::microseconds(us);
     while (Clock::now() < until) _mm_pause();
 }
+
+// The way the mouse went, as the driver saw it.
+struct RigMotion { int64_t x{0}, y{0}, wheel{0}, farX{0}, nearX{0}; };
 
 constexpr std::array<uint16_t, 3> kButtons{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
 constexpr std::array<uint16_t, 3> kKeys{'A', 'S', VK_LSHIFT};
@@ -142,6 +146,7 @@ public:
         return LaneAsleep() && Queue().fifo.empty() && seen_.load() == Written() && queue_.empty() && !readerBusy_ &&
             slot_->ledger.Outstanding() == 0U;
     }
+    [[nodiscard]] RigMotion Motion() { const std::lock_guard lock(queueLock_); return motion_; }
     [[nodiscard]] double NowMs() const { return std::chrono::duration<double, std::milli>(Clock::now() - start_).count(); }
     [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
     [[nodiscard]] uint32_t Repeats() const noexcept { return repeats_.load(); }
@@ -216,9 +221,14 @@ private:
     void Enqueue(const std::array<uint8_t, 8>& last, const std::array<uint8_t, 8>& now) {
         const std::lock_guard lock(queueLock_);
         const auto add = [&](uint8_t code, bool down) {
-            if (queue_.size() - queueHead_ < 100U) queue_.push_back({code, down}); // else gone, silently
+            if (queue_.size() - queueHead_ < 100U) queue_.push_back({code, down, 0.0, motion_.x}); // else gone, silently
         };
         if (!cfg_.keyboard) {
+            motion_.x += static_cast<int16_t>(now[2] | (now[3] << 8U));
+            motion_.y += static_cast<int16_t>(now[4] | (now[5] << 8U));
+            motion_.wheel += static_cast<int8_t>(now[6]);
+            motion_.farX = (std::max)(motion_.farX, motion_.x);
+            motion_.nearX = (std::min)(motion_.nearX, motion_.x);
             for (uint8_t b = 0; b < 5U; ++b) {
                 if (((last[0] ^ now[0]) >> b) & 1U) add(b, ((now[0] >> b) & 1U) != 0U);
             }
@@ -329,6 +339,7 @@ private:
     std::atomic<uint64_t> droppedByReader_{0};
     std::mutex queueLock_{};
     std::vector<RigEdge> queue_{};
+    RigMotion motion_{};
     size_t queueHead_{0};
     std::atomic<bool> readerBusy_{false};
     std::vector<RigEdge> received_{};
@@ -587,6 +598,61 @@ namespace {
     if (ok && direct > kTaps && rig.LostDelta() == 0U && rig.SentDelta() == 4ULL * kTaps) return true;
     std::printf("    ok %d, %u of %u sent by the caller, received %zu\n", ok ? 1 : 0, direct, 2U * kTaps, rig.Received().size());
     return Fail("sent by the calling thread", keyboard);
+}
+
+// Motion that piles up behind a slow driver may share reports, but only between two changes of a button or
+// wheel, and only while it keeps going the same way. Every change must find the mouse exactly where it would
+// have been, and the way there must turn at the same places.
+[[nodiscard]] bool MotionTotals() {
+    RigConfig cfg{};
+    cfg.driverUs = 60U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("motion: start", false);
+    std::vector<int64_t> wantX;
+    int64_t x = 0;
+    int64_t y = 0;
+    int64_t wheel = 0;
+    int64_t farX = 0;
+    int64_t nearX = 0;
+    uint32_t moves = 0;
+    uint32_t rnd = 12'345U;
+    bool ok = true;
+    for (uint32_t i = 0; i < 60U && ok; ++i) {
+        const int32_t way = (i % 3U) == 2U ? -1 : 1;
+        for (uint32_t k = 0; k < 40U && ok; ++k, ++moves) {
+            rnd = rnd * 1'664'525U + 1'013'904'223U;
+            const int32_t dx = way * static_cast<int32_t>((k % 20U) == 19U ? 100'000U : (rnd >> 24U));
+            const int32_t dy = ((i & 1U) != 0U ? -1 : 1) * static_cast<int32_t>((rnd >> 16U) & 0x3FU);
+            ok = rig.hub->SetMouseDelta(1U, 1U, dx, dy);
+            x += dx;
+            y += dy;
+            farX = (std::max)(farX, x);
+            nearX = (std::min)(nearX, x);
+        }
+        if ((i & 3U) == 3U) {
+            ok = ok && rig.hub->SetMouseDelta(1U, 1U, 0, 0, 1);
+            ++wheel;
+        } else {
+            ok = ok && rig.hub->SetKeyDown(1U, 1U, rig.Vk(i));
+            wantX.push_back(x);
+            ok = ok && rig.hub->SetMouseDelta(1U, 1U, 7, 0) && rig.hub->SetKeyUp(1U, 1U, rig.Vk(i));
+            x += 7;
+            farX = (std::max)(farX, x);
+            wantX.push_back(x);
+        }
+    }
+    ok = ok && rig.Drain(4000U);
+    const auto got = rig.Received();
+    bool places = got.size() == wantX.size();
+    for (size_t i = 0; i < got.size() && places; ++i) places = got[i].x == wantX[i] && got[i].down == ((i & 1U) == 0U);
+    const auto path = rig.Motion();
+    const uint32_t frames = rig.Seen() / 2U;
+    if (ok && places && path.x == x && path.y == y && path.wheel == wheel && path.farX == farX && path.nearX == nearX &&
+        frames < moves / 2U && rig.LostDelta() == 0U) return true;
+    std::printf("    ok %d, places %d, x %lld of %lld, y %lld of %lld, wheel %lld of %lld, %u reports for %u moves\n", ok ? 1 : 0,
+        places ? 1 : 0, static_cast<long long>(path.x), static_cast<long long>(x), static_cast<long long>(path.y),
+        static_cast<long long>(y), static_cast<long long>(path.wheel), static_cast<long long>(wheel), frames, moves);
+    return Fail("motion totals", false);
 }
 
 // E toggles an endless loop of one timed key press, as the graph compiler emits it ("hold for" has no
@@ -972,7 +1038,7 @@ bool RunRegistrationSelfTest() noexcept {
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        return KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage() &&
+        return MotionTotals() && KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage() &&
                LostSwapsCountBothKeys();
     } catch (...) {
         return false;

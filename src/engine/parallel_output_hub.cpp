@@ -383,6 +383,38 @@ bool ParallelOutputHub::SendNow(DeviceLane& lane, const mask::core::OutputBatchI
     return true;
 }
 
+// A report that only moves the mouse. An empty one is left alone: it was sent to be noticed.
+static bool OnlyMoves(const mask::core::OutputBatchItem& item) noexcept {
+    return item.IsMouse() && !item.IsTransition() && item.wheel == 0 && item.pan == 0 && item.benchToken == 0ULL &&
+        (item.simulatedFlag & (kPairStart | kNeutral)) == 0U && (item.dx != 0 || item.dy != 0);
+}
+
+// Adds the motion in `next` to `item`. Only motion that carries on the same way: turning back at a screen
+// edge ends somewhere else than the sum of both moves would.
+static bool JoinMotion(mask::core::OutputBatchItem& item, const mask::core::OutputBatchItem& next) noexcept {
+    if (!OnlyMoves(next) || next.buttonsMask != item.buttonsMask || next.deviceSlot != item.deviceSlot) return false;
+    const auto turns = [](int32_t a, int32_t b) noexcept { return (a > 0 && b < 0) || (a < 0 && b > 0); };
+    const int64_t x = static_cast<int64_t>(item.dx) + next.dx;
+    const int64_t y = static_cast<int64_t>(item.dy) + next.dy;
+    if (turns(item.dx, next.dx) || turns(item.dy, next.dy) || x != static_cast<int32_t>(x) || y != static_cast<int32_t>(y)) return false;
+    item.dx = static_cast<int32_t>(x);
+    item.dy = static_cast<int32_t>(y);
+    return true;
+}
+
+// The device was behind and can take a report now: what is already queued and may share it, does. Stops at
+// the first item that may not, so nothing is ever overtaken.
+void ParallelOutputHub::JoinWaiting(DeviceLane& lane, mask::core::OutputBatchItem& item, bool dryRun, bool simOnly) noexcept {
+    const auto& transport = NativeHidTransport::Instance();
+    while (const mask::core::OutputBatchItem* const next = lane.fifo.peek()) {
+        if (lane.discardBefore.load(std::memory_order_acquire) > lane.popped || transport.UsesWindowsInput(*next) ||
+            transport.SuppressesWrites(*next, dryRun, simOnly) || !JoinMotion(item, *next)) return;
+        mask::core::OutputBatchItem taken{};
+        (void)lane.fifo.try_pop(taken);
+        ++lane.popped;
+    }
+}
+
 bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
     mask::core::OutputBatchItem item{};
     if (!lane.fifo.try_pop(item)) {
@@ -457,12 +489,30 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
         const auto role = static_cast<HidDeviceRole>(item.kind);
         SubmitWait wait{SubmitWait::Mode::Normal, &lane.discardBefore, index};
         if (neutral) wait = SubmitWait{SubmitWait::Mode::Release, nullptr, 0ULL};
+        const bool joins = !suppress && !neutral && !pairStart && OnlyMoves(item);
         for (;;) {
+            if (joins && !lane.stalled) {
+                // At once if the device keeps up. If not, wait for it first and only then settle what to send.
+                SubmitWait step = wait;
+                step.mode = SubmitWait::Mode::Immediate;
+                step.inlineTry = true;
+                result = transport.SubmitLaneItem(item, false, step);
+                if (result == SubmitResult::Busy) {
+                    step = wait;
+                    step.roomOnly = true;
+                    result = transport.SubmitLaneItem(item, false, step);
+                }
+                if (result == SubmitResult::Room) {
+                    JoinWaiting(lane, item, dryRun, simOnly);
+                    continue;
+                }
+            } else {
             if (lane.stalled && !neutral) {
                 wait.mode = item.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate;
             }
             result = viaRun ? transport.SubmitKeyRun(&run[sentRun], inRun - sentRun, wait, sentRun)
                             : transport.SubmitLaneItem(item, suppress, wait);
+            }
             if (result == SubmitResult::Cancelled && lane.discardBefore.load(std::memory_order_acquire) <= index) {
                 (void)SwitchToThread(); // a direct neutral release has the device for a moment
                 continue;
