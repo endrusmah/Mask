@@ -192,6 +192,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `pixel_trigger_engine.cpp` -- Public API: lifecycle, config/preview control, monitor enumeration, one-shot sampling, multi-zone `ScreenRoi` evaluation, and `triggers.bin` I/O.
 - `pixel_trigger_internal.hpp` -- Private capture interfaces, `VisionAnalyzer` types, and shared state for `pixel_trigger_*.cpp`.
 - `pixel_trigger_capture.cpp` -- DXGI Desktop Duplication (`D3D11_USAGE_STAGING` 32x32 + atomic 1x1 path) and cached GDI `DIBSection` fallback capture loops.
+- `pixel_trigger_avx2.cpp` -- AVX2 versions of the headless pixel checks, used when the CPU has AVX2, and their self-test against the ordinary ones.
 - `pixel_trigger_vision.cpp` -- Precomputed sRGB->Linear->XYZ->Lab LUTs, RGB/HSV/CIELAB Delta-E math, and `VisionAnalyzer` pixel/template loops.
 - `pixel_trigger_worker.cpp` -- Worker thread (`Pro Audio` / `Games` MMCSS fallback), tick scheduling, ROI evaluation, aux action dispatch, and 15x15 seqlock preview publishing.
 - `pixel_trigger_selftest.cpp` -- Offline vision self-tests and `--self-test` benchmark for `PixelTriggerEngine`.

@@ -511,6 +511,24 @@ struct TriggerRuntime {
     uint8_t  lastLoupeMask[VisionAnalyzer::kGridCount]{};
 };
 
+// Tables behind RgbToLab, for the AVX2 version of it.
+struct LabTables {
+    const float* x[3];
+    const float* y[3];
+    const float* z[3];
+    const float* f;
+};
+[[nodiscard]] LabTables GetLabTables() noexcept;
+
+// AVX2 checks (pixel_trigger_avx2.cpp). TryMatchAvx2 is false when it cannot decide: ask AnalyzeCompiledRoi then.
+[[nodiscard]] bool HasAvx2Checks() noexcept;
+[[nodiscard]] bool TryMatchAvx2(const mask::runtime::CompiledScreenRoi& roi,
+                                const mask::runtime::CompiledRuleSnapshot* snap, const uint8_t* explicitTemplate,
+                                const PixelPatch& patch, int32_t centerX, int32_t centerY,
+                                VisionAnalyzer::VisionState& vs, bool& matched) noexcept;
+[[nodiscard]] bool AnyInRgbWindowAvx2(const uint32_t* first, int width, int height, uint32_t lower, uint32_t upper) noexcept;
+[[nodiscard]] bool RunAvx2ChecksSelfTest() noexcept;
+
 // Compiled headless rules only need the match bit. Keep the diagnostic
 // analyzer for preview, averages, baselines, and perceptual color spaces.
 struct RgbWindow {
@@ -548,6 +566,8 @@ struct RgbWindow {
         const int x1 = std::clamp(cx+radius, 0, patch.width-1);
         const int y0 = std::clamp(cy-radius, 0, patch.height-1);
         const int y1 = std::clamp(cy+radius, 0, patch.height-1);
+        if (radius >= 7 && HasAvx2Checks()) // no quicker for the small areas most flows use
+            return AnyInRgbWindowAvx2(patch.pixels + y0*kPatchSize + x0, x1-x0+1, y1-y0+1, lower, upper);
         for (int row = y0; row <= y1; ++row) {
             const auto* pixels = patch.pixels + row*kPatchSize;
             int col = x0;

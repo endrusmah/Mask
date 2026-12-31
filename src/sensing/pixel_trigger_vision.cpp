@@ -119,6 +119,11 @@ struct LabLut {
 
 } // namespace
 
+LabTables GetLabTables() noexcept {
+    const LabLut& t = GetLabLut();
+    return {{t.xR, t.xG, t.xB}, {t.yR, t.yG, t.yB}, {t.zR, t.zG, t.zB}, t.fLut};
+}
+
 // ---- VisionAnalyzer ------------------------------------------------------------------
 
 VisionAnalyzer::VisionResult VisionAnalyzer::AnalyzeRgbLoupe(const mask::core::ColorTriggerConfig& cfg,
@@ -986,6 +991,9 @@ void EvaluateCompiledRoiSlot(
         if (!rts.rgb.ready) rts.rgb.Prepare(roi);
         rts.vision.hasBaseline = false;
         vRes.matched = rts.rgb.Matches(patch, sx, sy, (std::min<int>)(roi.radiusPx, kMaxZoneRadius));
+    } else if (armed && !suppressed && patch.valid && !outLoupeMask15x15 &&
+               TryMatchAvx2(roi, snap, explicitTemplatePtr, patch, sx, sy, rts.vision, vRes.matched)) {
+        // Decided; without a preview nobody reads the average or the distance.
     } else {
         vRes = VisionAnalyzer::AnalyzeCompiledRoi(roi, snap, explicitTemplatePtr, patch,
                                                   sx, sy, armed, rts.vision, outLoupeMask15x15);
