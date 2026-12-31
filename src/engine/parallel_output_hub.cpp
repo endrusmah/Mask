@@ -28,13 +28,11 @@ ParallelOutputHub::~ParallelOutputHub() noexcept {
 }
 
 void ParallelOutputHub::AcquireSpin(std::atomic_flag& flag) noexcept {
-    while (flag.test_and_set(std::memory_order_acquire)) {
-        while (flag.test(std::memory_order_relaxed)) _mm_pause();
-    }
+    SpinAcquire(flag);
 }
 
 void ParallelOutputHub::ReleaseSpin(std::atomic_flag& flag) noexcept {
-    flag.clear(std::memory_order_release);
+    SpinRelease(flag);
 }
 
 uint8_t ParallelOutputHub::ClampTier(uint8_t tier) noexcept {

@@ -327,23 +327,15 @@ bool NativeHidTransport::WaitAckPending(HidDeviceRole role) const noexcept {
 }
 
 void NativeHidTransport::AcquireSpin(std::atomic_flag& flag) noexcept {
-    while (flag.test_and_set(std::memory_order_acquire)) {
-        YieldProcessor();
-    }
+    SpinAcquire(flag);
 }
 
 bool NativeHidTransport::TryAcquireSpinBounded(std::atomic_flag& flag, uint32_t maxSpins) noexcept {
-    for (uint32_t i = 0U; i < maxSpins; ++i) {
-        if (!flag.test_and_set(std::memory_order_acquire)) {
-            return true;
-        }
-        YieldProcessor();
-    }
-    return false;
+    return SpinTryAcquire(flag, maxSpins);
 }
 
 void NativeHidTransport::ReleaseSpin(std::atomic_flag& flag) noexcept {
-    flag.clear(std::memory_order_release);
+    SpinRelease(flag);
 }
 
 bool NativeHidTransport::IsProcessElevated() noexcept {
