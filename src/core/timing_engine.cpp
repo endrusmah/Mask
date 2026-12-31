@@ -45,51 +45,86 @@ TimingEngine::~TimingEngine() noexcept {
     }
 }
 
-void TimingEngine::CalibrateTscFrequency() noexcept {
-    LARGE_INTEGER qpcFreq{};
-    QueryPerformanceFrequency(&qpcFreq);
-    const uint64_t qpcHz = (qpcFreq.QuadPart > 0) ? static_cast<uint64_t>(qpcFreq.QuadPart) : 10'000'000ULL;
+namespace {
 
-    LARGE_INTEGER qpcStart{};
-    LARGE_INTEGER qpcNow{};
-    unsigned int aux = 0;
+struct ClockPair {
+    uint64_t tsc{0ULL};
+    uint64_t qpc{0ULL};
+};
 
-    // Warm up instruction cache and serialize
-    int cpuInfo[4]{0, 0, 0, 0};
-    __cpuid(cpuInfo, 0);
-    QueryPerformanceCounter(&qpcStart);
-    const uint64_t tscStart = __rdtscp(&aux);
+[[nodiscard]] uint64_t NowQpc() noexcept {
+    LARGE_INTEGER now{};
+    (void)QueryPerformanceCounter(&now);
+    return static_cast<uint64_t>(now.QuadPart);
+}
 
-    // Measure across a 50ms calibration window (1/20th of a second)
-    const uint64_t targetQpcDelta = qpcHz / 20ULL;
-    do {
-        _mm_pause();
-        QueryPerformanceCounter(&qpcNow);
-    } while (static_cast<uint64_t>(qpcNow.QuadPart - qpcStart.QuadPart) < targetQpcDelta);
-
-    const uint64_t tscEnd = __rdtscp(&aux);
-    const uint64_t qpcDelta = static_cast<uint64_t>(qpcNow.QuadPart - qpcStart.QuadPart);
-    const uint64_t tscDelta = tscEnd - tscStart;
-
-    constexpr uint64_t kFallbackTscHz = 3'000'000'000ULL; // Safe 3.0 GHz fallback
-    if (qpcDelta > 0ULL && tscDelta > 0ULL) {
-        uint64_t prodHigh = 0;
-        const uint64_t prodLow = _umul128(tscDelta, qpcHz, &prodHigh);
-        if (prodHigh < qpcDelta) {
-            uint64_t rem = 0;
-            tscFrequencyHz_ = _udiv128(prodHigh, prodLow, qpcDelta, &rem);
-            if (rem >= (qpcDelta >> 1) && tscFrequencyHz_ < (std::numeric_limits<uint64_t>::max)()) {
-                ++tscFrequencyHz_;
-            }
-        } else {
-            tscFrequencyHz_ = kFallbackTscHz;
+// Both clocks at one moment. The performance counter only moves every 100 ns, so it is read as it steps,
+// and the try with the closest reads around the step wins: an interrupt in between spoils only that try.
+[[nodiscard]] ClockPair ReadClockPair() noexcept {
+    ClockPair best{};
+    uint64_t bestGap = (std::numeric_limits<uint64_t>::max)();
+    for (int i = 0; i < 16; ++i) {
+        const uint64_t was = NowQpc();
+        uint64_t before = 0ULL;
+        uint64_t qpc = 0ULL;
+        uint64_t after = 0ULL;
+        do {
+            before = TimingEngine::ReadTsc();
+            qpc = NowQpc();
+            after = TimingEngine::ReadTsc();
+        } while (qpc == was);
+        if (after - before < bestGap) {
+            bestGap = after - before;
+            best = ClockPair{before + (bestGap >> 1), qpc};
         }
-    } else {
-        tscFrequencyHz_ = kFallbackTscHz;
     }
-    if (tscFrequencyHz_ == 0ULL) {
-        tscFrequencyHz_ = kFallbackTscHz;
+    return best;
+}
+
+[[nodiscard]] uint64_t MeasureTscFrequencyHz() noexcept {
+    constexpr uint64_t kFallbackTscHz = 3'000'000'000ULL;
+    LARGE_INTEGER freq{};
+    (void)QueryPerformanceFrequency(&freq);
+    const uint64_t qpcHz = freq.QuadPart > 0 ? static_cast<uint64_t>(freq.QuadPart) : 10'000'000ULL;
+    // A clock that changes speed with the core needs a longer look to come near its average.
+    const uint64_t span = TimingEngine::HasInvariantTsc() ? qpcHz / 200ULL : qpcHz / 20ULL;
+
+    const ClockPair first = ReadClockPair();
+    while (NowQpc() - first.qpc < span) {
+        _mm_pause();
     }
+    const ClockPair last = ReadClockPair();
+
+    const uint64_t qpcDelta = last.qpc - first.qpc;
+    uint64_t high = 0ULL;
+    const uint64_t low = _umul128(last.tsc - first.tsc, qpcHz, &high);
+    if (qpcDelta == 0ULL || high >= qpcDelta) {
+        return kFallbackTscHz;
+    }
+    uint64_t rem = 0ULL;
+    const uint64_t hz = _udiv128(high, low, qpcDelta, &rem);
+    return hz != 0ULL ? hz : kFallbackTscHz;
+}
+
+} // namespace
+
+bool TimingEngine::HasInvariantTsc() noexcept {
+    int info[4]{};
+    __cpuid(info, static_cast<int>(0x8000'0000U));
+    if (static_cast<uint32_t>(info[0]) < 0x8000'0007U) {
+        return false;
+    }
+    __cpuid(info, static_cast<int>(0x8000'0007U));
+    return (info[3] & (1 << 8)) != 0;
+}
+
+uint64_t TimingEngine::SharedTscFrequencyHz() noexcept {
+    static const uint64_t hz = MeasureTscFrequencyHz();
+    return hz;
+}
+
+void TimingEngine::CalibrateTscFrequency() noexcept {
+    tscFrequencyHz_ = SharedTscFrequencyHz();
 
     constexpr uint64_t kNsPerSec = 1'000'000'000ULL;
     nsToTscFixedQ32_ = ComputeFixedQ32Ratio(tscFrequencyHz_, kNsPerSec, 3ULL << 32);

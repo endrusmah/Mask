@@ -383,7 +383,6 @@ public:
         SetAckWaitEnabled(enabled);
     }
 
-    void SetTscFrequencyHz(uint64_t hz) noexcept;
     void SetAckTimeoutUs(uint32_t us) noexcept;
     [[nodiscard]] bool WaitAckPending(HidDeviceRole role) const noexcept;
 
@@ -544,8 +543,6 @@ private:
     bool ReadProvisionerJsonLine(wchar_t* outStatus, size_t outStatusChars, uint32_t timeoutMs) noexcept;
     bool ApplyProvisionedJson(const char* jsonUtf8) noexcept;
 
-    void CalibrateTscFallback() noexcept;
-
     void OpenSlotCountersLocked(SlotChannel& slot, size_t roleIdx) noexcept;
     [[nodiscard]] static EdgeSet DiffEdges(
         const SlotChannel& slot, size_t roleIdx, const uint8_t* ext, int32_t extLen, const uint8_t* data, int32_t dataLen) noexcept;
@@ -600,7 +597,6 @@ private:
     uint64_t              edgeLostAfterUs_{1'000'000ULL}; // unreported this long = lost (shorter in tests)
     std::atomic<uint32_t> releasePending_{0}; // stop/panic wants a slot: waiters give way
     bool                  legacyOverwrite_{false}; // tests only: the old "time out, then overwrite"
-    std::atomic<bool>     tscFreqExplicitlySet_{false};
     mutable std::atomic<bool> driverInstalledCached_{false};
 
     std::atomic<int32_t>  profileCount_{0};

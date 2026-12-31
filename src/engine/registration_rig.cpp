@@ -54,7 +54,7 @@ constexpr std::array<uint16_t, 3> kKeys{'A', 'S', VK_LSHIFT};
 
 } // namespace
 
-// Each TimingEngine measures the CPU clock for 50 ms; one is enough for every rig.
+// One is enough for every rig.
 [[nodiscard]] mask::timing::TimingEngine& SharedTiming() {
     static mask::timing::TimingEngine engine;
     return engine;

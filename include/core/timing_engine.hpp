@@ -38,8 +38,16 @@ public:
     }
 
     /**
-     * @brief Calibrates the hardware TSC frequency against QueryPerformanceCounter over a 50ms window.
-     * Computes 128-bit Q32.32 fixed-point multipliers for zero-overhead integer conversions.
+     * @brief The TSC frequency, measured against QueryPerformanceCounter over 5 ms by the first caller and then
+     * shared, so every part of the engine converts time the same way. The first call spins: never make it
+     * from a real-time thread (constructing any TimingEngine does it).
+     */
+    [[nodiscard]] static uint64_t SharedTscFrequencyHz() noexcept;
+    /// False only on very old CPUs, whose TSC changes speed with the core; timing is then approximate.
+    [[nodiscard]] static bool HasInvariantTsc() noexcept;
+
+    /**
+     * @brief Computes the Q32.32 multipliers for integer conversions from the shared frequency.
      */
     void CalibrateTscFrequency() noexcept;
 

@@ -1,8 +1,10 @@
-// NativeHidTransport lifecycle: singleton, TSC calibration, spin locks, elevation/driver
+// NativeHidTransport lifecycle: singleton, spin locks, elevation/driver
 // checks, shared-memory slot attach, provisioner process + JSON handshake, teardown.
 // Report encoding/submission and self-tests live in native_hid_output.cpp / native_hid_selftest.cpp.
 
 #include "native_hid_internal.hpp"
+
+#include "core/timing_engine.hpp"
 
 namespace mask::hid {
 
@@ -222,44 +224,6 @@ void PopulateDeviceInfoFromSubJson(const char* begin, const char* end, Provision
     outInfo.active = (outInfo.transportIdx >= 0);
 }
 
-[[nodiscard]] uint64_t MeasureTscTicksPerUsQpc() noexcept {
-    LARGE_INTEGER qpcFreq{};
-    QueryPerformanceFrequency(&qpcFreq);
-    const uint64_t qpcHz = (qpcFreq.QuadPart > 0) ? static_cast<uint64_t>(qpcFreq.QuadPart) : 10'000'000ULL;
-
-    LARGE_INTEGER qpcStart{};
-    LARGE_INTEGER qpcNow{};
-    unsigned int aux = 0;
-    int cpuInfo[4]{};
-    __cpuid(cpuInfo, 0);
-    QueryPerformanceCounter(&qpcStart);
-    const uint64_t tscStart = __rdtscp(&aux);
-
-    const uint64_t targetQpcDelta = (std::max<uint64_t>)(qpcHz / 200ULL, 1ULL); // 5ms calibration window
-    do {
-        _mm_pause();
-        QueryPerformanceCounter(&qpcNow);
-    } while (static_cast<uint64_t>(qpcNow.QuadPart - qpcStart.QuadPart) < targetQpcDelta);
-
-    const uint64_t tscEnd = __rdtscp(&aux);
-    const uint64_t qpcDelta = static_cast<uint64_t>(qpcNow.QuadPart - qpcStart.QuadPart);
-    const uint64_t tscDelta = tscEnd - tscStart;
-
-    if (qpcDelta > 0ULL && tscDelta > 0ULL) {
-        uint64_t prodHigh = 0;
-        const uint64_t prodLow = _umul128(tscDelta, qpcHz, &prodHigh);
-        if (prodHigh < qpcDelta) {
-            uint64_t rem = 0;
-            uint64_t hz = _udiv128(prodHigh, prodLow, qpcDelta, &rem);
-            if (rem >= (qpcDelta >> 1) && hz < (std::numeric_limits<uint64_t>::max)()) {
-                ++hz;
-            }
-            return (std::max<uint64_t>)((hz + 500'000ULL) / 1'000'000ULL, 1ULL);
-        }
-    }
-    return 3000ULL;
-}
-
 } // namespace
 
 // =====================================================================================
@@ -272,31 +236,12 @@ NativeHidTransport& NativeHidTransport::Instance() noexcept {
 }
 
 NativeHidTransport::NativeHidTransport() noexcept {
-    static const uint64_t s_initialTicksPerUs = MeasureTscTicksPerUsQpc();
-    tscTicksPerUs_.store(s_initialTicksPerUs, std::memory_order_relaxed);
+    const uint64_t hz = mask::timing::TimingEngine::SharedTscFrequencyHz();
+    tscTicksPerUs_.store((std::max<uint64_t>)((hz + 500'000ULL) / 1'000'000ULL, 1ULL), std::memory_order_relaxed);
 }
 
 NativeHidTransport::~NativeHidTransport() noexcept {
     Shutdown(false);
-}
-
-void NativeHidTransport::CalibrateTscFallback() noexcept {
-    if (tscFreqExplicitlySet_.load(std::memory_order_acquire)) {
-        return;
-    }
-    const uint64_t ticksPerUs = MeasureTscTicksPerUsQpc();
-    if (!tscFreqExplicitlySet_.load(std::memory_order_acquire)) {
-        tscTicksPerUs_.store(ticksPerUs, std::memory_order_relaxed);
-    }
-}
-
-void NativeHidTransport::SetTscFrequencyHz(uint64_t hz) noexcept {
-    if (hz == 0ULL) {
-        return;
-    }
-    const uint64_t ticksPerUs = (std::max<uint64_t>)((hz + 500'000ULL) / 1'000'000ULL, 1ULL);
-    tscTicksPerUs_.store(ticksPerUs, std::memory_order_relaxed);
-    tscFreqExplicitlySet_.store(true, std::memory_order_release);
 }
 
 void NativeHidTransport::SetAckTimeoutUs(uint32_t us) noexcept {
@@ -1127,10 +1072,6 @@ bool NativeHidTransport::InitializeLiveHardware(
     const wchar_t* keyboardProfileId,
     const wchar_t* gamepadProfileId
 ) noexcept {
-    if (!tscFreqExplicitlySet_.load(std::memory_order_acquire)) {
-        CalibrateTscFallback();
-    }
-
     windowsBlocked_.store(false, std::memory_order_release);
     const bool drvInstalled = IsUmdf2DriverInstalled();
     driverInstalledCached_.store(drvInstalled, std::memory_order_release);
