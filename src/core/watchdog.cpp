@@ -1,4 +1,5 @@
 #include "core/watchdog.hpp"
+#include "core/timing_engine.hpp"
 #include "engine/parallel_output_hub.hpp"
 
 #include <realtimeapiset.h>
@@ -160,6 +161,7 @@ void Watchdog::InstallCrashAndConsoleFailSafeHandlers() noexcept {
 void Watchdog::WatchdogThreadMain() noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask watchdog");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
 
     const HANDLE wakeEvent = mask::input::GameInputGlobalContext::watchdogWakeEvent;
 

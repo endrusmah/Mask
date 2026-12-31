@@ -62,6 +62,12 @@ public:
     [[nodiscard]] static HANDLE BoostThreadToProAudio() noexcept;
     static void RevertThreadProAudio(HANDLE mmcssHandle) noexcept;
 
+    /**
+     * @brief Opts the calling thread out of Windows' power saving (EcoQoS), which may otherwise slow the threads
+     * of an app whose window is minimized or covered, as Mask's is during a game. Costs nothing while idle.
+     */
+    static void KeepCurrentThreadFullSpeed() noexcept;
+
     bool BoostCurrentThreadRealtimePriority() noexcept;
     void RevertThreadRealtimePriority() noexcept;
 

@@ -3,6 +3,7 @@
 // Split from remap_engine.cpp; the per-event hook matching lives in remap_dispatch.cpp.
 
 #include "remap_internal.hpp"
+#include "core/timing_engine.hpp"
 
 namespace mask::remap {
 
@@ -917,6 +918,7 @@ void RemapEngine::SyncInstalledHooks(HHOOK& kbHook, HHOOK& mouseHook) noexcept {
 
 void RemapEngine::HookThreadLoop() noexcept {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
 
     MSG msg{};
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);

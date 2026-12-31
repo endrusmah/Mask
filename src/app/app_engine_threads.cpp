@@ -310,6 +310,7 @@ void App::GameInputThreadMain(std::atomic<bool>* inputReadyFlag) noexcept {
     EnsureWakeEventsInitialized();
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
 
     IGameInput* gi = nullptr;
     GameInputCallbackToken token = 0ULL;

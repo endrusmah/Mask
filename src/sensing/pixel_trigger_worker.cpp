@@ -3,6 +3,7 @@
 // Split from pixel_trigger_engine.cpp: the real-time loop and its action helpers.
 
 #include "pixel_trigger_internal.hpp"
+#include "core/timing_engine.hpp"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -226,6 +227,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
     // Only touch the active prefix. Each entry is initialized below.
     std::array<CompiledRoiDispatchInfo, mask::runtime::kMaxScreenRoiSensors> roiDispatch{};
 
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
     DWORD mmcssTask     = 0U;
     HANDLE mmcssHandle  = nullptr;
     bool threadElevated = false;

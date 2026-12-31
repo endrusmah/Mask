@@ -3,6 +3,7 @@
 // The output side (InputDispatcher) lives in input_dispatcher.cpp.
 
 #include "input_pipeline_internal.hpp"
+#include "core/timing_engine.hpp"
 
 #include <cfgmgr32.h>
 
@@ -1090,6 +1091,7 @@ LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask raw input");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
 
     MSG msg{};
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // create this thread's message queue

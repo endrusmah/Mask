@@ -152,14 +152,16 @@ HANDLE TimingEngine::BoostThreadToProAudio() noexcept {
     (void)SetThreadPriority(currentThread, THREAD_PRIORITY_TIME_CRITICAL);
     SetThreadPriorityBoost(currentThread, FALSE); // Enable priority boost
 
-    // Ensure Windows 11 EcoQoS / Power Throttling is explicitly disabled for the real-time thread
+    KeepCurrentThreadFullSpeed();
+    return mmcss;
+}
+
+void TimingEngine::KeepCurrentThreadFullSpeed() noexcept {
     THREAD_POWER_THROTTLING_STATE powerState{};
     powerState.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
     powerState.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     powerState.StateMask = 0;
-    SetThreadInformation(currentThread, ThreadPowerThrottling, &powerState, sizeof(powerState));
-
-    return mmcss;
+    (void)SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &powerState, sizeof(powerState));
 }
 
 void TimingEngine::RevertThreadProAudio(HANDLE mmcssHandle) noexcept {
