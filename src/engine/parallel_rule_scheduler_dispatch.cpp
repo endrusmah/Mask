@@ -144,13 +144,9 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
         }
 
         bool hadActiveOnVk = false;
-        for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-            if (workers_[i].busy.load(std::memory_order_acquire) &&
-                workers_[i].assignedTriggerVk.load(std::memory_order_acquire) == vk) {
-                hadActiveOnVk = true;
-                break;
-            }
-        }
+        ForEachBusyWorker([&](size_t, const WorkerSlot& w) noexcept {
+            hadActiveOnVk = hadActiveOnVk || w.assignedTriggerVk.load(std::memory_order_acquire) == vk;
+        });
         CancelWorkersForTriggerVk(vk);
 
         const uint16_t b = static_cast<uint16_t>(vk & 0xFFU);
@@ -449,13 +445,7 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
         return;
     }
 
-    size_t freeIdx = kMaxParallelWorkers;
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        if (!workers_[i].busy.load(std::memory_order_acquire)) {
-            freeIdx = i;
-            break;
-        }
-    }
+    const auto freeIdx = static_cast<size_t>(std::countr_one(busyWorkers_.load(std::memory_order_acquire)));
     if (freeIdx >= kMaxParallelWorkers) {
         return;
     }
@@ -471,7 +461,8 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     }
 
     auto& w = workers_[freeIdx];
-    w.busy.store(true, std::memory_order_release);
+    // Before cancelGen is read below, in one order everybody agrees on: see AbortAllWorkers.
+    busyWorkers_.fetch_or(1U << freeIdx, std::memory_order_seq_cst);
     w.assignedRuleIndex.store(ruleIndex, std::memory_order_release);
     w.assignedSourceRuleIndex.store(rule.sourceRuleIndex, std::memory_order_release);
     w.assignedTriggerVk.store(triggerVk, std::memory_order_release);
@@ -482,7 +473,7 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.jobSnapshot                 = ownedSnapshot_;
     w.jobLaunchTsc                = launchTsc;
     w.jobRuleIndex                = ruleIndex;
-    w.jobExpectedCancelGen        = w.cancelGen.load(std::memory_order_acquire);
+    w.jobExpectedCancelGen        = w.cancelGen.load(std::memory_order_seq_cst);
     w.jobTriggerVk                = triggerVk;
     w.jobChordIndex               = chordIndex;
     w.jobPriorityTier             = static_cast<uint8_t>(rule.priority);

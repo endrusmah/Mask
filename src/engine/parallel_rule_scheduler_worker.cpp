@@ -94,7 +94,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         slot.assignedTriggeredByHold.store(false, std::memory_order_release);
         slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
         slot.jobSnapshot.reset();
-        slot.busy.store(false, std::memory_order_release);
+        busyWorkers_.fetch_and(~(1U << slotIdx), std::memory_order_release);
     }
 
     mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
@@ -733,18 +733,18 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
             case mask::rules::ActionNodeKind::StopFlow: {
                 const auto scope = static_cast<mask::rules::StopScope>(act.subMode);
                 if (scope != mask::rules::StopScope::ThisRun) {
-                    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-                        if (i == slotIdx || !workers_[i].busy.load(std::memory_order_acquire)) {
-                            continue;
+                    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
+                        if (i == slotIdx) {
+                            return;
                         }
                         if (scope == mask::rules::StopScope::EntireFlow) {
-                            const auto* other = snap.GetRule(workers_[i].assignedRuleIndex.load(std::memory_order_acquire));
+                            const auto* other = snap.GetRule(w.assignedRuleIndex.load(std::memory_order_acquire));
                             if (other == nullptr || rule.flowGroupId == 0U || other->flowGroupId != rule.flowGroupId) {
-                                continue;
+                                return;
                             }
                         }
                         CancelWorkerSlot(i);
-                    }
+                    });
                 }
                 stoppedByFlow = true;
                 pc = ruleEnd;
@@ -894,40 +894,30 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
 }
 
 void ParallelRuleScheduler::CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort) noexcept {
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        auto& w = workers_[i];
-        if (!w.busy.load(std::memory_order_acquire)) {
-            continue;
-        }
+    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
         if (w.assignedRuleIndex.load(std::memory_order_acquire) != ruleIndex) {
-            continue;
+            return;
         }
         if (onlyHoldOrReleaseToAbort) {
             const bool byHold = w.assignedTriggeredByHold.load(std::memory_order_acquire);
             const auto* r = (activeSnap_ != nullptr) ? activeSnap_->GetRule(ruleIndex) : nullptr;
             const bool relAbort = (r != nullptr && r->releaseToAbort);
             if (!byHold && !relAbort) {
-                continue;
+                return;
             }
         }
         CancelWorkerSlot(i, true);
-    }
+    });
 }
 
 void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
     if (vk == 0U || activeSnap_ == nullptr) {
         return;
     }
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        auto& w = workers_[i];
-        if (!w.busy.load(std::memory_order_acquire)) {
-            continue;
-        }
-        if (w.assignedTriggerVk.load(std::memory_order_acquire) != vk) {
-            continue;
-        }
-        if (w.assignedTriggeredByAlwaysActive.load(std::memory_order_acquire)) {
-            continue;
+    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
+        if (w.assignedTriggerVk.load(std::memory_order_acquire) != vk ||
+            w.assignedTriggeredByAlwaysActive.load(std::memory_order_acquire)) {
+            return;
         }
         const uint32_t rIdx = w.assignedRuleIndex.load(std::memory_order_acquire);
         const auto* r = activeSnap_->GetRule(rIdx);
@@ -938,29 +928,25 @@ void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
         if (abortOnRel) {
             CancelWorkerSlot(i, true);
         }
-    }
+    });
 }
 
 void ParallelRuleScheduler::CancelWorkersForChord(uint8_t chordIdx) noexcept {
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        auto& w = workers_[i];
-        if (w.busy.load(std::memory_order_acquire) &&
-            w.assignedChordIndex.load(std::memory_order_acquire) == chordIdx &&
+    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
+        if (w.assignedChordIndex.load(std::memory_order_acquire) == chordIdx &&
             w.assignedTriggeredByHold.load(std::memory_order_acquire)) {
             CancelWorkerSlot(i, true);
         }
-    }
+    });
 }
 
 uint32_t ParallelRuleScheduler::CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept {
     uint32_t cnt = 0U;
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        const auto& w = workers_[i];
-        if (w.busy.load(std::memory_order_acquire) &&
-            w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex) {
+    ForEachBusyWorker([&](size_t, const WorkerSlot& w) noexcept {
+        if (w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex) {
             ++cnt;
         }
-    }
+    });
     return cnt;
 }
 

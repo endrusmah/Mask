@@ -56,7 +56,6 @@ void ParallelRuleScheduler::Start() noexcept {
 
         w.commandGen.store(0U, std::memory_order_relaxed);
         w.cancelGen.store(0U, std::memory_order_relaxed);
-        w.busy.store(false, std::memory_order_relaxed);
         w.stopRequested.store(false, std::memory_order_relaxed);
         w.assignedRuleIndex.store(kInvalidIndex, std::memory_order_relaxed);
         w.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_relaxed);
@@ -102,14 +101,22 @@ void ParallelRuleScheduler::Shutdown() noexcept {
             CloseHandle(w.wakeEvent);
             w.wakeEvent = nullptr;
         }
-        w.busy.store(false, std::memory_order_release);
     }
+    busyWorkers_.store(0U, std::memory_order_release);
 }
 
 void ParallelRuleScheduler::AbortAllWorkers() noexcept {
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        CancelWorkerSlot(i);
+    // The watchdog also stops everything, possibly while the engine is launching a flow. Cancel first and look
+    // for busy workers second: a launch marks its worker busy before it reads cancelGen, so either it is seen
+    // here, or it read the new cancelGen and started after this stop. Idle workers need no signal.
+    for (auto& w : workers_) {
+        w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
     }
+    ForEachBusyWorker([](size_t, const WorkerSlot& w) noexcept {
+        if (w.wakeEvent != nullptr) {
+            (void)SetEvent(w.wakeEvent);
+        }
+    });
 
     // Wait briefly for active workers to abort (<1us typical) and run ReleaseAllOwnedByWorker
     const uint64_t waitLimitTsc = mask::timing::TimingEngine::ReadTsc() +
@@ -268,25 +275,17 @@ void ParallelRuleScheduler::SetScreenRoiMatched(uint32_t roiIndex, bool matched)
 
 uint64_t ParallelRuleScheduler::GetActiveRuleMask() const noexcept {
     uint64_t mask = 0ULL;
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        if (workers_[i].busy.load(std::memory_order_acquire)) {
-            const uint32_t srcIdx = workers_[i].assignedSourceRuleIndex.load(std::memory_order_acquire);
-            if (srcIdx < 64U) {
-                mask |= (1ULL << srcIdx);
-            }
+    ForEachBusyWorker([&](size_t, const WorkerSlot& w) noexcept {
+        const uint32_t srcIdx = w.assignedSourceRuleIndex.load(std::memory_order_acquire);
+        if (srcIdx < 64U) {
+            mask |= (1ULL << srcIdx);
         }
-    }
+    });
     return mask;
 }
 
 uint32_t ParallelRuleScheduler::GetActiveWorkerMask() const noexcept {
-    uint32_t mask = 0U;
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        if (workers_[i].busy.load(std::memory_order_acquire)) {
-            mask |= (1U << static_cast<uint32_t>(i));
-        }
-    }
-    return mask;
+    return busyWorkers_.load(std::memory_order_acquire);
 }
 
 uint32_t ParallelRuleScheduler::GetActiveWorkerCount() const noexcept {

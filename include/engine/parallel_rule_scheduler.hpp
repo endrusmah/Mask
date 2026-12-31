@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -134,7 +135,6 @@ private:
 
         std::atomic<uint32_t> commandGen{0U};
         std::atomic<uint32_t> cancelGen{0U};
-        std::atomic<bool>     busy{false};
         std::atomic<bool>     stopRequested{false};
         std::atomic<bool>     holding{false}; // nothing left to do but keep the output down until cancelled
 
@@ -265,6 +265,15 @@ private:
     void CancelWorkersForTriggerVk(uint16_t vk) noexcept;
     void CancelWorkersForChord(uint8_t chordIdx) noexcept;
     [[nodiscard]] uint32_t CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept;
+    // Calls fn(index, slot) for every worker that has a job. Pairs with the worker's release, so a slot seen
+    // free is really finished with; seq_cst (a plain load on x64) for AbortAllWorkers.
+    template <typename Fn>
+    void ForEachBusyWorker(Fn&& fn) const noexcept {
+        for (uint32_t left = busyWorkers_.load(std::memory_order_seq_cst); left != 0U; left &= left - 1U) {
+            const auto i = static_cast<size_t>(std::countr_zero(left));
+            fn(i, workers_[i]);
+        }
+    }
 
     // ---- PRNG & Jitter Helpers -------------------------------------------------------
     [[nodiscard]] static uint64_t NextRandomU64(uint64_t& state) noexcept;
@@ -450,6 +459,11 @@ private:
 
     // 32 Parallel Rule Worker Pool
     std::array<WorkerSlot, kMaxParallelWorkers> workers_{};
+
+    // Bit i = worker i has a job. Set by the thread that launches, cleared by the worker when it is done with
+    // the slot. One word, because every trigger asks about all 32 workers and each slot is a separate cache miss.
+    alignas(mask::core::kCacheLineSize) std::atomic<uint32_t> busyWorkers_{0U};
+    static_assert(kMaxParallelWorkers == 32U, "busyWorkers_ has one bit per worker.");
 
     // Thread-Safe Shared Rule Variables, Cooldowns, Layer Stack & Sensors
     std::array<std::atomic<int64_t>, kMaxVarSlots>              vars_{};
