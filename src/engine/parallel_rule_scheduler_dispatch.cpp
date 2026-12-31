@@ -311,14 +311,17 @@ void ParallelRuleScheduler::TriggerRuleChain(
         if (rule.cooldownNs > 0ULL && ruleIndex < kMaxCompiledTrackedRules) {
             ruleCooldownExpireTsc_[ruleIndex] = currentTsc + timingEngine_.NanosecondsToTsc(rule.cooldownNs);
         }
-        if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
-            NoteGraphTriggerFired(*activeSnap_, rule, currentTsc, true);
-        }
+        const auto noteFired = [&]() noexcept { // for the UI, so after the press
+            if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
+                NoteGraphTriggerFired(*activeSnap_, rule, currentTsc, true);
+            }
+        };
         if (!rule.atomicTapDownNs && !mask::core::kMinimumPulseFloorNs &&
             !mask::input::InputDispatcher::IsWheelVirtualKey(rule.atomicTapVk) &&
             !HasActiveAuxTimedReleaseForVk(rule.atomicTapVk)) {
             (void)outputHub_.TapInstant(kCoordinatorWorkerId, static_cast<uint8_t>(rule.priority),
                                         rule.atomicTapVk, static_cast<int32_t>(ruleIndex), rule.atomicTapSend);
+            noteFired();
             return;
         }
         (void)outputHub_.SetKeyDown(
@@ -338,6 +341,7 @@ void ParallelRuleScheduler::TriggerRuleChain(
                 currentTsc + downTsc,
                 static_cast<uint8_t>(rule.priority));
         }
+        noteFired();
         return;
     }
 
@@ -348,6 +352,7 @@ void ParallelRuleScheduler::TriggerRuleChain(
 
             case mask::rules::ConcurrencyPolicy::Restart: {
                 CancelWorkersForRule(ruleIndex, false);
+                WakeWorkers(); // the wait below is for them
                 const uint64_t waitLimit = mask::timing::TimingEngine::ReadTsc() +
                     timingEngine_.NanosecondsToTsc(2'000'000ULL);
                 while (CountActiveWorkersForRule(ruleIndex) > 0U &&
@@ -451,18 +456,14 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     }
 
     const auto& rule = ownedSnapshot_->rules[ruleIndex];
-    if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
-        NoteGraphTriggerFired(*ownedSnapshot_, rule, launchTsc, false);
-    }
-    if (rule.feedback == mask::rules::FeedbackMode::AudioTick) {
-        EmitBridgeCommand(*ownedSnapshot_, RuntimeBridgeKind::FeedbackAudio, rule, CompiledAction{}, kInvalidIndex);
-    } else if (rule.feedback == mask::rules::FeedbackMode::Toast) {
-        EmitBridgeCommand(*ownedSnapshot_, RuntimeBridgeKind::FeedbackToast, rule, CompiledAction{}, kInvalidIndex);
-    }
-
     auto& w = workers_[freeIdx];
     // Before cancelGen is read below, in one order everybody agrees on: see AbortAllWorkers.
     busyWorkers_.fetch_or(1U << freeIdx, std::memory_order_seq_cst);
+    w.jobExpectedCancelGen = w.cancelGen.load(std::memory_order_seq_cst);
+    // The press goes first. Everything else about the launch can wait for it.
+    w.jobFirstPressDone    = SendFirstPress(
+        rule, rule.firstActionIdx + (skipFirstAction ? 1U : 0U), static_cast<uint8_t>(freeIdx));
+
     w.assignedRuleIndex.store(ruleIndex, std::memory_order_release);
     w.assignedSourceRuleIndex.store(rule.sourceRuleIndex, std::memory_order_release);
     w.assignedTriggerVk.store(triggerVk, std::memory_order_release);
@@ -473,19 +474,24 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.jobSnapshot                 = ownedSnapshot_;
     w.jobLaunchTsc                = launchTsc;
     w.jobRuleIndex                = ruleIndex;
-    w.jobExpectedCancelGen        = w.cancelGen.load(std::memory_order_seq_cst);
     w.jobTriggerVk                = triggerVk;
     w.jobChordIndex               = chordIndex;
     w.jobPriorityTier             = static_cast<uint8_t>(rule.priority);
     w.jobTriggeredByHold          = triggeredByHold;
     w.jobTriggeredByAlwaysActive = triggeredByAlwaysActive;
     w.jobSkipFirstAction          = skipFirstAction;
-    w.jobFirstPressDone           = SendFirstPress(
-        rule, rule.firstActionIdx + (skipFirstAction ? 1U : 0U), static_cast<uint8_t>(freeIdx));
 
-    w.commandGen.fetch_add(1U, std::memory_order_acq_rel);
-    if (w.wakeEvent != nullptr) {
-        (void)SetEvent(w.wakeEvent);
+    // Only this thread writes it, so a plain store publishes the job. WakeWorkers orders it before `parked`.
+    w.commandGen.store(w.commandGen.load(std::memory_order_relaxed) + 1U, std::memory_order_release);
+    launchedToWake_ |= 1U << freeIdx;
+
+    if (rule.telemetrySlot != mask::core::kNoTelemetrySlot) {
+        NoteGraphTriggerFired(*ownedSnapshot_, rule, launchTsc, false);
+    }
+    if (rule.feedback == mask::rules::FeedbackMode::AudioTick) {
+        EmitBridgeCommand(*ownedSnapshot_, RuntimeBridgeKind::FeedbackAudio, rule, CompiledAction{}, kInvalidIndex);
+    } else if (rule.feedback == mask::rules::FeedbackMode::Toast) {
+        EmitBridgeCommand(*ownedSnapshot_, RuntimeBridgeKind::FeedbackToast, rule, CompiledAction{}, kInvalidIndex);
     }
 }
 

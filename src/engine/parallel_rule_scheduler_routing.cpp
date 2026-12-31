@@ -15,6 +15,7 @@ void ParallelRuleScheduler::CoordinatorTick(uint64_t currentTsc) noexcept {
 }
 
 void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
+    const WakeAtExit wakes{*this};
     SyncSnapshotAtTickBoundary();
 
     if (sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
@@ -88,6 +89,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
 }
 
 void ParallelRuleScheduler::EvaluateDynamicAndTimers(uint64_t currentTsc) noexcept {
+    const WakeAtExit wakes{*this};
     SyncSnapshotAtTickBoundary();
 
     if (auxTimedActiveMask_ != 0U) {

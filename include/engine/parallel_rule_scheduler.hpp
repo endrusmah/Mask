@@ -136,6 +136,7 @@ private:
         std::atomic<uint32_t> commandGen{0U};
         std::atomic<uint32_t> cancelGen{0U};
         std::atomic<bool>     stopRequested{false};
+        std::atomic<bool>     parked{false};  // waiting for a job: only then does a new one need the event
         std::atomic<bool>     holding{false}; // nothing left to do but keep the output down until cancelled
 
         std::atomic<uint32_t> assignedRuleIndex{kInvalidIndex};
@@ -259,6 +260,11 @@ private:
 
     // `letGoHere` only from the thread that launches workers: the slot must not get a new job meanwhile.
     void CancelWorkerSlot(size_t slotIdx, bool letGoHere = false) noexcept;
+    void WakeWorkers() noexcept; // does the wakes noted above
+    struct WakeAtExit {
+        ParallelRuleScheduler& scheduler;
+        ~WakeAtExit() { scheduler.WakeWorkers(); }
+    };
     [[nodiscard]] bool SendFirstPress(const CompiledRule& rule, uint32_t actionIndex, uint8_t workerId) noexcept;
     [[nodiscard]] static bool IsInstantTap(const CompiledAction& action) noexcept;
     void CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort = false) noexcept;
@@ -464,6 +470,10 @@ private:
     // the slot. One word, because every trigger asks about all 32 workers and each slot is a separate cache miss.
     alignas(mask::core::kCacheLineSize) std::atomic<uint32_t> busyWorkers_{0U};
     static_assert(kMaxParallelWorkers == 32U, "busyWorkers_ has one bit per worker.");
+    // Launching thread only: workers to wake once every press and release of this pass is out. Waking a thread
+    // takes longer than sending, so a wake in between would hold up the next flow on the same key.
+    uint32_t launchedToWake_{0U};
+    uint32_t cancelledToWake_{0U};
 
     // Thread-Safe Shared Rule Variables, Cooldowns, Layer Stack & Sensors
     std::array<std::atomic<int64_t>, kMaxVarSlots>              vars_{};

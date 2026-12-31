@@ -24,7 +24,14 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         const uint32_t curCmdGen = slot.commandGen.load(std::memory_order_acquire);
         if (curCmdGen == seenCmdGen) {
             if (slot.wakeEvent != nullptr) {
-                (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
+                // Say so, then look again. WakeWorkers publishes the job, then looks at `parked`. With both
+                // sides seq_cst at least one sees the other, so no job is left waiting.
+                slot.parked.store(true, std::memory_order_seq_cst);
+                if (slot.commandGen.load(std::memory_order_seq_cst) == seenCmdGen &&
+                    !slot.stopRequested.load(std::memory_order_acquire)) {
+                    (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
+                }
+                slot.parked.store(false, std::memory_order_relaxed);
             } else {
                 Sleep(1U);
             }
@@ -33,7 +40,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
 
         seenCmdGen = curCmdGen;
 
-        std::shared_ptr<const CompiledRuleSnapshot> snap = slot.jobSnapshot;
+        const std::shared_ptr<const CompiledRuleSnapshot> snap = std::move(slot.jobSnapshot);
         const uint32_t ruleIdx     = slot.jobRuleIndex;
         const uint16_t trigVk      = slot.jobTriggerVk;
         bool byHold                = slot.jobTriggeredByHold;
@@ -95,7 +102,6 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         slot.assignedChordIndex.store(0xFFU, std::memory_order_release);
         slot.assignedTriggeredByHold.store(false, std::memory_order_release);
         slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
-        slot.jobSnapshot.reset();
         busyWorkers_.fetch_and(~(1U << slotIdx), std::memory_order_release);
     }
 
@@ -890,8 +896,28 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     if (letGoHere && w.holding.load(std::memory_order_seq_cst) && outputHub_.HasSlack()) {
         outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
     }
-    if (w.wakeEvent != nullptr) {
+    if (letGoHere) {
+        cancelledToWake_ |= 1U << slotIdx;
+    } else if (w.wakeEvent != nullptr) {
         (void)SetEvent(w.wakeEvent);
+    }
+}
+
+void ParallelRuleScheduler::WakeWorkers() noexcept {
+    const uint32_t cancelled = std::exchange(cancelledToWake_, 0U);
+    const uint32_t launched = std::exchange(launchedToWake_, 0U) & ~cancelled;
+    if ((cancelled | launched) == 0U) {
+        return;
+    }
+    // The jobs above were published with plain stores: order them before the look at `parked`.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (uint32_t left = cancelled | launched; left != 0U; left &= left - 1U) {
+        const auto& w = workers_[static_cast<size_t>(std::countr_zero(left))];
+        // A cancelled worker may be in any of its waits, so it always gets the event.
+        const bool needed = (cancelled & left & (~left + 1U)) != 0U || w.parked.load(std::memory_order_relaxed);
+        if (needed && w.wakeEvent != nullptr) {
+            (void)SetEvent(w.wakeEvent);
+        }
     }
 }
 
