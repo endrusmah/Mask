@@ -105,14 +105,17 @@ void ParallelRuleScheduler::Shutdown() noexcept {
     busyWorkers_.store(0U, std::memory_order_release);
 }
 
-void ParallelRuleScheduler::AbortAllWorkers() noexcept {
+void ParallelRuleScheduler::AbortAllWorkers(bool launching) noexcept {
     // The watchdog also stops everything, possibly while the engine is launching a flow. Cancel first and look
     // for busy workers second: a launch marks its worker busy before it reads cancelGen, so either it is seen
     // here, or it read the new cancelGen and started after this stop. Idle workers need no signal.
     for (auto& w : workers_) {
         w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
     }
-    ForEachBusyWorker([this](size_t i, const WorkerSlot&) noexcept { CancelWorkerSlot(i); });
+    ForEachBusyWorker([this, launching](size_t i, const WorkerSlot&) noexcept { CancelWorkerSlot(i, launching); });
+    if (launching) {
+        WakeWorkers(); // the wait below is for them
+    }
 
     // Wait briefly for active workers to abort (<1us typical) and run ReleaseAllOwnedByWorker
     const uint64_t waitLimitTsc = mask::timing::TimingEngine::ReadTsc() +
@@ -404,7 +407,7 @@ uint64_t ParallelRuleScheduler::ApplyJitterAndSpeedTsc(
 // =====================================================================================
 
 void ParallelRuleScheduler::ResetCompiledRuntimeState(bool preserveVarsAndToggles) noexcept {
-    AbortAllWorkers();
+    AbortAllWorkers(true);
     ruleCooldownExpireTsc_.fill(0ULL);
     ruleToggleBits_.fill(0ULL);
     holdArmedBits_.fill(0ULL);

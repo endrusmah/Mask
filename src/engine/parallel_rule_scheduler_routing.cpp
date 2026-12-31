@@ -19,7 +19,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
     SyncSnapshotAtTickBoundary();
 
     if (sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
-        AbortAllWorkers();
+        AbortAllWorkers(true);
     }
 
     mask::core::MacroConfig cmd{};
@@ -33,7 +33,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
 
     if (suppressed && !wasSuppressed_) {
         ReleaseLegacyTriggerFollowingSlots();
-        AbortAllWorkers();
+        AbortAllWorkers(true);
     }
     wasSuppressed_ = suppressed;
 
@@ -48,7 +48,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
             const bool newPaused = !sharedState_.automationPaused.load(std::memory_order_acquire);
             sharedState_.automationPaused.store(newPaused, std::memory_order_release);
             if (newPaused) {
-                AbortAllWorkers();
+                AbortAllWorkers(true);
             } else {
                 sharedState_.safeStopReason.store(0U, std::memory_order_release);
             }
@@ -57,7 +57,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
         }
 
         if (stopAllVk != 0U && !capturingBind && ev.isDown && ev.vkCode == stopAllVk) {
-            AbortAllWorkers();
+            AbortAllWorkers(true);
             continue;
         }
 

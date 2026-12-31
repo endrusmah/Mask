@@ -61,7 +61,8 @@ public:
     // ---- Lifecycle -------------------------------------------------------------------
     void Start() noexcept;
     void Shutdown() noexcept;
-    void AbortAllWorkers() noexcept;
+    // `launching`: called by the thread that launches flows, which may let go of every key itself at once.
+    void AbortAllWorkers(bool launching = false) noexcept;
 
     // ---- Snapshot, Sensors, Monitors & Bridge ----------------------------------------
     void SetSnapshotHolder(CompiledSnapshotHolder* holder) noexcept;
