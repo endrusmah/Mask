@@ -775,19 +775,23 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     job.needGdi = true;
                 }
 
-                // Common case: several rules target the same crosshair.
+                // Common case: several rules target the same crosshair (or sit inside a larger patch).
                 // Limit lookup cost on profiles with many unrelated targets.
                 if (job.dxgiBatchQueued) {
                     const size_t limit = (std::min<size_t>)(monJobs.size(), 8);
                     for (size_t i = 0; i < limit; ++i) {
                         const auto& prev = monJobs[i];
-                        if (prev.dxgiBatchQueued != job.dxgiBatchQueued || prev.needGdi != job.needGdi ||
-                            prev.patchLeft != pLeft || prev.patchTop != pTop ||
-                            prev.patchW != pW || prev.patchH != pH) continue;
-                        job.sharedCapture = prev.patchPtr;
-                        break;
+                        if (!prev.dxgiBatchQueued || prev.sharedCapture != nullptr ||
+                            prev.needGdi != job.needGdi) continue;
+                        if (pLeft >= prev.patchLeft &&
+                            pTop  >= prev.patchTop &&
+                            pLeft + pW <= prev.patchLeft + prev.patchW &&
+                            pTop  + pH <= prev.patchTop  + prev.patchH) {
+                            job.sharedCapture = prev.patchPtr;
+                            break;
+                        }
                     }
-                    if (job.dxgiBatchQueued && !job.sharedCapture) {
+                    if (!job.sharedCapture) {
                         batchReqs.push_back(DxgiDesktopCapture::RoiCopyRequest{
                             pLeft, pTop, pW, pH, static_cast<uint8_t>(m), &targetPatch
                         });
@@ -895,21 +899,44 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             // 4. CPU color / template evaluation
             for (const auto& job : monJobs) {
                 if (job.sharedCapture) {
-                    // The first job was processed earlier in this pass.
-                    // Maintain a separate cache so later anchor changes are safe.
+                    // The root job was captured earlier in this pass. Copy only this
+                    // job's sub-region so later anchor changes and WaitTimeout reuses stay safe.
                     const auto& src = *job.sharedCapture;
                     auto& dst = *job.patchPtr;
-                    dst.valid = src.valid;
+                    dst.valid    = src.valid;
                     dst.fromDxgi = src.fromDxgi;
                     if (src.valid) {
-                        dst.originScreenX = src.originScreenX;
-                        dst.originScreenY = src.originScreenY;
-                        dst.monitorIndex = src.monitorIndex;
-                        dst.width = src.width;
-                        dst.height = src.height;
-                        for (int row = 0; row < src.height; ++row) {
-                            std::memcpy(dst.pixels + row*kPatchSize, src.pixels + row*kPatchSize,
-                                        static_cast<size_t>(src.width) * sizeof(uint32_t));
+                        const int32_t offX  = job.patchLeft - src.originScreenX;
+                        const int32_t offY  = job.patchTop  - src.originScreenY;
+                        const int32_t copyW = job.patchW;
+                        const int32_t copyH = job.patchH;
+                        if (offX >= 0 && offY >= 0 &&
+                            offX + copyW <= src.width &&
+                            offY + copyH <= src.height) {
+                            dst.originScreenX = job.patchLeft;
+                            dst.originScreenY = job.patchTop;
+                            dst.monitorIndex  = src.monitorIndex;
+                            dst.width         = copyW;
+                            dst.height        = copyH;
+                            if (copyW == 1 && copyH == 1) {
+                                dst.pixels[0] = src.pixels[static_cast<size_t>(offY * kPatchSize + offX)];
+                            } else if (offX == 0 && copyW == kPatchSize) {
+                                std::memcpy(
+                                    dst.pixels,
+                                    src.pixels + static_cast<size_t>(offY * kPatchSize),
+                                    static_cast<size_t>(copyH) * static_cast<size_t>(kPatchSize) * sizeof(uint32_t)
+                                );
+                            } else {
+                                for (int32_t row = 0; row < copyH; ++row) {
+                                    std::memcpy(
+                                        dst.pixels + static_cast<size_t>(row * kPatchSize),
+                                        src.pixels + static_cast<size_t>((offY + row) * kPatchSize + offX),
+                                        static_cast<size_t>(copyW) * sizeof(uint32_t)
+                                    );
+                                }
+                            }
+                        } else {
+                            dst.valid = false;
                         }
                     }
                 }

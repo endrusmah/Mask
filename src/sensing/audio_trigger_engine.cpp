@@ -9,6 +9,7 @@
 #include "input/input_pipeline.hpp"
 
 #include <windows.h>
+#include <avrt.h>
 #include <objbase.h>
 #include <mmreg.h>
 #include <mmdeviceapi.h>
@@ -16,6 +17,7 @@
 #include <intrin.h>
 
 #ifdef _MSC_VER
+#pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
 #endif
 
@@ -464,9 +466,14 @@ public:
         if (started_ && audioClient_ != nullptr) {
             (void)audioClient_->Stop();
         }
-        started_ = false;
+        started_            = false;
+        usingEventCallback_ = false;
         SafeRelease(captureClient_);
         SafeRelease(audioClient_);
+        if (audioEvent_ != nullptr) {
+            (void)CloseHandle(audioEvent_);
+            audioEvent_ = nullptr;
+        }
         SafeRelease(device_);
         SafeRelease(enumerator_);
         sampleRateHz_ = 0U;
@@ -481,6 +488,7 @@ public:
     [[nodiscard]] uint32_t SampleRateHz() const noexcept { return sampleRateHz_; }
     [[nodiscard]] uint16_t Channels() const noexcept { return channels_; }
     [[nodiscard]] PcmSampleFormat Format() const noexcept { return format_; }
+    [[nodiscard]] HANDLE EventHandle() const noexcept { return usingEventCallback_ ? audioEvent_ : nullptr; }
 
     [[nodiscard]] bool EnsureStarted(uint64_t nowUs) noexcept {
         if (IsReady()) {
@@ -544,16 +552,58 @@ public:
             return false;
         }
 
-        // 20 ms buffer in 100-ns units
+        // 20 ms buffer in 100-ns units; standard IAudioClient::Initialize supports
+        // shared-mode loopback + EVENTCALLBACK (unlike IAudioClient3::InitializeSharedAudioStream).
         constexpr REFERENCE_TIME kRequestedDuration = 200'000LL;
-        hr = audioClient_->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            kRequestedDuration,
-            0,
-            pwfx,
-            nullptr
-        );
+        bool usingEventCallback = false;
+
+        audioEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (audioEvent_ != nullptr) {
+            hr = audioClient_->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                kRequestedDuration,
+                0,
+                pwfx,
+                nullptr
+            );
+            if (SUCCEEDED(hr)) {
+                hr = audioClient_->SetEventHandle(audioEvent_);
+                if (SUCCEEDED(hr)) {
+                    usingEventCallback = true;
+                }
+            }
+            if (!usingEventCallback) {
+                // Re-activate a fresh IAudioClient before falling back so the failed
+                // EVENTCALLBACK attempt cannot leave the object in an initialized state.
+                SafeRelease(audioClient_);
+                (void)CloseHandle(audioEvent_);
+                audioEvent_ = nullptr;
+                hr = device_->Activate(
+                    __uuidof(IAudioClient),
+                    CLSCTX_ALL,
+                    nullptr,
+                    reinterpret_cast<void**>(&audioClient_)
+                );
+                if (FAILED(hr) || audioClient_ == nullptr) {
+                    CoTaskMemFree(pwfx);
+                    Shutdown();
+                    retryAfterUs_ = nowUs + kWasapiRetryUs;
+                    return false;
+                }
+            }
+        }
+
+        if (!usingEventCallback) {
+            hr = audioClient_->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                kRequestedDuration,
+                0,
+                pwfx,
+                nullptr
+            );
+        }
         CoTaskMemFree(pwfx);
 
         if (FAILED(hr)) {
@@ -579,10 +629,11 @@ public:
             return false;
         }
 
-        sampleRateHz_ = sr;
-        channels_     = ch;
-        format_       = fmt;
-        started_      = true;
+        sampleRateHz_       = sr;
+        channels_           = ch;
+        format_             = fmt;
+        usingEventCallback_ = usingEventCallback;
+        started_            = true;
         return true;
     }
 
@@ -655,10 +706,12 @@ private:
     IMMDevice*           device_{nullptr};
     IAudioClient*        audioClient_{nullptr};
     IAudioCaptureClient* captureClient_{nullptr};
+    HANDLE               audioEvent_{nullptr};
     uint32_t             sampleRateHz_{0U};
     uint16_t             channels_{0U};
     PcmSampleFormat      format_{PcmSampleFormat::Unsupported};
     uint64_t             retryAfterUs_{0ULL};
+    bool                 usingEventCallback_{false};
     bool                 started_{false};
 };
 
@@ -845,6 +898,29 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
         uint64_t lastPacketUs    = 0ULL;
         AudioDspPipeline::BandLevelsDbX100 latestLevels{};
 
+        DWORD mmcssTask     = 0U;
+        HANDLE mmcssHandle  = nullptr;
+        bool threadElevated = false;
+        auto setAudioThreadPriority = [&](bool active) noexcept {
+            if (active == threadElevated) {
+                return;
+            }
+            if (active) {
+                (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                mmcssTask   = 0U;
+                mmcssHandle = AvSetMmThreadCharacteristicsW(L"Audio", &mmcssTask);
+                threadElevated = true;
+            } else {
+                if (mmcssHandle != nullptr) {
+                    (void)AvRevertMmThreadCharacteristics(mmcssHandle);
+                    mmcssHandle = nullptr;
+                    mmcssTask   = 0U;
+                }
+                (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                threadElevated = false;
+            }
+        };
+
         while (!stopRequested_.load(std::memory_order_acquire)) {
             mask::runtime::CompiledSnapshotHolder* holder = snapshotHolder_.load(std::memory_order_acquire);
             if (holder != observedHolder) {
@@ -893,6 +969,7 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
             // Completely park at 0% CPU whenever zero AudioPeak conditions exist AND preview is off
             if ((!anyAudioPeakEnabled && !previewOn) || (paused && !previewOn)) {
                 loopback.Shutdown();
+                setAudioThreadPriority(false);
                 dsp.ResetFilters();
                 dsp.ResetPersistence();
                 latestLevels = AudioDspPipeline::BandLevelsDbX100{};
@@ -906,11 +983,13 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
 
             const uint64_t nowUs = QueryMonotonicUs();
             if (!loopback.EnsureStarted(nowUs)) {
+                setAudioThreadPriority(false);
                 ClearPublishedAudioState();
                 WaitForSingleObject(wakeEvent_, 200U);
                 continue;
             }
 
+            setAudioThreadPriority(true);
             dsp.ConfigureSampleRate(loopback.SampleRateHz());
             const uint64_t tStartUs = QueryMonotonicUs();
             bool processedBlock = false;
@@ -943,6 +1022,7 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
             );
 
             if (status == WasapiLoopbackCapture::DrainStatus::DeviceLost) {
+                setAudioThreadPriority(false);
                 ClearPublishedAudioState();
                 WaitForSingleObject(wakeEvent_, 100U);
                 continue;
@@ -1010,10 +1090,21 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
                 }
             }
 
-            WaitForSingleObject(wakeEvent_, 10U);
+            HANDLE const audioEvent = loopback.EventHandle();
+            if (wakeEvent_ != nullptr && audioEvent != nullptr) {
+                const HANDLE waitHandles[2] = { wakeEvent_, audioEvent };
+                (void)WaitForMultipleObjects(2U, waitHandles, FALSE, 25U);
+            } else if (wakeEvent_ != nullptr) {
+                (void)WaitForSingleObject(wakeEvent_, 10U);
+            } else if (audioEvent != nullptr) {
+                (void)WaitForSingleObject(audioEvent, 25U);
+            } else {
+                Sleep(10U);
+            }
         }
 
         loopback.Shutdown();
+        setAudioThreadPriority(false);
         ClearPublishedAudioState();
     }
 

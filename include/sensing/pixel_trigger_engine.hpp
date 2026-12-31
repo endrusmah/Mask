@@ -3,7 +3,7 @@
 // Pure Ring-3 user-mode Screen / Pixel Color & Grayscale Template Trigger engine.
 // ZERO process memory reading, ZERO DLL injection.
 // Uses standard Windows DXGI Desktop Duplication (ID3D11Device + IDXGIOutputDuplication)
-// into a reusable 32x32 D3D11_USAGE_STAGING texture with zero per-frame heap allocations,
+// into reusable 64x1 atomic and 1024x32 batched D3D11_USAGE_STAGING textures with zero per-frame heap allocations,
 // gracefully falling back to a persistent cached 32x32 GDI DIBSection + BitBlt ROI capture.
 //
 // Schema v3 integration:

@@ -104,7 +104,7 @@ bool GdiRoiCapture::CaptureRect(
 
 DxgiDesktopCapture::DxgiDesktopCapture() noexcept {
     dirtyRects_.reserve(64U);
-    moveRectScratch_.reserve(64U * sizeof(DXGI_OUTDUPL_MOVE_RECT));
+    moveRects_.reserve(64U);
 }
 
 void DxgiDesktopCapture::Shutdown() noexcept {
@@ -118,7 +118,11 @@ void DxgiDesktopCapture::Shutdown() noexcept {
     }
     outputCount_ = 0;
     dirtyRects_.clear();
+    moveRects_.clear();
+    dirtyRectCount_    = 0U;
+    moveRectCount_     = 0U;
     dirtyRectsSlotIdx_ = kMaxMonitors;
+    SafeRelease(readbackFence_);
     SafeRelease(atomicStagingTex_);
     SafeRelease(stagingTex_);
     stagingFormat_ = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -139,8 +143,8 @@ bool DxgiDesktopCapture::EnsureInitialized(uint64_t nowUs, const MonitorInfoEntr
     if (dirtyRects_.capacity() < 64U) {
         dirtyRects_.reserve(64U);
     }
-    if (moveRectScratch_.capacity() < 64U * sizeof(DXGI_OUTDUPL_MOVE_RECT)) {
-        moveRectScratch_.reserve(64U * sizeof(DXGI_OUTDUPL_MOVE_RECT));
+    if (moveRects_.capacity() < 64U) {
+        moveRects_.reserve(64U);
     }
 
     IDXGIFactory1* factory = nullptr;
@@ -265,6 +269,15 @@ bool DxgiDesktopCapture::EnsureInitialized(uint64_t nowUs, const MonitorInfoEntr
         Shutdown();
         retryAfterUs_ = nowUs + kRetryBackoffUs;
         return false;
+    }
+
+    {
+        D3D11_QUERY_DESC qDesc{};
+        qDesc.Query     = D3D11_QUERY_EVENT;
+        qDesc.MiscFlags = 0U;
+        if (FAILED(device_->CreateQuery(&qDesc, &readbackFence_)) || readbackFence_ == nullptr) {
+            SafeRelease(readbackFence_);
+        }
     }
 
     IDXGIAdapter* activeAdapter = nullptr;
@@ -415,35 +428,44 @@ DxgiDesktopCapture::AcquireStatus DxgiDesktopCapture::AcquireMonitorFrame(
     const bool hadPixelChange  = (frameInfo.LastPresentTime.QuadPart != 0 || !hadEverGotFrame);
 
     slot.hasValidDirtyRects = false;
-    dirtyRects_.clear();
+    dirtyRectCount_         = 0U;
+    moveRectCount_          = 0U;
+    dirtyRectsSlotIdx_      = kMaxMonitors;
     if (hadEverGotFrame && frameInfo.TotalMetadataBufferSize > 0U) {
-        if (moveRectScratch_.size() < frameInfo.TotalMetadataBufferSize) {
-            moveRectScratch_.resize(frameInfo.TotalMetadataBufferSize);
+        const size_t totalBytes = static_cast<size_t>(frameInfo.TotalMetadataBufferSize);
+        const size_t maxMoveCount = (std::max<size_t>)(
+            64U,
+            (totalBytes + sizeof(DXGI_OUTDUPL_MOVE_RECT) - 1U) / sizeof(DXGI_OUTDUPL_MOVE_RECT)
+        );
+        if (moveRects_.size() < maxMoveCount) {
+            moveRects_.resize(maxMoveCount);
         }
         UINT moveRectsSize = 0U;
         const HRESULT moveHr = slot.dup->GetFrameMoveRects(
-            static_cast<UINT>(moveRectScratch_.size()),
-            reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(moveRectScratch_.data()),
+            static_cast<UINT>(moveRects_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)),
+            moveRects_.data(),
             &moveRectsSize
         );
-        if (SUCCEEDED(moveHr) && moveRectsSize == 0U) {
+        if (SUCCEEDED(moveHr) && (moveRectsSize % sizeof(DXGI_OUTDUPL_MOVE_RECT)) == 0U) {
+            const size_t moveCount = static_cast<size_t>(moveRectsSize) / sizeof(DXGI_OUTDUPL_MOVE_RECT);
             const size_t maxDirtyCount = (std::max<size_t>)(
                 64U,
-                (static_cast<size_t>(frameInfo.TotalMetadataBufferSize) + sizeof(RECT) - 1U) / sizeof(RECT)
+                (totalBytes + sizeof(RECT) - 1U) / sizeof(RECT)
             );
-            dirtyRects_.resize(maxDirtyCount);
+            if (dirtyRects_.size() < maxDirtyCount) {
+                dirtyRects_.resize(maxDirtyCount);
+            }
             UINT dirtyRectsSize = 0U;
             const HRESULT dirtyHr = slot.dup->GetFrameDirtyRects(
                 static_cast<UINT>(dirtyRects_.size() * sizeof(RECT)),
                 dirtyRects_.data(),
                 &dirtyRectsSize
             );
-            if (SUCCEEDED(dirtyHr)) {
-                dirtyRects_.resize(static_cast<size_t>(dirtyRectsSize) / sizeof(RECT));
+            if (SUCCEEDED(dirtyHr) && (dirtyRectsSize % sizeof(RECT)) == 0U) {
+                moveRectCount_          = (std::min)(moveCount, moveRects_.size());
+                dirtyRectCount_         = (std::min)(static_cast<size_t>(dirtyRectsSize) / sizeof(RECT), dirtyRects_.size());
                 slot.hasValidDirtyRects = true;
                 dirtyRectsSlotIdx_      = idx;
-            } else {
-                dirtyRects_.clear();
             }
         }
     }
@@ -650,7 +672,7 @@ bool DxgiDesktopCapture::CopyRoiBatchFromAcquiredFrame(
             }
 
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            const HRESULT mapHr = MapStagingWithSpin(atomicStagingTex_, 150ULL, mapped);
+            const HRESULT mapHr = MapStagingWithSpin(atomicStagingTex_, 250ULL, mapped);
             if (FAILED(mapHr) || mapped.pData == nullptr) {
                 return false;
             }
@@ -729,7 +751,7 @@ bool DxgiDesktopCapture::CopyRoiBatchFromAcquiredFrame(
         }
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const HRESULT mapHr = MapStagingWithSpin(stagingTex_, 120ULL, mapped);
+        const HRESULT mapHr = MapStagingWithSpin(stagingTex_, 150ULL, mapped);
         if (FAILED(mapHr) || mapped.pData == nullptr) {
             return false;
         }
@@ -798,6 +820,43 @@ HRESULT DxgiDesktopCapture::MapStagingWithSpin(
     uint64_t spinBudgetUs,
     D3D11_MAPPED_SUBRESOURCE& outMapped
 ) noexcept {
+    if (readbackFence_ != nullptr) {
+        context_->End(readbackFence_);
+        context_->Flush();
+
+        BOOL signaled = FALSE;
+        HRESULT qHr = context_->GetData(
+            readbackFence_,
+            &signaled,
+            sizeof(signaled),
+            D3D11_ASYNC_GETDATA_DONOTFLUSH
+        );
+        if (qHr == S_FALSE) {
+            const uint64_t spinStartUs = QueryMonotonicUs();
+            uint32_t iter = 0U;
+            while (qHr == S_FALSE) {
+                _mm_pause();
+                ++iter;
+                if ((iter & 7U) == 0U && (QueryMonotonicUs() - spinStartUs) >= spinBudgetUs) {
+                    break;
+                }
+                qHr = context_->GetData(
+                    readbackFence_,
+                    &signaled,
+                    sizeof(signaled),
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH
+                );
+            }
+        }
+        if (qHr == S_OK && signaled != FALSE) {
+            const HRESULT fastHr = context_->Map(tex, 0U, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &outMapped);
+            if (fastHr != DXGI_ERROR_WAS_STILL_DRAWING) {
+                return fastHr;
+            }
+        }
+        return context_->Map(tex, 0U, D3D11_MAP_READ, 0U, &outMapped);
+    }
+
     context_->Flush();
     HRESULT mapHr = context_->Map(tex, 0U, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &outMapped);
     if (mapHr == DXGI_ERROR_WAS_STILL_DRAWING) {

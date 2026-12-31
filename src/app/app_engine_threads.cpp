@@ -94,12 +94,9 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
     (void)SetThreadDescription(GetCurrentThread(), L"Mask engine");
     EnsureWakeEventsInitialized();
 
-    DWORD mmcssTaskIdx = 0;
-    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Games", &mmcssTaskIdx);
-    if (mmcss != nullptr) {
-        AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
-    }
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // Match worker and output lane threads (MMCSS "Pro Audio" + TIME_CRITICAL, EcoQoS off);
+    // spinPolicy only tunes spin lead/burst count, not scheduling priority.
+    const HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
 
     outputHub_.Start();
     ruleScheduler_.Start();
@@ -238,35 +235,43 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
         const auto nextDeadline = nextCoordinatorTick;
         const uint64_t afterWorkTsc = timingEngine_.ReadTsc();
         if (nextDeadline < kMaxDeadlineTsc) {
+            lastIdlePulseTsc = afterWorkTsc;
             if (nextDeadline > afterWorkTsc) {
                 (void)timingEngine_.WaitUntilTscOrEvent(
                     nextDeadline, wakeEvent, idleHeartbeatCapNs, &sharedState_.engineWakeSeq, wakeSeqBefore);
             }
         } else {
+            if (freshWake) {
+                lastIdlePulseTsc = afterWorkTsc;
+            }
             const uint32_t pollUs = sharedState_.armedPollIntervalUs.load(std::memory_order_relaxed);
             const uint32_t pollMs = std::clamp<uint32_t>((pollUs + 999U) / 1000U, 1U, 20U);
             const uint64_t elapsedNs = timingEngine_.TscToNanoseconds(afterWorkTsc - lastIdlePulseTsc);
             // Paused or no rules: input, stop and panic all set the wake event, so only the watchdog's
             // heartbeat (checked every 25 ms, at least four misses) needs these ticks.
+            // Keep fast polling for 100 ms after real activity; back off to 20 ms on timeouts.
             const auto* active = ruleScheduler_.GetActiveSnapshot();
             const bool parked = pausedNow || active == nullptr || active->rules.empty();
             const DWORD waitMs = parked ? 40U : (elapsedNs > 100'000'000ULL) ? 20U : static_cast<DWORD>(pollMs);
+            bool woken = false;
             if (sharedState_.engineWakeSeq.load(std::memory_order_acquire) == wakeSeqBefore) {
                 if (wakeEvent != nullptr) {
-                    (void)WaitForSingleObject(wakeEvent, waitMs);
+                    woken = (WaitForSingleObject(wakeEvent, waitMs) == WAIT_OBJECT_0);
                 } else {
                     Sleep(waitMs);
                 }
+            } else {
+                woken = true;
             }
-            lastIdlePulseTsc = timingEngine_.ReadTsc();
+            if (woken) {
+                lastIdlePulseTsc = timingEngine_.ReadTsc();
+            }
         }
     }
 
     ruleScheduler_.Shutdown();
     outputHub_.Shutdown();
-    if (mmcss != nullptr) {
-        AvRevertMmThreadCharacteristics(mmcss);
-    }
+    mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
 }
 
 // =====================================================================================

@@ -258,7 +258,18 @@ public:
         const int32_t monTop  = static_cast<int32_t>(slot.desktopRect.top);
         const int32_t reqR    = screenLeft + w;
         const int32_t reqB    = screenTop + h;
-        for (const RECT& r : dirtyRects_) {
+        for (size_t i = 0U; i < dirtyRectCount_; ++i) {
+            const RECT& r    = dirtyRects_[i];
+            const int32_t dL = monLeft + static_cast<int32_t>(r.left);
+            const int32_t dT = monTop  + static_cast<int32_t>(r.top);
+            const int32_t dR = monLeft + static_cast<int32_t>(r.right);
+            const int32_t dB = monTop  + static_cast<int32_t>(r.bottom);
+            if (screenLeft < dR && reqR > dL && screenTop < dB && reqB > dT) {
+                return true;
+            }
+        }
+        for (size_t i = 0U; i < moveRectCount_; ++i) {
+            const RECT& r    = moveRects_[i].DestinationRect;
             const int32_t dL = monLeft + static_cast<int32_t>(r.left);
             const int32_t dT = monTop  + static_cast<int32_t>(r.top);
             const int32_t dR = monLeft + static_cast<int32_t>(r.right);
@@ -319,11 +330,14 @@ private:
     ID3D11DeviceContext*                context_{nullptr};
     ID3D11Texture2D*                    stagingTex_{nullptr};
     ID3D11Texture2D*                    atomicStagingTex_{nullptr};
+    ID3D11Query*                        readbackFence_{nullptr};
     DXGI_FORMAT                         stagingFormat_{DXGI_FORMAT_B8G8R8A8_UNORM};
     std::array<OutputSlot, kMaxMonitors> outputs_{};
     size_t                              outputCount_{0};
     std::vector<RECT>                   dirtyRects_{};
-    std::vector<uint8_t>                moveRectScratch_{};
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> moveRects_{};
+    size_t                              dirtyRectCount_{0U};
+    size_t                              moveRectCount_{0U};
     size_t                              dirtyRectsSlotIdx_{kMaxMonitors};
     uint64_t                            retryAfterUs_{0};
     bool                                initialized_{false};
