@@ -462,6 +462,7 @@ void RemapEngine::RefreshRawInputDevices() noexcept {
     AcquireSRWLockExclusive(&rawLock_);
     rawHandleMap_   = newHandleMap;
     rawHandleCount_ = newHandleCount;
+    mostRecentMouseHandle_.store(nullptr, std::memory_order_release);
     rawDevices_     = newDevices;
     rawDeviceCount_ = newDevCount;
     for (int i = 0; i < rawDeviceCount_; ++i) {
@@ -1020,6 +1021,10 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
     if (GetRawInputData(hRawInput, RID_INPUT, &raw, &sz, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
         return;
     }
+    HandleRawInput(raw);
+}
+
+void RemapEngine::HandleRawInput(const RAWINPUT& raw) noexcept {
     // While this thread holds the process's Raw Input registration, the trigger listener receives nothing
     // itself, so hand the event on (see mask::input::StartRawInputListener).
     mask::input::ProcessRawInputData(raw);
@@ -1027,6 +1032,14 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
         return;
     }
     if (raw.header.dwType != RIM_TYPEKEYBOARD && raw.header.dwType != RIM_TYPEMOUSE) {
+        return;
+    }
+
+    // A mouse sends up to 8000 reports a second. While they come from one device, all that is new is the time.
+    if (raw.header.dwType == RIM_TYPEMOUSE &&
+        raw.header.hDevice == mostRecentMouseHandle_.load(std::memory_order_acquire)) {
+        unsigned int auxNow = 0;
+        mostRecentMouseTsc_.store(__rdtscp(&auxNow), std::memory_order_release);
         return;
     }
 
@@ -1049,6 +1062,11 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
             std::memcpy(devIdBytes, e.deviceIdBytes, 32U);
             break;
         }
+    }
+    if (raw.header.dwType == RIM_TYPEMOUSE && found && !isVirtual && devKind == 2U) {
+        // Under the lock, so a new list of devices clears it afterwards. The record itself is filled in below
+        // by this same thread, the only one that uses the handle.
+        mostRecentMouseHandle_.store(raw.header.hDevice, std::memory_order_release);
     }
     ReleaseSRWLockShared(&rawLock_);
 
@@ -1096,6 +1114,7 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
         rec.timestampTsc = nowTsc;
         std::memcpy(rec.deviceIdBytes, devIdBytes, 32U);
         mostRecentMouseRaw_ = rec;
+        mostRecentMouseTsc_.store(nowTsc, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&corrLock_);
 }

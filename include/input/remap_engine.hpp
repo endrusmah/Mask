@@ -264,6 +264,7 @@ private:
     void SyncInstalledHooks(HHOOK& kbHook, HHOOK& mouseHook) noexcept;
     void HookThreadLoop() noexcept;
     void HandleRawInputMessage(HRAWINPUT hRawInput) noexcept;
+    void HandleRawInput(const RAWINPUT& raw) noexcept;
 
     [[nodiscard]] bool ProcessHookKeyEvent(
         uint16_t rawVk,
@@ -379,7 +380,9 @@ private:
 
     mutable SRWLOCK corrLock_{};
     RawTransitionRecord                  mostRecentKbRaw_{};
-    RawTransitionRecord                  mostRecentMouseRaw_{};
+    RawTransitionRecord                  mostRecentMouseRaw_{}; // its time is in mostRecentMouseTsc_
+    std::atomic<uint64_t>                mostRecentMouseTsc_{0ULL};
+    std::atomic<HANDLE>                  mostRecentMouseHandle_{nullptr}; // the device that record is about; null = look it up
     std::array<RawTransitionRecord, 256> perVkRaw_{};
     GiTransitionRecord                   mostRecentGiKb_{};
     GiTransitionRecord                   mostRecentGiMouse_{};

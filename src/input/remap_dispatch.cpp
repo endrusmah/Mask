@@ -1050,7 +1050,7 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
             std::memcpy(out.giIdBytes, mostRecentGiKb_.deviceIdBytes, 32U);
         }
     } else if (deviceKind == 2U) {
-        if (mostRecentMouseRaw_.valid && isFresh(mostRecentMouseRaw_.timestampTsc)) {
+        if (mostRecentMouseRaw_.valid && isFresh(mostRecentMouseTsc_.load(std::memory_order_acquire))) {
             out.hasRawId  = true;
             out.vendorId  = mostRecentMouseRaw_.vendorId;
             out.productId = mostRecentMouseRaw_.productId;
