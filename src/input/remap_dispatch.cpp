@@ -140,11 +140,13 @@ LRESULT CALLBACK RemapEngine::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
     const auto* kb        = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
     unsigned int aux      = 0;
     const uint64_t nowTsc = __rdtscp(&aux);
-    const mask::input::EngineBorrow borrow;
-    if (self->ProcessHookKeyEvent(static_cast<uint16_t>(kb->vkCode), kb->scanCode, kb->flags, isDown, nowTsc)) {
-        return 1;
+    bool swallow = false;
+    {
+        // Closed before the event is passed on, so the output does not wait for other programs' hooks.
+        const mask::input::EngineBorrow borrow;
+        swallow = self->ProcessHookKeyEvent(static_cast<uint16_t>(kb->vkCode), kb->scanCode, kb->flags, isDown, nowTsc);
     }
-    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    return swallow ? 1 : CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
 bool RemapEngine::ProcessHookMouseMoveDelta(
@@ -755,7 +757,12 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
         }
         ReleaseSRWLockExclusive(&self->mouseCurveLock_);
 
-        if (hasDelta && self->ProcessHookMouseMoveDelta(dx, dy, ms->flags, nowTsc)) {
+        bool curved = false;
+        if (hasDelta) {
+            const mask::input::EngineBorrow borrow;
+            curved = self->ProcessHookMouseMoveDelta(dx, dy, ms->flags, nowTsc);
+        }
+        if (curved) {
             if (mask::hid::NativeHidTransport::Instance().CanReachApps()) {
                 return 1;
             }
@@ -794,10 +801,12 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
     }
     unsigned int aux      = 0;
     const uint64_t nowTsc = __rdtscp(&aux);
-    if (self->ProcessHookMouseButtonEvent(vk, isDown, ms->flags, nowTsc)) {
-        return 1;
+    bool swallow = false;
+    {
+        const mask::input::EngineBorrow borrow;
+        swallow = self->ProcessHookMouseButtonEvent(vk, isDown, ms->flags, nowTsc);
     }
-    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    return swallow ? 1 : CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
 
