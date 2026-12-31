@@ -2,6 +2,7 @@
 // configuration, layer state queries and legacy remaps.bin persistence.
 // Devices/hook thread, event dispatch and self-tests live in the sibling remap_*.cpp parts.
 
+#include "core/timing_engine.hpp"
 #include "remap_internal.hpp"
 
 namespace mask::remap {
@@ -524,8 +525,7 @@ void RemapEngine::ResetMouseCurveTracking() noexcept {
 
 void RemapEngine::StampVirtualMouseMoveEcho(uint64_t nowTsc) noexcept {
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
     const uint64_t winTsc  = echoWindowTsc_.load(std::memory_order_relaxed);
     const uint64_t prevTsc = virtualMoveEchoTsc_.exchange(nowTsc, std::memory_order_acq_rel);

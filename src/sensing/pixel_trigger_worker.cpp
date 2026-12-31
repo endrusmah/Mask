@@ -30,8 +30,7 @@ void ReleaseHeldKeySlot(mask::core::EngineSharedState& sharedState, TriggerRunti
     }
     if (rt.heldVk != 0U) {
         mask::core::AuxOutputCommand cmd{};
-        unsigned int aux = 0;
-        cmd.timestampTsc = __rdtscp(&aux);
+        cmd.timestampTsc = mask::timing::TimingEngine::ReadTsc();
         cmd.kind         = static_cast<uint8_t>(mask::core::AuxActionKind::KeyUp);
         cmd.vk           = rt.heldVk;
         PushAuxCommandToShared(sharedState, cmd);
@@ -58,8 +57,7 @@ void ReleaseAllHeldKeySlots(
     TriggerRuntime& rt
 ) noexcept {
     mask::core::AuxOutputCommand cmd{};
-    unsigned int aux = 0;
-    cmd.timestampTsc = __rdtscp(&aux);
+    cmd.timestampTsc = mask::timing::TimingEngine::ReadTsc();
 
     const auto kind = static_cast<mask::core::ColorTriggerActionKind>(cfg.actionKind);
     switch (kind) {

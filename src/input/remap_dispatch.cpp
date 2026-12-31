@@ -2,6 +2,7 @@
 // compiled-rule matching, device correlation, hold tracking and action execution.
 // Split from remap_engine.cpp so the hook-time code and its helpers share one TU.
 
+#include "core/timing_engine.hpp"
 #include "remap_internal.hpp"
 
 namespace mask::remap {
@@ -138,8 +139,7 @@ LRESULT CALLBACK RemapEngine::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
     }
 
     const auto* kb        = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-    unsigned int aux      = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
     const mask::input::EngineBorrow borrow;
     if (self->ProcessHookKeyEvent(static_cast<uint16_t>(kb->vkCode), kb->scanCode, kb->flags, isDown, nowTsc)) {
         return 1;
@@ -184,8 +184,7 @@ bool RemapEngine::ProcessHookMouseMoveDelta(
     }
 
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     int32_t outX = 0;
@@ -725,8 +724,7 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
             ReleaseSRWLockExclusive(&self->mouseCurveLock_);
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         }
-        unsigned int aux      = 0;
-        const uint64_t nowTsc = __rdtscp(&aux);
+        const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
         if (self->ConsumeVirtualMouseMoveEcho(nowTsc)) {
             AcquireSRWLockExclusive(&self->mouseCurveLock_);
             self->lastHookPt_    = ms->pt;
@@ -786,8 +784,7 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
     if (self == nullptr) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
-    unsigned int aux      = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
     if (self->ProcessHookMouseButtonEvent(vk, isDown, ms->flags, nowTsc)) {
         return 1;
     }

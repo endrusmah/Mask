@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 
+#include "core/timing_engine.hpp"
 #include "input/gamepad_engine.hpp"
 
 #include <intrin.h>
@@ -212,8 +213,7 @@ GamepadMappingConfig GamepadEngine::GetConfig() const noexcept {
 
 void GamepadEngine::ResetState(uint64_t nowTsc) noexcept {
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     std::array<uint16_t, kNumHeldRoles> toRelease{};
@@ -362,8 +362,7 @@ bool GamepadEngine::PollGamepads(IGameInput* gameInput, uint64_t nowTsc) noexcep
     }
 
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     const GamepadInputSample sample = FromGameInputReading(gpState, gotMotion ? &motionState : nullptr, slot);
@@ -375,8 +374,7 @@ void GamepadEngine::ProcessGamepadSample(const GamepadInputSample& sample, uint6
     SyncFromActiveLayer(nowTsc);
 
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     const GamepadMappingConfig cfg = GetConfig();
@@ -842,8 +840,7 @@ mask::core::OutputBatchItem GamepadEngine::BuildCurrentBatchItem(
     uint32_t ruleIndex
 ) const noexcept {
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
     AcquireSRWLockShared(&virtualGpLock_);
     const uint16_t btn = virtualButtons_;
@@ -868,8 +865,7 @@ bool GamepadEngine::FlushVirtualGamepadFrame(
     mask::input::InputDispatcher* explicitDispatcher
 ) noexcept {
     if (nowTsc == 0ULL) {
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     uint16_t btn = 0U;

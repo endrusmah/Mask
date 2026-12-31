@@ -601,8 +601,7 @@ void RemapEngine::ResetStateAndSuppression() noexcept {
     ReleaseSRWLockExclusive(&holdLock_);
 
     if (releaseCount > 0U && sharedState_.engineRunning.load(std::memory_order_acquire)) {
-        unsigned int aux      = 0;
-        const uint64_t nowTsc = __rdtscp(&aux);
+        const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
         bool pushed           = false;
         for (size_t i = 0; i < releaseCount; ++i) {
             mask::core::AuxOutputCommand cmd{};
@@ -1067,8 +1066,7 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
         return;
     }
 
-    unsigned int aux      = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
 
     AcquireSRWLockExclusive(&corrLock_);
     if (devKind == 1U && raw.header.dwType == RIM_TYPEKEYBOARD) {

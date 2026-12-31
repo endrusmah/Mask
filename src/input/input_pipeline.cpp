@@ -335,8 +335,7 @@ void OnPhysicalInputForInspector(
     const uint8_t boundedSlot = static_cast<uint8_t>(deviceSlot & 0x0FU);
     uint64_t ts = nowTsc;
     if (ts == 0ULL) {
-        unsigned int aux = 0;
-        ts = __rdtscp(&aux);
+        ts = mask::timing::TimingEngine::ReadTsc();
     }
 
     mask::core::InspectorEvent ev{};
@@ -595,8 +594,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         devSlotIdx = static_cast<uint8_t>(slot - GameInputGlobalContext::deviceStates.data());
         const uint64_t readingTs = reading->GetTimestamp();
 
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
         if (!slot->hasMetadata) {
             PopulatePhysicalDeviceMetadata(
                 *slot,
@@ -1163,8 +1161,7 @@ void ProcessRawInputData(const RAWINPUT& raw) noexcept {
         return;
     }
 
-    unsigned int aux = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
 
     if (raw.header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD& kb = raw.data.keyboard;
