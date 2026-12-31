@@ -8,6 +8,15 @@
 
 namespace mask::hid {
 
+namespace {
+// Every writer holds guard_, so a plain read and write is enough; readers without the guard only need whole
+// values. Release still publishes what was written before it, as the locked add did.
+template <typename T>
+void Bump(std::atomic<T>& counter, T by) noexcept {
+    counter.store(counter.load(std::memory_order_relaxed) + by, std::memory_order_release);
+}
+} // namespace
+
 void EdgeLedger::Reset(uint64_t repeatFloorTsc) noexcept {
     const Guard g(guard_);
     repeatFloorTsc_ = repeatFloorTsc;
@@ -25,12 +34,12 @@ void EdgeLedger::Reset(uint64_t repeatFloorTsc) noexcept {
 
 void EdgeLedger::CloseLocked(Entry& e) noexcept {
     e.open = false;
-    outstanding_.fetch_sub(1U, std::memory_order_release);
+    Bump(outstanding_, ~0U);
 }
 
 void EdgeLedger::LoseLocked(Entry& e, bool mayStillArrive) noexcept {
     CloseLocked(e);
-    lost_.fetch_add(1ULL, std::memory_order_relaxed);
+    Bump<uint64_t>(lost_, 1ULL);
     if (mayStillArrive) ++late_[e.code * 2U + (e.down ? 1U : 0U)];
 }
 
@@ -41,7 +50,7 @@ void EdgeLedger::GiveUpLocked(Entry& e) noexcept {
         return;
     }
     CloseLocked(e);
-    confirmable_.fetch_sub(1ULL, std::memory_order_relaxed);
+    Bump<uint64_t>(confirmable_, ~0ULL);
 }
 
 void EdgeLedger::TrimLocked() noexcept {
@@ -71,8 +80,8 @@ void EdgeLedger::OnSent(uint8_t code, bool down, uint32_t seq, uint64_t nowTsc) 
     if (head_ == tail_ && !deaf_) quietSinceTsc_.store(nowTsc, std::memory_order_relaxed);
     ring_[tail_ % kCapacity] = Entry{nowTsc, seq, code, down, true};
     ++tail_;
-    outstanding_.fetch_add(1U, std::memory_order_release);
-    confirmable_.fetch_add(1ULL, std::memory_order_relaxed);
+    Bump(outstanding_, 1U);
+    Bump<uint64_t>(confirmable_, 1ULL);
 }
 
 bool EdgeLedger::OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept {
@@ -100,15 +109,15 @@ bool EdgeLedger::OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept {
         }
         MeasureLocked(nowTsc - hit.tsc);
         CloseLocked(hit);
-        confirmed_.fetch_add(1ULL, std::memory_order_relaxed);
+        Bump<uint64_t>(confirmed_, 1ULL);
         TrimLocked();
         return true;
     }
     auto& late = late_[code * 2U + (down ? 1U : 0U)];
     if (late == 0U) return false;
     --late;
-    lost_.fetch_sub(1ULL, std::memory_order_relaxed);
-    confirmed_.fetch_add(1ULL, std::memory_order_relaxed);
+    Bump<uint64_t>(lost_, ~0ULL);
+    Bump<uint64_t>(confirmed_, 1ULL);
     return true;
 }
 
