@@ -819,6 +819,7 @@ struct RawDeviceEntry {
     uint16_t vendorId{0};
     uint16_t productId{0};
     bool     pathNamesHidMaestro{false};
+    bool     placeKnown{false};         // softwareEnumerated has been worked out
     bool     softwareEnumerated{false}; // sits under ROOT, as our virtual devices do; no real USB device does
 };
 
@@ -897,11 +898,13 @@ void ForgetRawDevice(HANDLE hDevice) noexcept {
     ReleaseSRWLockExclusive(&g_rawDeviceLock);
 }
 
-/// Looks up (or reads once and caches) the VID/PID and HIDMaestro marker of a Raw Input device.
-[[nodiscard]] bool LookupRawDevice(HANDLE hDevice, RawDeviceEntry& out) noexcept {
+/// Looks up (or reads once and caches) the VID/PID and HIDMaestro marker of a Raw Input device. Walking the
+/// device tree takes far longer and matters only for a device with our IDs, so it is done only when asked for:
+/// a real mouse's first click must not wait for it.
+[[nodiscard]] bool LookupRawDevice(HANDLE hDevice, RawDeviceEntry& out, bool wantPlace = false) noexcept {
     AcquireSRWLockShared(&g_rawDeviceLock);
     for (const auto& e : g_rawDevices) {
-        if (e.hDevice == hDevice) {
+        if (e.hDevice == hDevice && (e.placeKnown || !wantPlace)) {
             out = e;
             ReleaseSRWLockShared(&g_rawDeviceLock);
             return true;
@@ -929,11 +932,21 @@ void ForgetRawDevice(HANDLE hDevice) noexcept {
         }
     }
 
-    entry.softwareEnumerated = IsSoftwareEnumerated(path);
+    if (wantPlace) {
+        entry.softwareEnumerated = IsSoftwareEnumerated(path);
+        entry.placeKnown         = true;
+    }
 
     AcquireSRWLockExclusive(&g_rawDeviceLock);
-    g_rawDevices[g_rawDeviceNext] = entry;
-    g_rawDeviceNext = (g_rawDeviceNext + 1U) % g_rawDevices.size();
+    RawDeviceEntry* slot = nullptr;
+    for (auto& e : g_rawDevices) {
+        if (e.hDevice == hDevice) slot = &e;
+    }
+    if (slot == nullptr) {
+        slot            = &g_rawDevices[g_rawDeviceNext];
+        g_rawDeviceNext = (g_rawDeviceNext + 1U) % g_rawDevices.size();
+    }
+    *slot = entry;
     ReleaseSRWLockExclusive(&g_rawDeviceLock);
     out = entry;
     return true;
@@ -1105,6 +1118,11 @@ LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     if (msg == WM_INPUT_DEVICE_CHANGE) {
         if (wParam == GIDC_REMOVAL) {
             ForgetRawDevice(reinterpret_cast<HANDLE>(lParam));
+        } else if (wParam == GIDC_ARRIVAL) {
+            // Now rather than at its first click. Also sent for every device already there when we register.
+            RawDeviceEntry known{};
+            ForgetRawDevice(reinterpret_cast<HANDLE>(lParam)); // a handle can be used again for another device
+            (void)LookupRawDevice(reinterpret_cast<HANDLE>(lParam), known);
         }
         return 0;
     }
@@ -1135,13 +1153,9 @@ DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
     }
     g_rawSinkHwnd.store(hwnd, std::memory_order_release);
 
-    ULONGLONG nextRegistrationCheck = 0;
+    EnsureRawInputRegistration(hwnd);
+    ULONGLONG nextRegistrationCheck = GetTickCount64() + 100ULL;
     while (!g_rawStop.load(std::memory_order_acquire)) {
-        const ULONGLONG now = GetTickCount64();
-        if (now >= nextRegistrationCheck) {
-            EnsureRawInputRegistration(hwnd);
-            nextRegistrationCheck = now + 100ULL;
-        }
         (void)MsgWaitForMultipleObjectsEx(0, nullptr, 100U, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
@@ -1154,6 +1168,11 @@ DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
                 continue;
             }
             DispatchMessageW(&msg);
+        }
+        // Only with every message handled, so that input never waits for this check.
+        if (const ULONGLONG now = GetTickCount64(); now >= nextRegistrationCheck) {
+            EnsureRawInputRegistration(hwnd);
+            nextRegistrationCheck = now + 100ULL;
         }
     }
 
@@ -1181,7 +1200,10 @@ void ProcessRawInputData(const RAWINPUT& raw) noexcept {
         return;
     }
     if (IsVirtualRawDevice(dev)) {
-        if (dev.softwareEnumerated || dev.pathNamesHidMaestro) ReportOwnDeviceEdges(raw);
+        if (dev.pathNamesHidMaestro ||
+            ((dev.placeKnown || LookupRawDevice(raw.header.hDevice, dev, true)) && dev.softwareEnumerated)) {
+            ReportOwnDeviceEdges(raw);
+        }
         return;
     }
 
