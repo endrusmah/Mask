@@ -474,29 +474,31 @@ const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
     uint8_t bestPriority  = 0U;
     bool    bestExecutes  = false;
 
-    for (const auto& r : snap.rules) {
+    // A rule for the exact key beats one for either-side Shift, Ctrl or Alt whatever the order, so the two
+    // lists can be looked at one after the other.
+    const auto consider = [&](const mask::runtime::CompiledRule& r) noexcept {
         if (!r.enabled) {
-            continue;
+            return;
         }
         if ((r.layerGateMask & activeLayerMask) == 0U) {
-            continue;
+            return;
         }
         if (r.triggerType != mask::rules::TriggerType::Key &&
             r.triggerType != mask::rules::TriggerType::MouseButton) {
-            continue;
+            return;
         }
         const bool isMouseTrig = IsMouseButtonVk(r.triggerVk) ||
                                  (r.triggerType == mask::rules::TriggerType::MouseButton);
         if (deviceKind == 1U && isMouseTrig) {
-            continue;
+            return;
         }
         if (deviceKind == 2U && !isMouseTrig) {
-            continue;
+            return;
         }
 
         const bool exactVk = (r.triggerVk == boundedVk);
         if (!exactVk && (fallbackVk == 0U || r.triggerVk != fallbackVk)) {
-            continue;
+            return;
         }
 
         bool executesAction = r.isPureKeyRemap || r.isPureBlockKey;
@@ -511,14 +513,14 @@ const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
             }
         }
         if (!executesAction && !r.suppressTrigger) {
-            continue;
+            return;
         }
 
         if (!EvaluateCompiledRuleConditions(snap, r, activeLayerMask, unlocked, true)) {
-            continue;
+            return;
         }
         if (!MatchesCompiledDevice(snap, r, corr)) {
-            continue;
+            return;
         }
 
         const uint8_t rank    = r.EffectiveLayerRank(activeLayerMask);
@@ -539,6 +541,10 @@ const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
             bestPriority  = prio;
             bestExecutes  = executesAction;
         }
+    };
+    for (const uint32_t idx : snap.RulesForKey(boundedVk)) consider(snap.rules[idx]);
+    if (fallbackVk != 0U) {
+        for (const uint32_t idx : snap.RulesForKey(fallbackVk)) consider(snap.rules[idx]);
     }
 
     outRemapExecutesAction = bestExecutes;

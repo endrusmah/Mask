@@ -265,7 +265,8 @@ const CompiledRule* CompiledRuleSnapshot::FindBestRemapRule(
     uint8_t bestPriority     = 0U;
     bool bestIsDevSpecific   = false;
 
-    for (const auto& rule : rules) {
+    for (const uint32_t ruleIdx : RulesForKey(boundedVk)) {
+        const auto& rule = rules[ruleIdx];
         if (!rule.enabled || rule.triggerVk != boundedVk) {
             continue;
         }
@@ -315,7 +316,8 @@ size_t CompiledRuleSnapshot::CollectRemapRulesForVk(
         return 0U;
     }
     size_t count = 0U;
-    for (const auto& rule : rules) {
+    for (const uint32_t ruleIdx : RulesForKey(boundedVk)) {
+        const auto& rule = rules[ruleIdx];
         if (!rule.enabled || rule.triggerVk != boundedVk) {
             continue;
         }
@@ -330,6 +332,55 @@ size_t CompiledRuleSnapshot::CollectRemapRulesForVk(
         }
     }
     return count;
+}
+
+void CompiledRuleSnapshot::BuildLookup() {
+    const auto bucketOf = [](uint16_t vk) noexcept { return (std::min<size_t>)(vk, kKeyBuckets - 1U); };
+
+    keyRuleStart.fill(0U);
+    keyRules.clear();
+    polledRules.clear();
+    tapDanceVkMask.fill(0ULL);
+    hasTapDance        = false;
+    readsForegroundApp = false;
+
+    for (auto& r : rules) {
+        r.hasLiveCondition = false;
+        for (uint32_t i = 0U; i < r.conditionCount && r.firstConditionIdx + i < conditions.size(); ++i) {
+            const auto kind = conditions[r.firstConditionIdx + i].kind;
+            r.hasLiveCondition |= kind == mask::rules::ConditionKind::ScreenRoi ||
+                                  kind == mask::rules::ConditionKind::AudioPeak ||
+                                  kind == mask::rules::ConditionKind::StateCheck;
+        }
+        readsForegroundApp |= !r.appOverrideExeRef.Empty();
+
+        const bool polled = r.triggerMode == mask::rules::TriggerMode::AlwaysActive ||
+                            (r.hasLiveCondition && (r.triggerMode == mask::rules::TriggerMode::Hold ||
+                                                    r.triggerMode == mask::rules::TriggerMode::Toggle));
+        if (r.enabled && polled) polledRules.push_back(r.ruleIndex);
+        if (r.enabled && r.triggerVk != 0U) ++keyRuleStart[bucketOf(r.triggerVk) + 1U];
+    }
+    for (size_t b = 0U; b < kKeyBuckets; ++b) {
+        keyRuleStart[b + 1U] += keyRuleStart[b];
+    }
+
+    // Going through the rules in order keeps each key's rules in order too.
+    keyRules.resize(keyRuleStart[kKeyBuckets]);
+    auto next = keyRuleStart;
+    for (const auto& r : rules) {
+        if (r.enabled && r.triggerVk != 0U) keyRules[next[bucketOf(r.triggerVk)]++] = r.ruleIndex;
+    }
+
+    const auto markTapDance = [this](uint16_t vk) noexcept {
+        tapDanceVkMask[(vk & 0xFFU) >> 6U] |= 1ULL << (vk & 63U);
+        hasTapDance = true;
+    };
+    for (const auto& th : tapHolds) {
+        markTapDance(th.vkCode);
+    }
+    for (const auto& mt : multiTaps) {
+        if (mt.mode != mask::rules::TriggerMode::Tap) markTapDance(mt.vkCode);
+    }
 }
 
 const LayerMouseCurve& CompiledRuleSnapshot::GetLayerMouseCurve(uint8_t layer) const noexcept {
@@ -1022,6 +1073,7 @@ std::shared_ptr<const CompiledRuleSnapshot> RuleCompiler::Compile(
         }
     }
 
+    snap->BuildLookup();
     return snap;
 }
 

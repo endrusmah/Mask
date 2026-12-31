@@ -75,6 +75,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `parallel_rule_scheduler_worker.cpp` -- Parked real-time worker pool, phase-locked waits, compiled action interpreter (`ExecuteRuleOnWorker` / Bezier), and worker cancellation.
 - `parallel_rule_scheduler_aux.cpp` -- Gamepad contributions, aux timed releases, legacy 64-slot arena fallback, runtime bridge commands, and inspector/telemetry publishing.
 - `parallel_rule_scheduler_selftest.cpp` -- Offline self-test for the worker pool, composite Hold+ROI triggers, re-trigger policies, and jitter invariants.
+- `rule_lookup_selftest.cpp` -- Offline self-test for the rule lookup tables: same rules, same firing order as a plain scan.
 - `complex_sequence_engine.cpp` -- Control surface: lifecycle, callbacks, compiled snapshot/bridge intake, command approval gate, config updates, and `sequences.bin` I/O.
 - `complex_sequence_internal.hpp` -- Private approval-decision codes, config sanitization, and legacy `sequences.bin` payload shared across `complex_sequence_*.cpp`.
 - `complex_sequence_worker.cpp` -- Background worker thread: trigger cache, held-key bookkeeping, async Launch App / Run Command execution, conditions, and step dispatch.

@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -234,6 +235,7 @@ struct CompiledRule {
     bool     hasHoldWhileHeldAction{false};
     bool     hasMomentaryLayerAction{false};
     bool     hasHeldGamepadAction{false};
+    bool     hasLiveCondition{false}; // a screen, sound or state check, whose answer can change while the key is held
 
     // Graph telemetry: trigger slot stamped when the chain fires (0 = none) and the flow group
     // shared by chains compiled from the same graph flow (0 = none).
@@ -369,9 +371,27 @@ struct alignas(mask::core::kCacheLineSize) CompiledRuleSnapshot {
     std::vector<CompiledCommand>     commands;
     std::vector<char>                stringPool;
 
+    // Lookup tables made by BuildLookup, so an input looks only at the rules for its own key.
+    // Rules for key k are keyRules[keyRuleStart[k] .. keyRuleStart[k + 1]), in rule order, which is the order
+    // they fire in. Codes above 255 share the last bucket, so a caller still compares triggerVk.
+    static constexpr size_t               kKeyBuckets = 257U;
+    std::array<uint32_t, kKeyBuckets + 1U> keyRuleStart{};
+    std::vector<uint32_t>                 keyRules;
+    std::vector<uint32_t>                 polledRules;             // the only rules an engine pass has to look at, in rule order
+    std::array<uint64_t, 4>               tapDanceVkMask{};        // keys with a tap-hold, double, triple or tap-then-hold rule
+    bool                                  hasTapDance{false};
+    bool                                  readsForegroundApp{false}; // some rule is limited to one app
+
     // Cold-path string -> slot lookup tables (compiled once per snapshot; runtime uses integer slots only)
     std::unordered_map<std::string, uint16_t> varNameToSlot;
     std::unordered_map<std::string, uint16_t> cooldownNameToSlot;
+
+    void BuildLookup();
+
+    [[nodiscard]] std::span<const uint32_t> RulesForKey(uint16_t vk) const noexcept {
+        const size_t b = (vk < kKeyBuckets - 1U) ? vk : kKeyBuckets - 1U;
+        return {keyRules.data() + keyRuleStart[b], keyRuleStart[b + 1U] - keyRuleStart[b]};
+    }
 
     [[nodiscard]] std::string_view GetString(StringRef ref) const noexcept;
     [[nodiscard]] const CompiledRule* GetRule(uint32_t ruleIdx) const noexcept;

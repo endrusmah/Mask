@@ -207,12 +207,10 @@ void ParallelRuleScheduler::SyncSnapshotAtTickBoundary() noexcept {
         cachedSnapshotGen_.store(pubGen, std::memory_order_release);
         ResetCompiledRuntimeState(true);
         if (activeSnap_ != nullptr && !TriggersSuppressed()) {
-            const size_t limit = (std::min)(activeSnap_->rules.size(), kMaxCompiledTrackedRules);
-            for (size_t i = 0U; i < limit; ++i) {
+            for (const uint32_t i : activeSnap_->polledRules) {
+                if (i >= kMaxCompiledTrackedRules) break;
                 const auto& r = activeSnap_->rules[i];
-                if (r.enabled &&
-                    r.triggerMode == mask::rules::TriggerMode::Hold &&
-                    RuleHasDynamicConditions(*activeSnap_, r) &&
+                if (r.triggerMode == mask::rules::TriggerMode::Hold &&
                     r.triggerVk != 0U &&
                     IsPhysicallyHeld(r.triggerVk)) {
                     holdArmedBits_[i >> 6U] |= (1ULL << (i & 63U));
@@ -578,25 +576,6 @@ bool ParallelRuleScheduler::MatchesAppOverride(
         return false;
     }
     return EqualsIgnoreCaseAscii(req, fgExeLower);
-}
-
-bool ParallelRuleScheduler::RuleHasDynamicConditions(
-    const CompiledRuleSnapshot& snap,
-    const CompiledRule& rule
-) noexcept {
-    for (uint32_t i = 0U; i < rule.conditionCount; ++i) {
-        const uint32_t cIdx = rule.firstConditionIdx + i;
-        if (cIdx >= snap.conditions.size()) {
-            continue;
-        }
-        const auto kind = snap.conditions[cIdx].kind;
-        if (kind == mask::rules::ConditionKind::ScreenRoi ||
-            kind == mask::rules::ConditionKind::AudioPeak ||
-            kind == mask::rules::ConditionKind::StateCheck) {
-            return true;
-        }
-    }
-    return false;
 }
 
 bool ParallelRuleScheduler::EvaluateCompiledCondition(
