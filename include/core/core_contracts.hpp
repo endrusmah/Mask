@@ -7,7 +7,9 @@
 #include <atomic>
 #include <array>
 #include <type_traits>
+#include <algorithm>
 #include <new>
+#include <intrin.h>
 #include <string_view>
 
 namespace mask::core {
@@ -528,6 +530,8 @@ public:
         Slot& s = slots[t & kIndexMask];
         while (s.writing.exchange(1U, std::memory_order_acquire) != 0U) {
             // Contention occurs only if >= Capacity writers wrap simultaneously onto the exact same slot.
+            // Wait by reading, so the writer in there keeps its cache line.
+            while (s.writing.load(std::memory_order_relaxed) != 0U) _mm_pause();
         }
         const uint64_t curSeq = s.seq.load(std::memory_order_relaxed);
         s.seq.store(curSeq + 1ULL, std::memory_order_release); // Odd: write in progress
@@ -749,34 +753,27 @@ public:
     SPSCQueue& operator=(const SPSCQueue&) = delete;
 
     [[nodiscard]] bool try_push(const T& item) noexcept {
-        const size_t currentTail = tail_.load(std::memory_order_relaxed);
-        const size_t nextTail = (currentTail + 1) & kIndexMask;
-
-        if (nextTail == headCache_) [[unlikely]] {
+        const size_t t = tail_.load(std::memory_order_relaxed);
+        if (t - headCache_ >= Capacity) [[unlikely]] {
             headCache_ = head_.load(std::memory_order_acquire);
-            if (nextTail == headCache_) [[unlikely]] {
+            if (t - headCache_ >= Capacity) [[unlikely]] {
                 return false; // Queue full
             }
         }
 
-        buffer_[currentTail] = item;
-        tail_.store(nextTail, std::memory_order_release);
+        buffer_[t & kIndexMask] = item;
+        tail_.store(t + 1, std::memory_order_release);
         return true;
     }
 
     // Producer-only. One release publishes both edges, including across wrap.
     // The single consumer can only increase the space available after this check.
-    [[nodiscard]] bool can_push_pair() noexcept {
-        const auto t = tail_.load(std::memory_order_relaxed);
-        const auto enough = [&] { return ((headCache_ - t - 1) & kIndexMask) >= 2; };
-        if (!enough()) headCache_ = head_.load(std::memory_order_acquire);
-        return enough();
-    }
+    [[nodiscard]] bool can_push_pair() noexcept { return has_room(2); }
 
     // Producer-only: space for `n` more items right now.
     [[nodiscard]] bool has_room(size_t n) noexcept {
         const auto t = tail_.load(std::memory_order_relaxed);
-        const auto enough = [&] { return ((headCache_ - t - 1) & kIndexMask) >= n; };
+        const auto enough = [&] { return Capacity - (t - headCache_) >= n; };
         if (!enough()) headCache_ = head_.load(std::memory_order_acquire);
         return enough();
     }
@@ -784,9 +781,9 @@ public:
     [[nodiscard]] bool try_push_pair(const T& first, const T& second) noexcept {
         if (!can_push_pair()) return false;
         const auto t = tail_.load(std::memory_order_relaxed);
-        buffer_[t] = first;
+        buffer_[t & kIndexMask] = first;
         buffer_[(t + 1) & kIndexMask] = second;
-        tail_.store((t + 2) & kIndexMask, std::memory_order_release);
+        tail_.store(t + 2, std::memory_order_release);
         return true;
     }
 
@@ -800,8 +797,8 @@ public:
             }
         }
 
-        outItem = buffer_[currentHead];
-        head_.store((currentHead + 1) & kIndexMask, std::memory_order_release);
+        outItem = buffer_[currentHead & kIndexMask];
+        head_.store(currentHead + 1, std::memory_order_release);
         return true;
     }
 
@@ -809,13 +806,14 @@ public:
     [[nodiscard]] const T* peek() noexcept {
         const size_t h = head_.load(std::memory_order_relaxed);
         if (h == tailCache_) tailCache_ = tail_.load(std::memory_order_acquire);
-        return h == tailCache_ ? nullptr : &buffer_[h];
+        return h == tailCache_ ? nullptr : &buffer_[h & kIndexMask];
     }
 
     [[nodiscard]] size_t size_approx() const noexcept {
-        const size_t t = tail_.load(std::memory_order_acquire);
+        // Head first: read the other way round, a busy queue could look as if more was taken than ever put in.
         const size_t h = head_.load(std::memory_order_acquire);
-        return (t - h) & kIndexMask;
+        const size_t t = tail_.load(std::memory_order_acquire);
+        return (std::min)(t - h, Capacity);
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -825,6 +823,7 @@ public:
 private:
     static constexpr size_t kIndexMask = Capacity - 1;
 
+    // Both positions only ever grow, so "full" and "empty" never look alike and every slot is used.
     // Producer-owned cache line
     alignas(kCacheLineSize) std::atomic<size_t> tail_{0};
     size_t headCache_{0};
@@ -875,8 +874,9 @@ public:
             const size_t seq = cell->sequence.load(std::memory_order_acquire);
             const intptr_t dif = static_cast<intptr_t>(seq - pos);
             if (dif == 0) {
+                // Relaxed: the cell's own sequence number is what hands the data over.
                 if (tail_.compare_exchange_weak(pos, pos + 1,
-                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed,
                                                 std::memory_order_relaxed)) {
                     break;
                 }
