@@ -328,26 +328,45 @@ void ParallelOutputHub::NoteWritten(uint64_t benchToken) noexcept {
     }
 }
 
-// Sends the next item from the thread that queued it. Only ever does what the lane thread would have done
-// at once: anything that needs a wait, a retry or a stop stays queued, untouched, for the lane thread.
-// The caller holds the lane's producer guard and `draining`.
-bool ParallelOutputHub::TrySendInline(DeviceLane& lane) noexcept {
-    const mask::core::OutputBatchItem* const next = lane.fifo.peek();
-    if (next == nullptr || &lane == &winKeyLane_) return false;
+// Sends up to `n` new items from the thread that made them, without queueing them, while the lane thread is
+// parked with nothing queued. Returns how many went out; the caller queues the rest. The caller holds the
+// lane's producer guard, so nothing can be queued ahead of them meanwhile.
+size_t ParallelOutputHub::SendDirectLocked(DeviceLane& lane, const mask::core::OutputBatchItem* items, size_t n) noexcept {
+    // Nothing is queued yet, so there is no wake-up to miss and a plain look is enough. `draining` decides:
+    // acquiring it shows everything its last holder wrote.
+    if (&lane == &winKeyLane_ || !lane.laneWaiting.load(std::memory_order_acquire) ||
+        lane.draining.test_and_set(std::memory_order_acquire)) return 0U;
+    size_t sent = 0U;
+    if (lane.fifo.empty()) {
+        while (sent < n && SendNow(lane, items[sent])) ++sent;
+        if (sent != 0U) {
+            // They count as queued and done. Done first: nobody may see one as still on its way.
+            lane.completedCount.store(lane.popped, std::memory_order_release);
+            lane.enqueuedCount.store(lane.enqueuedCount.load(std::memory_order_relaxed) + sent, std::memory_order_release);
+        }
+    }
+    ReleaseSpin(lane.draining);
+    return sent;
+}
+
+// Only ever does what the lane thread would have done at once: anything that needs a wait, a retry or a stop
+// is left alone for the lane thread. The caller holds the lane's producer guard and `draining`.
+bool ParallelOutputHub::SendNow(DeviceLane& lane, const mask::core::OutputBatchItem& next) noexcept {
     const uint64_t index = lane.popped;
     if (lane.stalled || lane.resyncPending || (lane.inPair && lane.pairSuppressed) ||
-        (next->simulatedFlag & kNeutral) != 0U || lane.discardBefore.load(std::memory_order_acquire) > index) return false;
+        (next.simulatedFlag & kNeutral) != 0U || lane.discardBefore.load(std::memory_order_acquire) > index) return false;
     // Motion too large for one report is sent in parts, and a part must not be sent twice.
-    if (next->IsMouse() && (std::abs(next->dx) > 32'767 || std::abs(next->dy) > 32'767 ||
-                            std::abs(next->wheel) > 127 || std::abs(next->pan) > 127)) return false;
+    const auto within = [](int32_t v, int32_t limit) noexcept { return v >= -limit && v <= limit; };
+    if (next.IsMouse() && !(within(next.dx, 32'767) && within(next.dy, 32'767) &&
+                            within(next.wheel, 127) && within(next.pan, 127))) return false;
 
     auto& transport = NativeHidTransport::Instance();
-    if (transport.UsesWindowsInput(*next) ||
-        transport.SuppressesWrites(*next, sharedState_.benchDryRunOutput.load(std::memory_order_relaxed),
+    if (transport.UsesWindowsInput(next) ||
+        transport.SuppressesWrites(next, sharedState_.benchDryRunOutput.load(std::memory_order_relaxed),
                                    sharedState_.simulateOnly.load(std::memory_order_acquire))) return false;
-    if (next->IsTransition() && !WaitForEdgeSpacing(lane, *next, index, false)) return false;
+    if (next.IsTransition() && !WaitForEdgeSpacing(lane, next, index, false)) return false;
 
-    mask::core::OutputBatchItem item = *next;
+    mask::core::OutputBatchItem item = next;
     const bool pairStart = (item.simulatedFlag & kPairStart) != 0U;
     item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
     if (transport.SubmitLaneItem(item, false, SubmitWait{SubmitWait::Mode::Immediate, &lane.discardBefore, index, true}) !=
@@ -359,8 +378,7 @@ bool ParallelOutputHub::TrySendInline(DeviceLane& lane) noexcept {
     NoteEdges(lane, item);
     lane.stallSinceTsc = 0ULL;
     NoteWritten(item.benchToken);
-    (void)lane.fifo.try_pop(item);
-    lane.completedCount.store(++lane.popped, std::memory_order_release);
+    ++lane.popped;
     return true;
 }
 

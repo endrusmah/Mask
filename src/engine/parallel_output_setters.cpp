@@ -26,13 +26,6 @@ void ParallelOutputHub::NotifyLaneLocked(DeviceLane& lane, HANDLE wakeEvent, uin
     lane.enqueuedCount.store(lane.enqueuedCount.load(std::memory_order_relaxed) + count,
                              std::memory_order_seq_cst);
     if (!lane.laneWaiting.load(std::memory_order_acquire)) return;
-    // The lane thread is parked. Sending from here saves waking it, which costs far more than the send.
-    if (!lane.draining.test_and_set(std::memory_order_acquire)) {
-        while (TrySendInline(lane)) {}
-        const bool done = lane.fifo.empty();
-        ReleaseSpin(lane.draining);
-        if (done) return;
-    }
     if (wakeEvent != nullptr &&
         lane.laneWaiting.exchange(false, std::memory_order_acq_rel)) {
         (void)SetEvent(wakeEvent);
@@ -183,10 +176,13 @@ HubSubmit ParallelOutputHub::TryTapInstant(
         sharedState_.lastSyntheticHardwareWriteTsc.store(now, std::memory_order_release);
     }
     first.simulatedFlag |= kPairStart;
-    const bool ok = lane.fifo.try_push_pair(first, second);
+    // Room for both was reserved above. The second half usually has to wait for the device to take the first.
+    const OutputBatchItem pair[2]{first, second};
+    const size_t sent = SendDirectLocked(lane, pair, 2U);
+    const bool ok = sent == 2U || (sent == 1U ? lane.fifo.try_push(second) : lane.fifo.try_push_pair(first, second));
     first.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
-    if (ok) {
-        NotifyLaneLocked(lane, event, 2);
+    if (ok && sent != 2U) {
+        NotifyLaneLocked(lane, event, 2U - sent);
     }
     ReleaseSpin(guard);
     if (ok && sharedState_.inspectorEnabled.load(std::memory_order_acquire)) {
@@ -201,6 +197,11 @@ bool ParallelOutputHub::PushToLaneLocked(
     HANDLE wakeEvent,
     const mask::core::OutputBatchItem& item
 ) noexcept {
+    // Sending from here saves the queue and waking the lane thread, which costs far more than the send.
+    if (SendDirectLocked(lane, &item, 1U) != 0U) {
+        if (sharedState_.inspectorEnabled.load(std::memory_order_acquire)) PushInspectorEvent(item);
+        return true;
+    }
     if (!lane.fifo.try_push(item)) [[unlikely]] {
         // Callers reserve room first, so this is a stop frame meeting a full lane that has just been
         // told to discard its backlog, or a release after the reserve ran out.

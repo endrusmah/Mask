@@ -198,8 +198,8 @@ private:
         mask::core::SPSCQueue<mask::core::OutputBatchItem, kHubLaneFifoCapacity> fifo{};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> enqueuedCount{0ULL};
         std::atomic<bool> laneWaiting{false};
-        // Who may take items: the lane thread, except while it is parked. Then the thread that queues an
-        // item may borrow the lane and send it itself, instead of waiting for the lane thread to wake.
+        // Who may send: the lane thread, except while it is parked. Then the thread that makes an item may
+        // borrow the lane and send it itself, instead of waiting for the lane thread to wake.
         std::atomic_flag  draining{};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> completedCount{0ULL};
         // Items before this position are dropped unsent. Set by stop/panic, read while waiting.
@@ -244,7 +244,8 @@ private:
     // With mayWait false it returns false when the item cannot go out this instant.
     [[nodiscard]] bool WaitForEdgeSpacing(
         DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait = true) noexcept;
-    [[nodiscard]] bool TrySendInline(DeviceLane& lane) noexcept;
+    [[nodiscard]] size_t SendDirectLocked(DeviceLane& lane, const mask::core::OutputBatchItem* items, size_t n) noexcept;
+    [[nodiscard]] bool SendNow(DeviceLane& lane, const mask::core::OutputBatchItem& next) noexcept;
     void NoteWritten(uint64_t benchToken) noexcept;
     [[nodiscard]] uint64_t EdgeDueTsc(
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
