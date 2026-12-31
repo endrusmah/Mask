@@ -39,6 +39,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         bool byHold                = slot.jobTriggeredByHold;
         bool byAlways              = slot.jobTriggeredByAlwaysActive;
         bool skipFirst             = slot.jobSkipFirstAction;
+        bool firstPressed          = slot.jobFirstPressDone;
         uint64_t launchTsc         = slot.jobLaunchTsc;
         const uint32_t myCancelGen = slot.jobExpectedCancelGen;
 
@@ -53,6 +54,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                     byHold,
                     byAlways,
                     skipFirst,
+                    std::exchange(firstPressed, false),
                     launchTsc,
                     myCancelGen
                 );
@@ -130,6 +132,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
     bool triggeredByHold,
     bool triggeredByAlwaysActive,
     bool skipFirstAction,
+    bool firstPressDone,
     uint64_t launchTsc,
     uint32_t myCancelGen
 ) noexcept {
@@ -181,10 +184,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                slot.cancelGen.load(std::memory_order_acquire) != myCancelGen;
     };
 
-    auto instantTap = [](const CompiledAction& a) noexcept {
-        return a.vkCode && a.vkCode < 256U && !a.downNs && !a.upNs &&
-               !mask::input::InputDispatcher::IsWheelVirtualKey(a.vkCode);
-    };
+    const auto instantTap = [](const CompiledAction& a) noexcept { return IsInstantTap(a); };
     // Timed and repeating output never runs more than a few edges ahead of the device: otherwise a slow
     // device keeps clicking long after the rule stopped. Waits outside the compositor lock.
     using mask::core::KeySend;
@@ -315,13 +315,14 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         switch (act.kind) {
             case mask::rules::ActionNodeKind::KeyAction: {
                 const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
+                const bool pressed = std::exchange(firstPressDone, false); // only ever set for the first step
                 if (mode == mask::rules::KeyActionMode::Tap) {
                     if (instantTap(act)) {
-                        if (!tapOnce(act.vkCode, act.send)) return;
+                        if (!pressed && !tapOnce(act.vkCode, act.send)) return;
                         ++pc;
                         break;
                     }
-                    if (act.vkCode != 0U && !pacedPress(act.vkCode, act.send)) {
+                    if (act.vkCode != 0U && !pressed && !pacedPress(act.vkCode, act.send)) {
                         return;
                     }
                     const uint64_t downTsc = ApplyJitterAndSpeedTsc(
@@ -347,7 +348,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                     }
                 } else if (mode == mask::rules::KeyActionMode::HoldWhileHeld) {
                     if (act.vkCode != 0U) {
-                        if (!press(workerId, act.vkCode, act.send)) {
+                        if (!pressed && !press(workerId, act.vkCode, act.send)) {
                             return;
                         }
                         if (!mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {
@@ -757,6 +758,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         !isCancelled() &&
         triggeredByHold &&
         (heldAnyKey || heldAnyGamepad || slot.momentaryLayerMask != 0U || slot.exclusiveMouseLockHeld)) {
+        slot.holding.store(true, std::memory_order_seq_cst);
         while (!isCancelled()) {
             if (slot.wakeEvent != nullptr) {
                 (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
@@ -764,6 +766,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 Sleep(1U);
             }
         }
+        slot.holding.store(false, std::memory_order_release);
     }
 }
 
@@ -874,12 +877,17 @@ bool ParallelRuleScheduler::ExecuteBezierOnWorker(
     return true;
 }
 
-void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx) noexcept {
+void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noexcept {
     if (slotIdx >= kMaxParallelWorkers) {
         return;
     }
     auto& w = workers_[slotIdx];
-    w.cancelGen.fetch_add(1U, std::memory_order_acq_rel);
+    w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
+    // A worker that only keeps something down has nothing more to add: let go from here, without waiting for
+    // it to wake. It then finds nothing left to release.
+    if (letGoHere && w.holding.load(std::memory_order_seq_cst) && outputHub_.HasSlack()) {
+        outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
+    }
     if (w.wakeEvent != nullptr) {
         (void)SetEvent(w.wakeEvent);
     }
@@ -902,7 +910,7 @@ void ParallelRuleScheduler::CancelWorkersForRule(uint32_t ruleIndex, bool onlyHo
                 continue;
             }
         }
-        CancelWorkerSlot(i);
+        CancelWorkerSlot(i, true);
     }
 }
 
@@ -928,7 +936,7 @@ void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
         const bool abortOnRel = byHold || (r != nullptr && r->releaseToAbort &&
                                            r->triggerMode != mask::rules::TriggerMode::Toggle);
         if (abortOnRel) {
-            CancelWorkerSlot(i);
+            CancelWorkerSlot(i, true);
         }
     }
 }
@@ -939,7 +947,7 @@ void ParallelRuleScheduler::CancelWorkersForChord(uint8_t chordIdx) noexcept {
         if (w.busy.load(std::memory_order_acquire) &&
             w.assignedChordIndex.load(std::memory_order_acquire) == chordIdx &&
             w.assignedTriggeredByHold.load(std::memory_order_acquire)) {
-            CancelWorkerSlot(i);
+            CancelWorkerSlot(i, true);
         }
     }
 }

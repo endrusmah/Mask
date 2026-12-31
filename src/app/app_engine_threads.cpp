@@ -90,6 +90,19 @@ void App::RunStartupPacingSelfTest() noexcept {
 //  Engine Coordinator Thread (ParallelRuleScheduler + ParallelOutputHub + Gamepad)
 // =====================================================================================
 
+// The part of an engine pass that reacts to input, run by the thread that received it. Refuses whenever the
+// pass would do more than that: a stop, a new workspace, or output that is backed up and might have to wait.
+bool App::RunBorrowedEnginePass() noexcept {
+    if (!sharedState_.engineRunning.load(std::memory_order_acquire) ||
+        sharedState_.flushAllRequested.load(std::memory_order_acquire) ||
+        sharedState_.emergencyPanicTriggered.load(std::memory_order_acquire) ||
+        controlEpoch_.load(std::memory_order_acquire) != engineSeenEpoch_ ||
+        (sharedState_.simulateOnly.load(std::memory_order_acquire) ? 1ULL : 0ULL) != engineSeenSim_ ||
+        !outputHub_.IsIdle()) return false;
+    ruleScheduler_.CoordinatorTick(timingEngine_.ReadTsc());
+    return true;
+}
+
 void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask engine");
     EnsureWakeEventsInitialized();
@@ -106,11 +119,22 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
     RefreshEngineMonitorRects(ruleScheduler_);
     ruleScheduler_.SyncSnapshotAtTickBoundary();
 
-    uint64_t lastControlEpoch = controlEpoch_.load(std::memory_order_acquire);
-    uint64_t lastObservedSim  = sharedState_.simulateOnly.load(std::memory_order_acquire) ? 1ULL : 0ULL;
+    uint64_t& lastControlEpoch = engineSeenEpoch_;
+    uint64_t& lastObservedSim  = engineSeenSim_;
+    lastControlEpoch = controlEpoch_.load(std::memory_order_acquire);
+    lastObservedSim  = sharedState_.simulateOnly.load(std::memory_order_acquire) ? 1ULL : 0ULL;
     uint32_t lastObservedSpin = sharedState_.spinPolicy.load(std::memory_order_acquire);
     bool     lastPaused       = sharedState_.automationPaused.load(std::memory_order_acquire);
     timingEngine_.SetSpinPolicy(lastObservedSpin);
+
+    using mask::input::EngineBorrow;
+    EngineBorrow::SetPass([](void* app) noexcept { return static_cast<App*>(app)->RunBorrowedEnginePass(); }, this);
+    struct Parked { // the engine's pass may be borrowed while this exists
+        Parked() noexcept { EngineBorrow::Park(); }
+        ~Parked() { EngineBorrow::Unpark(); }
+        Parked(const Parked&) = delete;
+        Parked& operator=(const Parked&) = delete;
+    };
 
     if (engineReadyFlag != nullptr) {
         engineReadyFlag->store(true, std::memory_order_release);
@@ -218,10 +242,11 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
             const auto nextDeadline = nextCoordinatorTick;
             if (nextDeadline < kMaxDeadlineTsc) {
                 if (nextDeadline > nowTsc) {
+                    const Parked parked;
                     (void)timingEngine_.WaitUntilTscOrEvent(
                         nextDeadline, wakeEvent, idleHeartbeatCapNs, &sharedState_.engineWakeSeq, wakeSeqBefore);
                 }
-            } else if (sharedState_.engineWakeSeq.load(std::memory_order_acquire) == wakeSeqBefore) {
+            } else if (const Parked parked; sharedState_.engineWakeSeq.load(std::memory_order_acquire) == wakeSeqBefore) {
                 if (wakeEvent != nullptr) {
                     (void)WaitForSingleObject(wakeEvent, 2U);
                 } else {
@@ -237,6 +262,7 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
         if (nextDeadline < kMaxDeadlineTsc) {
             lastIdlePulseTsc = afterWorkTsc;
             if (nextDeadline > afterWorkTsc) {
+                const Parked waiting;
                 (void)timingEngine_.WaitUntilTscOrEvent(
                     nextDeadline, wakeEvent, idleHeartbeatCapNs, &sharedState_.engineWakeSeq, wakeSeqBefore);
             }
@@ -254,7 +280,7 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
             const bool parked = pausedNow || active == nullptr || active->rules.empty();
             const DWORD waitMs = parked ? 40U : (elapsedNs > 100'000'000ULL) ? 20U : static_cast<DWORD>(pollMs);
             bool woken = false;
-            if (sharedState_.engineWakeSeq.load(std::memory_order_acquire) == wakeSeqBefore) {
+            if (const Parked waiting; sharedState_.engineWakeSeq.load(std::memory_order_acquire) == wakeSeqBefore) {
                 if (wakeEvent != nullptr) {
                     woken = (WaitForSingleObject(wakeEvent, waitMs) == WAIT_OBJECT_0);
                 } else {
@@ -269,6 +295,7 @@ void App::EngineThreadMain(bool selfTest, std::atomic<bool>* engineReadyFlag) no
         }
     }
 
+    EngineBorrow::SetPass(nullptr, nullptr);
     ruleScheduler_.Shutdown();
     outputHub_.Shutdown();
     mask::timing::TimingEngine::RevertThreadProAudio(mmcss);

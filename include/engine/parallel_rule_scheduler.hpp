@@ -136,6 +136,7 @@ private:
         std::atomic<uint32_t> cancelGen{0U};
         std::atomic<bool>     busy{false};
         std::atomic<bool>     stopRequested{false};
+        std::atomic<bool>     holding{false}; // nothing left to do but keep the output down until cancelled
 
         std::atomic<uint32_t> assignedRuleIndex{kInvalidIndex};
         std::atomic<uint32_t> assignedSourceRuleIndex{kInvalidIndex};
@@ -155,6 +156,7 @@ private:
         bool     jobTriggeredByHold{false};
         bool     jobTriggeredByAlwaysActive{false};
         bool     jobSkipFirstAction{false};
+        bool     jobFirstPressDone{false}; // the engine thread already sent the first step's press
 
         // Worker-private execution state
         uint64_t prngState{0x9E3779B97F4A7C15ULL};
@@ -235,6 +237,7 @@ private:
         bool triggeredByHold,
         bool triggeredByAlwaysActive,
         bool skipFirstAction,
+        bool firstPressDone,
         uint64_t launchTsc,
         uint32_t myCancelGen
     ) noexcept;
@@ -254,7 +257,10 @@ private:
         uint32_t myCancelGen
     ) noexcept;
 
-    void CancelWorkerSlot(size_t slotIdx) noexcept;
+    // `letGoHere` only from the thread that launches workers: the slot must not get a new job meanwhile.
+    void CancelWorkerSlot(size_t slotIdx, bool letGoHere = false) noexcept;
+    [[nodiscard]] bool SendFirstPress(const CompiledRule& rule, uint32_t actionIndex, uint8_t workerId) noexcept;
+    [[nodiscard]] static bool IsInstantTap(const CompiledAction& action) noexcept;
     void CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort = false) noexcept;
     void CancelWorkersForTriggerVk(uint16_t vk) noexcept;
     void CancelWorkersForChord(uint8_t chordIdx) noexcept;

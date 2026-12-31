@@ -240,6 +240,7 @@ struct SubmitWait {
     // Cancelled as soon as *discardBefore exceeds index.
     const std::atomic<uint64_t>* discardBefore{nullptr};
     uint64_t index{0ULL};
+    bool     inlineTry{false}; // the caller is not the lane thread: report Busy rather than wait for anything
 };
 
 /**

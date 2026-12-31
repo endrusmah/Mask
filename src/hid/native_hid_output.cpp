@@ -761,7 +761,11 @@ SubmitResult NativeHidTransport::SubmitLaneItem(
         (!controllersLive_.load(std::memory_order_acquire) && !loopbackActive_.load(std::memory_order_acquire))) {
         return SubmitResult::Unavailable;
     }
-    AcquireSpin(slot.spinGuard);
+    if (wait.inlineTry) {
+        if (!TryAcquireSpinBounded(slot.spinGuard, 32U)) return SubmitResult::Busy;
+    } else {
+        AcquireSpin(slot.spinGuard);
+    }
     // Switched to Windows input while waiting for the slot: Cancelled makes the lane try again, that way.
     const SubmitResult r = UsesWindowsInput(item) ? SubmitResult::Cancelled
         : slot.attached.load(std::memory_order_acquire) ? SubmitItemLocked(slot, item, true, wait)

@@ -73,6 +73,22 @@ public:
         return running_.load(std::memory_order_acquire);
     }
 
+    // Every device lane is parked with nothing queued: no call below will have to wait for room.
+    [[nodiscard]] bool IsIdle() const noexcept {
+        for (const DeviceLane* lane : {&mouseLane_, &kbLane_, &winKeyLane_, &gamepadLane_}) {
+            if (!lane->laneWaiting.load(std::memory_order_acquire) || !lane->fifo.empty()) return false;
+        }
+        return true;
+    }
+
+    // Room to spare in every lane: a call from the engine thread will not have to wait.
+    [[nodiscard]] bool HasSlack() const noexcept {
+        for (const DeviceLane* lane : {&mouseLane_, &kbLane_, &winKeyLane_, &gamepadLane_}) {
+            if (lane->fifo.size_approx() > kHubLaneFifoCapacity / 2U) return false;
+        }
+        return true;
+    }
+
     // ---- Priority-Tiered Per-Worker Compositor --------------------------------------
     // Only for zero-duration taps. A held key still uses the tier compositor.
     [[nodiscard]] uint64_t PendingEdges(uint16_t vk, KeySend send = KeySend::Settings) const noexcept;
@@ -182,6 +198,9 @@ private:
         mask::core::SPSCQueue<mask::core::OutputBatchItem, kHubLaneFifoCapacity> fifo{};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> enqueuedCount{0ULL};
         std::atomic<bool> laneWaiting{false};
+        // Who may take items: the lane thread, except while it is parked. Then the thread that queues an
+        // item may borrow the lane and send it itself, instead of waiting for the lane thread to wake.
+        std::atomic_flag  draining{};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> completedCount{0ULL};
         // Items before this position are dropped unsent. Set by stop/panic, read while waiting.
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> discardBefore{0ULL};
@@ -189,7 +208,7 @@ private:
         // A stop is waiting for this lane's guard: whoever holds it must not sit on a full lane.
         std::atomic<bool> stopWaiting{false};
 
-        // Lane thread only
+        // Holder of `draining` only
         alignas(mask::core::kCacheLineSize) HANDLE waitTimer{nullptr};
         uint64_t popped{0ULL};
         uint64_t stallSinceTsc{0ULL};     // first refusal since the last frame that went out
@@ -222,7 +241,11 @@ private:
     [[nodiscard]] bool AcquireKeysWithRoom(size_t need, bool release, uint8_t workerId) noexcept;
     [[nodiscard]] bool KeyboardFull(uint16_t extraVk) const noexcept;
     void StartDiscardLocked(DeviceLane& lane) noexcept;
-    [[nodiscard]] bool WaitForEdgeSpacing(DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept;
+    // With mayWait false it returns false when the item cannot go out this instant.
+    [[nodiscard]] bool WaitForEdgeSpacing(
+        DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait = true) noexcept;
+    [[nodiscard]] bool TrySendInline(DeviceLane& lane) noexcept;
+    void NoteWritten(uint64_t benchToken, size_t items) noexcept;
     [[nodiscard]] uint64_t EdgeDueTsc(
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
     void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;

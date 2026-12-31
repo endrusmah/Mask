@@ -25,7 +25,15 @@ void ParallelOutputHub::NotifyLaneLocked(DeviceLane& lane, HANDLE wakeEvent, uin
     // publication before checking the consumer's sleep flag.
     lane.enqueuedCount.store(lane.enqueuedCount.load(std::memory_order_relaxed) + count,
                              std::memory_order_seq_cst);
-    if (lane.laneWaiting.load(std::memory_order_acquire) && wakeEvent != nullptr &&
+    if (!lane.laneWaiting.load(std::memory_order_acquire)) return;
+    // The lane thread is parked. Sending from here saves waking it, which costs far more than the send.
+    if (!lane.draining.test_and_set(std::memory_order_acquire)) {
+        while (TrySendInline(lane)) {}
+        const bool done = lane.fifo.empty();
+        ReleaseSpin(lane.draining);
+        if (done) return;
+    }
+    if (wakeEvent != nullptr &&
         lane.laneWaiting.exchange(false, std::memory_order_acq_rel)) {
         (void)SetEvent(wakeEvent);
     }

@@ -64,6 +64,7 @@ namespace mask::app {
 struct LaunchOptions {
     bool selfTest{false};
     bool bench{false};
+    bool benchLatency{false};
     bool relaunched{false};
     bool startMinimized{false};
     std::wstring dataDir{};  // --data-dir <path>: isolated settings and profiles (development)
@@ -220,6 +221,9 @@ private:
     std::atomic<bool>     outputWorkerBusy_{false};
     std::atomic<uint64_t> activeRuleMask_{0ULL};
     std::atomic<uint64_t> controlEpoch_{1ULL};
+    uint64_t engineSeenEpoch_{0ULL}; // engine thread, or whoever borrows its pass
+    uint64_t engineSeenSim_{0ULL};
+    [[nodiscard]] bool RunBorrowedEnginePass() noexcept;
 
     // Thread-safe pending imported command approval mailbox (fixed 32-slot ring)
     SRWLOCK                                approvalLock_ = SRWLOCK_INIT;
@@ -399,6 +403,7 @@ private:
     // ---- Self-test & Benchmark (`src/app/app_selftest.cpp`) -----------------------
     [[nodiscard]] int RunSelfTest() noexcept;
     [[nodiscard]] int RunBenchmark() noexcept;
+    [[nodiscard]] int RunLatencyBenchmark() noexcept;
     void RunSelfTestInUi(HWND hwnd) noexcept;
     void RunBenchmarkInUi(HWND hwnd) noexcept;
 };

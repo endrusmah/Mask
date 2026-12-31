@@ -1045,6 +1045,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             }
             const bool changed = !hasPublishedRoiBits || (matchedBits != prevPublishedRoiBits);
             if (changed) {
+                const mask::input::EngineBorrow borrow;
                 holder->PublishScreenRoiStates(localSnapshot->generation, matchedBits.data(), matchedBits.size());
                 prevPublishedRoiBits = matchedBits;
                 hasPublishedRoiBits  = true;

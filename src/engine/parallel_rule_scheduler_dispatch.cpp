@@ -411,6 +411,28 @@ void ParallelRuleScheduler::NoteGraphTriggerFired(
     }
 }
 
+bool ParallelRuleScheduler::IsInstantTap(const CompiledAction& a) noexcept {
+    return a.vkCode != 0U && a.vkCode < 256U && a.downNs == 0U && a.upNs == 0U &&
+           !mask::input::InputDispatcher::IsWheelVirtualKey(a.vkCode);
+}
+
+// Most flows open with a press. Sending it before the worker wakes takes a whole thread wake-up off the
+// reaction. It belongs to the worker, which does the timing and the release from there on. False = not sent,
+// and the worker does the step as usual.
+bool ParallelRuleScheduler::SendFirstPress(const CompiledRule& rule, uint32_t actionIndex, uint8_t workerId) noexcept {
+    if (rule.exclusiveMouseLock || actionIndex >= rule.firstActionIdx + rule.actionCount) return false;
+    const auto& act = ownedSnapshot_->actions[actionIndex];
+    if (act.kind != mask::rules::ActionNodeKind::KeyAction || act.vkCode == 0U) return false;
+    const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
+    if (mode != mask::rules::KeyActionMode::Tap && mode != mask::rules::KeyActionMode::HoldWhileHeld) return false;
+    if (outputHub_.PendingEdges(act.vkCode, act.send) + 2ULL > mask::hid::kHubPacedBacklog) return false;
+    const auto tier = static_cast<uint8_t>(rule.priority);
+    const auto ruleIdx = static_cast<int32_t>(rule.ruleIndex);
+    return (mode == mask::rules::KeyActionMode::Tap && IsInstantTap(act)
+        ? outputHub_.TryTapInstant(workerId, tier, act.vkCode, ruleIdx, act.send)
+        : outputHub_.TryKeyDown(workerId, tier, act.vkCode, ruleIdx, 0ULL, act.send)) == mask::hid::HubSubmit::Ok;
+}
+
 void ParallelRuleScheduler::LaunchOnFreeWorker(
     uint32_t ruleIndex,
     uint16_t triggerVk,
@@ -467,6 +489,8 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.jobTriggeredByHold          = triggeredByHold;
     w.jobTriggeredByAlwaysActive = triggeredByAlwaysActive;
     w.jobSkipFirstAction          = skipFirstAction;
+    w.jobFirstPressDone           = SendFirstPress(
+        rule, rule.firstActionIdx + (skipFirstAction ? 1U : 0U), static_cast<uint8_t>(freeIdx));
 
     w.commandGen.fetch_add(1U, std::memory_order_acq_rel);
     if (w.wakeEvent != nullptr) {

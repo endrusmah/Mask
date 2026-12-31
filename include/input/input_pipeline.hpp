@@ -111,6 +111,35 @@ struct GameInputGlobalContext {
 void RegisterVirtualDeviceVidPid(uint16_t vendorId, uint16_t productId) noexcept;
 
 void WakeEngine() noexcept;
+
+/**
+ * @brief Lets the thread that received an input run the engine's reaction itself.
+ *
+ * Waking the engine thread takes far longer than the reaction. While the engine thread is parked, its work may
+ * be borrowed: the scope's end runs one engine pass here, then wakes the engine thread to look after timers as
+ * always. When the engine is awake, or anything unusual is pending, the scope only does what WakeEngine() does.
+ *
+ * Open the scope before taking any lock, so the pass runs with none held.
+ */
+class EngineBorrow {
+public:
+    EngineBorrow() noexcept;
+    ~EngineBorrow() noexcept;
+    EngineBorrow(const EngineBorrow&) = delete;
+    EngineBorrow& operator=(const EngineBorrow&) = delete;
+
+    // Runs one pass; false if it has to be left to the engine thread. Set while an engine thread exists.
+    using Pass = bool (*)(void* context) noexcept;
+    static void SetPass(Pass pass, void* context) noexcept;
+
+    // Engine thread only, around each wait. Unpark returns once no borrower is left.
+    static void Park() noexcept;
+    static void Unpark() noexcept;
+
+private:
+    friend void WakeEngine() noexcept;
+    bool outermost_{false};
+};
 void WakeWatchdog() noexcept;
 void WakeOutput() noexcept;
 

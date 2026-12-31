@@ -52,7 +52,7 @@ int App::Run(const LaunchOptions& opts) noexcept {
     if (opts.selfTest) {
         rc = RunSelfTest();
     } else if (opts.bench) {
-        rc = RunBenchmark();
+        rc = opts.benchLatency ? RunLatencyBenchmark() : RunBenchmark();
     } else {
         rc = RunGuiLoop(opts);
     }

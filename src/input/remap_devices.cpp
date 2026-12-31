@@ -883,6 +883,7 @@ LRESULT CALLBACK RemapEngine::HookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     if (msg == WM_INPUT) {
         auto* self = reinterpret_cast<RemapEngine*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self != nullptr) {
+            const mask::input::EngineBorrow borrow;
             self->HandleRawInputMessage(reinterpret_cast<HRAWINPUT>(lParam));
         }
         return 0;

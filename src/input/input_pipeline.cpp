@@ -101,12 +101,65 @@ void RegisterVirtualDeviceVidPid(uint16_t vendorId, uint16_t productId) noexcept
     }
 }
 
-void WakeEngine() noexcept {
-    if (auto* state = GameInputGlobalContext::sharedState) {
-        state->engineWakeSeq.fetch_add(1U, std::memory_order_release);
-    }
+namespace {
+
+enum : uint32_t { kEngineAwake = 0U, kEngineParked = 1U, kEngineBorrowed = 2U };
+alignas(mask::core::kCacheLineSize) std::atomic<uint32_t> g_engineOwner{kEngineAwake};
+EngineBorrow::Pass g_borrowPass{nullptr};
+void*              g_borrowContext{nullptr};
+
+thread_local bool t_borrowOpen{false};
+thread_local bool t_wakePending{false};
+
+void SignalEngine() noexcept {
+    // An engine that is awake reads engineWakeSeq again before it waits, so only a parked one needs the event.
+    if (g_engineOwner.load(std::memory_order_seq_cst) == kEngineAwake) return;
     if (const HANDLE ev = GameInputGlobalContext::engineWakeEvent) {
         SetEvent(ev);
+    }
+}
+
+} // namespace
+
+void WakeEngine() noexcept {
+    if (auto* state = GameInputGlobalContext::sharedState) {
+        state->engineWakeSeq.fetch_add(1U, std::memory_order_seq_cst);
+    }
+    if (t_borrowOpen) {
+        t_wakePending = true;
+        return;
+    }
+    SignalEngine();
+}
+
+EngineBorrow::EngineBorrow() noexcept : outermost_(!t_borrowOpen) { t_borrowOpen = true; }
+
+EngineBorrow::~EngineBorrow() noexcept {
+    if (!outermost_) return;
+    t_borrowOpen = false;
+    if (!t_wakePending) return;
+    t_wakePending = false;
+    uint32_t expected = kEngineParked;
+    if (g_engineOwner.compare_exchange_strong(expected, kEngineBorrowed, std::memory_order_acquire, std::memory_order_relaxed)) {
+        if (g_borrowPass != nullptr) (void)g_borrowPass(g_borrowContext);
+        g_engineOwner.store(kEngineParked, std::memory_order_release);
+    }
+    SignalEngine();
+}
+
+// Called before the engine first parks and after it last unparks, so no borrower can be reading these.
+void EngineBorrow::SetPass(Pass pass, void* context) noexcept {
+    g_borrowPass    = pass;
+    g_borrowContext = context;
+}
+
+void EngineBorrow::Park() noexcept { g_engineOwner.store(kEngineParked, std::memory_order_seq_cst); }
+
+void EngineBorrow::Unpark() noexcept {
+    for (unsigned spins = 0U;; ++spins) {
+        uint32_t expected = kEngineParked;
+        if (g_engineOwner.compare_exchange_weak(expected, kEngineAwake, std::memory_order_acquire, std::memory_order_relaxed)) return;
+        if (spins < 2048U) _mm_pause(); else Sleep(0U); // the borrower was interrupted: let it finish
     }
 }
 
@@ -461,6 +514,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
     if (state == nullptr) {
         return;
     }
+    const EngineBorrow borrow;
 
     // Check if the reading came from one of our own HIDMaestro virtual controllers,
     // copying deviceId and metadata before releasing the COM pointer so zero COM refs are ever held.
@@ -1015,6 +1069,7 @@ LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         UINT sz = sizeof(raw);
         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw, &sz, sizeof(RAWINPUTHEADER)) !=
             static_cast<UINT>(-1)) {
+            const EngineBorrow borrow;
             ProcessRawInputData(raw);
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam); // lets the system free the raw input buffer

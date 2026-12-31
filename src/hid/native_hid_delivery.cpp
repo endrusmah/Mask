@@ -215,7 +215,7 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
         }
     }
 
-    if (acked && !delivered) ackTimeouts_.fetch_add(1ULL, std::memory_order_relaxed);
+    if (acked && !delivered && !wait.inlineTry) ackTimeouts_.fetch_add(1ULL, std::memory_order_relaxed);
     if (!gentle && !legacyOverwrite_) return SubmitResult::Busy;
     if (legacyOverwrite_ && slot.isLoopback && ackWaitEnabled_.load(std::memory_order_relaxed)) return SubmitResult::Busy;
 

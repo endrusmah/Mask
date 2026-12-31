@@ -226,7 +226,7 @@ uint64_t ParallelOutputHub::EdgeDueTsc(
 // time the rule asked for (a stall must not squash a 20 ms press into nothing) and, in FrameSafe mode,
 // the minimum hold and gap. Order never changes. Returns false if a stop cancelled the item.
 bool ParallelOutputHub::WaitForEdgeSpacing(
-    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index) noexcept {
+    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait) noexcept {
     if (ControlsOf(item) == lane.downBits) return true;
     const bool viaWindows = NativeHidTransport::Instance().UsesWindowsInput(item);
     uint64_t base = 0ULL;
@@ -264,6 +264,7 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
             }
         }
         if (!settling && t + slack >= due) return true;
+        if (!mayWait) return false;
         if (lane.discardBefore.load(std::memory_order_acquire) > index) return false;
         if (!running_.load(std::memory_order_acquire)) return true;
         // Sleep in slices to notice a stop. The timer alone may be half a millisecond late, so the last
@@ -315,6 +316,55 @@ void ParallelOutputHub::RetryResync(DeviceLane& lane) noexcept {
     lane.resyncPending = false;
     lane.stalled       = false;
     lane.stallSinceTsc = 0ULL;
+}
+
+// A frame went out: what every path has to record, apart from the lane's own state.
+void ParallelOutputHub::NoteWritten(uint64_t benchToken, size_t items) noexcept {
+    sharedState_.benchTotalBatches.fetch_add(items, std::memory_order_release);
+    if (benchToken != 0ULL) {
+        sharedState_.benchLastCompleteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
+        sharedState_.benchLastCompleteToken.store(benchToken, std::memory_order_release);
+        sharedState_.benchCompletedCount.fetch_add(1ULL, std::memory_order_release);
+    }
+    if (sharedState_.outputFailureStreak.load(std::memory_order_relaxed) != 0U) {
+        sharedState_.outputFailureStreak.store(0U, std::memory_order_relaxed);
+    }
+}
+
+// Sends the next item from the thread that queued it. Only ever does what the lane thread would have done
+// at once: anything that needs a wait, a retry or a stop stays queued, untouched, for the lane thread.
+// The caller holds the lane's producer guard and `draining`.
+bool ParallelOutputHub::TrySendInline(DeviceLane& lane) noexcept {
+    const mask::core::OutputBatchItem* const next = lane.fifo.peek();
+    if (next == nullptr || &lane == &winKeyLane_) return false;
+    const uint64_t index = lane.popped;
+    if (lane.stalled || lane.resyncPending || (lane.inPair && lane.pairSuppressed) ||
+        (next->simulatedFlag & kNeutral) != 0U || lane.discardBefore.load(std::memory_order_acquire) > index) return false;
+    // Motion too large for one report is sent in parts, and a part must not be sent twice.
+    if (next->IsMouse() && (std::abs(next->dx) > 32'767 || std::abs(next->dy) > 32'767 ||
+                            std::abs(next->wheel) > 127 || std::abs(next->pan) > 127)) return false;
+
+    auto& transport = NativeHidTransport::Instance();
+    if (transport.UsesWindowsInput(*next) ||
+        transport.SuppressesWrites(*next, sharedState_.benchDryRunOutput.load(std::memory_order_relaxed),
+                                   sharedState_.simulateOnly.load(std::memory_order_acquire))) return false;
+    if (next->IsTransition() && !WaitForEdgeSpacing(lane, *next, index, false)) return false;
+
+    mask::core::OutputBatchItem item = *next;
+    const bool pairStart = (item.simulatedFlag & kPairStart) != 0U;
+    item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
+    if (transport.SubmitLaneItem(item, false, SubmitWait{SubmitWait::Mode::Immediate, &lane.discardBefore, index, true}) !=
+        SubmitResult::Written) return false;
+
+    lane.inPair         = pairStart;
+    lane.pairSuppressed = false;
+    (void)TakeAskedEdges(lane, item);
+    NoteEdges(lane, item);
+    lane.stallSinceTsc = 0ULL;
+    NoteWritten(item.benchToken, 1U);
+    (void)lane.fifo.try_pop(item);
+    lane.completedCount.store(++lane.popped, std::memory_order_release);
+    return true;
 }
 
 bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
@@ -441,15 +491,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             lane.resyncPending = false;
             if (!item.IsGamepad()) lane.stalled = false;
         }
-        sharedState_.benchTotalBatches.fetch_add(inRun, std::memory_order_release);
-        if (item.benchToken != 0ULL) {
-            sharedState_.benchLastCompleteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
-            sharedState_.benchLastCompleteToken.store(item.benchToken, std::memory_order_release);
-            sharedState_.benchCompletedCount.fetch_add(1ULL, std::memory_order_release);
-        }
-        if (sharedState_.outputFailureStreak.load(std::memory_order_relaxed) != 0U) {
-            sharedState_.outputFailureStreak.store(0U, std::memory_order_relaxed);
-        }
+        NoteWritten(item.benchToken, inRun);
     } else if (result != SubmitResult::Cancelled && !dryRun && !simOnly && !item.IsSimulated() &&
                (item.IsMouse() || item.IsKeyboard()) && (transport.CanReachApps() || transport.UsesWindowsInput(item))) {
         const uint32_t prev = sharedState_.outputFailureStreak.load(std::memory_order_relaxed);
@@ -465,6 +507,7 @@ void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexc
         : &lane == &kbLane_ ? L"Mask key output" : &lane == &winKeyLane_ ? L"Mask key output (Windows)" : L"Mask pad output");
     HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
 
+    AcquireSpin(lane.draining);
     for (;;) {
         if (DrainLaneItem(lane)) {
             while (DrainLaneItem(lane)) {}
@@ -475,29 +518,37 @@ void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexc
             if (!lane.fifo.empty()) continue;
         }
 
+        // From here until the lane is taken back, a producer may be sending: touch nothing but the queue's
+        // public ends.
+        if (lane.resyncPending) RetryResync(lane);
+        const DWORD parkMs = lane.resyncPending ? 5U : INFINITE;
+        ReleaseSpin(lane.draining);
         lane.laneWaiting.store(true, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         if (!lane.fifo.empty()) {
             lane.laneWaiting.store(false, std::memory_order_release);
+            AcquireSpin(lane.draining);
             continue;
         }
         if (!running_.load(std::memory_order_acquire)) {
             lane.laneWaiting.store(false, std::memory_order_release);
+            AcquireSpin(lane.draining);
             break;
         }
 
-        if (lane.resyncPending) RetryResync(lane);
         if (wakeEvent != nullptr) {
-            (void)WaitForSingleObject(wakeEvent, lane.resyncPending ? 5U : INFINITE);
+            (void)WaitForSingleObject(wakeEvent, parkMs);
         } else {
             Sleep(1U);
         }
         lane.laneWaiting.store(false, std::memory_order_release);
+        AcquireSpin(lane.draining);
     }
 
     while (DrainLaneItem(lane)) {
     }
+    ReleaseSpin(lane.draining);
 
     mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
 }
