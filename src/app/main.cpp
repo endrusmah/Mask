@@ -31,6 +31,10 @@ namespace {
             opts.bench = true;
         } else if (EqualsIgnoreCase(argv[i], L"--bench-latency")) {
             opts.bench = opts.benchLatency = true;
+        } else if (EqualsIgnoreCase(argv[i], L"--probe-delivery")) {
+            opts.bench = opts.probeDelivery = true;
+        } else if (EqualsIgnoreCase(argv[i], L"--probe-delivery-sim")) {
+            opts.bench = opts.probeDelivery = opts.probeSimulated = true;
         } else if (EqualsIgnoreCase(argv[i], L"--relaunched") || EqualsIgnoreCase(argv[i], L"--relaunch")) {
             opts.relaunched = true;
         } else if (EqualsIgnoreCase(argv[i], L"--minimized") || EqualsIgnoreCase(argv[i], L"--tray")) {

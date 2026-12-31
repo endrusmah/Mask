@@ -1141,6 +1141,12 @@ DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
 
 } // namespace
 
+bool IsOwnVirtualDevice(HANDLE hDevice) noexcept {
+    RawDeviceEntry dev{};
+    return hDevice != nullptr && LookupRawDevice(hDevice, dev) && IsVirtualRawDevice(dev) &&
+           (dev.softwareEnumerated || dev.pathNamesHidMaestro);
+}
+
 void ProcessRawInputData(const RAWINPUT& raw) noexcept {
     auto* state = GameInputGlobalContext::sharedState;
     if (state == nullptr || raw.header.hDevice == nullptr) {

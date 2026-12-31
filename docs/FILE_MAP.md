@@ -20,6 +20,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `app_engine_threads.cpp` -- Engine coordinator thread (`Pro Audio` MMCSS), `ParallelOutputHub`/`ParallelRuleScheduler` wiring, monitor bounds refresh, and startup pacing self-test.
 - `app_settings_io.cpp` -- Persistent settings synchronization, startup/elevation helpers, and data-folder/profile I/O orchestration.
 - `app_tray.cpp` -- System tray icon registration, context menu, balloon notifications, and show/hide-to-tray transitions.
+- `app_delivery_probe.cpp` -- `--probe-delivery`: times each step from Mask's write to an app seeing the key on the real virtual devices (administrator; F24 and one-step mouse moves only). `--probe-delivery-sim` checks it offline.
 - `app_selftest.cpp` -- Offline `--self-test` suite runner and `--bench` CLI harness covering all subsystems, graph modules, inspector, and canvas.
 
 ---
@@ -48,6 +49,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `macro_recorder.hpp` -- Thread-safe live keyboard/mouse transition recorder and post-capture `ActionNode` quantization/trimming tools.
 - `parallel_rule_scheduler.hpp` -- Multi-worker parallel rule scheduler executing compiled chains, composite triggers, dynamic timers, and Bezier paths with no hot-path allocations.
 - `parallel_output_hub.hpp` -- 3-lane output hub (Mouse / Keyboard / Gamepad) with dedicated output threads, 64-worker priority-tiered ownership bitmask compositor, and preemption.
+- `simulated_driver_gate.hpp` -- How the real driver's worker sleeps and is woken, for the registration rig and the simulated delivery probe.
 - `registration_rig.hpp` -- Entry points of the simulated slow-device tests and the registration benchmark.
 - `complex_sequence_engine.hpp` -- Multi-step sequence runner (up to 16 concurrent x 128 steps) and off-hot-path bridge executor (`LaunchProgram`, `RunCommand`, approval gate).
 

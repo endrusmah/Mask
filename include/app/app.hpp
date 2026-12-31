@@ -65,6 +65,8 @@ struct LaunchOptions {
     bool selfTest{false};
     bool bench{false};
     bool benchLatency{false};
+    bool probeDelivery{false};  // --probe-delivery: real virtual devices, needs administrator
+    bool probeSimulated{false}; // --probe-delivery-sim: the same on the loopback device with a pretend reader
     bool relaunched{false};
     bool startMinimized{false};
     std::wstring dataDir{};  // --data-dir <path>: isolated settings and profiles (development)
@@ -106,6 +108,9 @@ inline constexpr ULONGLONG kToastLifetimeMs    = 4500;
 inline constexpr const wchar_t* kWindowClass   = L"MaskMacroEngineWindow";
 inline constexpr const wchar_t* kWindowTitle   = L"Mask";
 inline constexpr const wchar_t* kMutexName     = L"Local\\MaskMacroEngine.SingleInstance";
+
+// app_delivery_probe.cpp
+[[nodiscard]] int RunDeliveryProbe(bool simulated) noexcept;
 
 inline constexpr float kDefaultWidthDip  = 1280.0f;
 inline constexpr float kDefaultHeightDip = 820.0f;
