@@ -134,6 +134,14 @@ public:
     }
 
     [[nodiscard]] std::vector<RigEdge> Received() { const std::lock_guard lock(queueLock_); return received_; }
+    [[nodiscard]] uint32_t Written() const { return std::atomic_ref<uint32_t>(slot_->localSeqNo).load(std::memory_order_acquire); }
+    [[nodiscard]] bool LaneAsleep() const { return Queue().laneWaiting.load(std::memory_order_acquire); }
+    // The lane thread is parked and the driver and Windows are done with everything so far.
+    [[nodiscard]] bool AtRest() {
+        const std::lock_guard lock(queueLock_);
+        return LaneAsleep() && Queue().fifo.empty() && seen_.load() == Written() && queue_.empty() && !readerBusy_ &&
+            slot_->ledger.Outstanding() == 0U;
+    }
     [[nodiscard]] double NowMs() const { return std::chrono::duration<double, std::milli>(Clock::now() - start_).count(); }
     [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
     [[nodiscard]] uint32_t Repeats() const noexcept { return repeats_.load(); }
@@ -168,6 +176,8 @@ public:
     std::unique_ptr<ParallelOutputHub> hub{};
 
 private:
+    [[nodiscard]] ParallelOutputHub::DeviceLane& Queue() const { return cfg_.keyboard ? hub->kbLane_ : hub->mouseLane_; }
+
     // As the real driver: reads whatever the section holds now, then tells HID class.
     void DriverMain() {
         // The real driver host and Windows' input thread both outrank ordinary threads.
@@ -547,6 +557,38 @@ namespace {
     return Fail("lost swaps count both keys", true);
 }
 
+// A device as slow as the real one, and a lane at rest: each press is with the driver before the call that
+// made it returns, the lane thread sleeps on, and nothing is lost, doubled or reordered.
+[[nodiscard]] bool SentByTheCaller(bool keyboard) {
+    RigConfig cfg{};
+    cfg.keyboard = keyboard;
+    cfg.driverUs = 100U;
+    cfg.readerUs = 20U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("own thread: start", keyboard);
+    constexpr uint32_t kTaps = 150U;
+    uint32_t direct = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < kTaps && ok; ++i) {
+        for (const bool down : {true, false}) {
+            const auto until = Clock::now() + std::chrono::milliseconds(200);
+            while (!rig.AtRest() && Clock::now() < until) _mm_pause();
+            const uint32_t before = rig.Written();
+            ok = ok && (down ? rig.hub->SetKeyDown(1U, 1U, rig.Vk(i)) : rig.hub->SetKeyUp(1U, 1U, rig.Vk(i)));
+            if (rig.Written() != before && rig.LaneAsleep()) ++direct;
+        }
+    }
+    // The same again without waiting, so sending here and by the lane thread take turns.
+    for (uint32_t i = kTaps; i < 2U * kTaps && ok; ++i) {
+        ok = rig.Tap(i);
+        if (i % 7U == 0U) BusyWaitUs(500U);
+    }
+    ok = ok && rig.Drain(3000U) && rig.ReceivedExactly(2U * kTaps);
+    if (ok && direct > kTaps && rig.LostDelta() == 0U && rig.SentDelta() == 4ULL * kTaps) return true;
+    std::printf("    ok %d, %u of %u sent by the caller, received %zu\n", ok ? 1 : 0, direct, 2U * kTaps, rig.Received().size());
+    return Fail("sent by the calling thread", keyboard);
+}
+
 // E toggles an endless loop of one timed key press, as the graph compiler emits it ("hold for" has no
 // pause between a release and the next press). Runs through the real scheduler, hub and transport.
 class ToggleFlow {
@@ -923,7 +965,7 @@ bool RunRegistrationSelfTest() noexcept {
                 !PacedBlind("no ACK, no confirmation", noAck, 60U) ||
                 !NothingLost("full lane", full, 2'500U) ||
                 !StopDuringStall(keyboard) || !SilentDropIsCounted(keyboard) ||
-                !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
+                !SentByTheCaller(keyboard) || !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
         }
         for (const uint32_t delayUs : {50U, 3'000U, 8'000U}) {
             if (!RateFromFirstPress(5.0, 0.0, delayUs, 0U) || !RateFromFirstPress(3.0, 2.0, delayUs, 0U)) return false;
