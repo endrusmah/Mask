@@ -212,6 +212,8 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
     monJobs.reserve(mask::runtime::kMaxScreenRoiSensors + mask::core::kMaxColorTriggers + 1);
     std::vector<DxgiDesktopCapture::RoiCopyRequest> batchReqs;
     batchReqs.reserve(monJobs.capacity());
+    std::array<std::vector<DxgiDesktopCapture::RoiCopyRequest>, kMaxMonitors> watched; // every area looked at
+    for (auto& areas : watched) areas.reserve(monJobs.capacity());
 
     struct CompiledRoiDispatchInfo {
         bool    armed{false};
@@ -727,6 +729,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
 
             monJobs.clear();
             batchReqs.clear();
+            watched[mu].clear();
 
             auto computeCompiledPatchBounds = [&](
                 const mask::runtime::CompiledScreenRoi& roi,
@@ -824,6 +827,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     }
                 }
                 monJobs.push_back(job);
+                watched[mu].push_back({pLeft, pTop, pW, pH, static_cast<uint8_t>(m), nullptr});
             };
 
             // 1. Collect capture jobs on this monitor
@@ -1060,7 +1064,9 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
 
         publishRois(); // also when no monitor was looked at
         for (size_t m = 0U; m < kMaxMonitors; ++m) {
-            if (heldFrames[m] < kMaxMonitors) captures[m].ReleaseAcquiredFrame(heldFrames[m]);
+            if (heldFrames[m] >= kMaxMonitors) continue;
+            captures[m].ExpectChange(heldFrames[m], watched[m].data(), watched[m].size());
+            captures[m].ReleaseAcquiredFrame(heldFrames[m]);
         }
 
         // Publish 15x15 live preview snapshot via lock-free seqlock

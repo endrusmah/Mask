@@ -43,6 +43,7 @@
 #include <iterator>
 #include <memory>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace mask::triggers::pixel_internal {
@@ -242,6 +243,19 @@ public:
         return (slotIdx < outputCount_) && outputs_[slotIdx].lastFrameHadPixelChange;
     }
 
+    // Reading the list of changed areas takes time. If a watched area changed in one frame it most likely changes in
+    // the next too: that frame is copied at once, and the list, which then only decides this again, is read
+    // while the graphics card works. Call with the frame still held.
+    void ExpectChange(size_t slotIdx, const RoiCopyRequest* areas, size_t count) noexcept {
+        if (slotIdx >= outputCount_ || !outputs_[slotIdx].lastFrameHadPixelChange) return;
+        auto& slot = outputs_[slotIdx];
+        if (slot.pendingListBytes != 0U) ReadChangedAreas(slotIdx, std::exchange(slot.pendingListBytes, 0U));
+        slot.changeExpected = false;
+        for (size_t i = 0U; i < count && !slot.changeExpected; ++i)
+            slot.changeExpected = DoesRectIntersectDirty(slotIdx, areas[i].screenLeft, areas[i].screenTop,
+                                                         areas[i].reqWidth, areas[i].reqHeight);
+    }
+
     [[nodiscard]] bool DoesRectIntersectDirty(
         size_t slotIdx,
         int32_t screenLeft,
@@ -299,9 +313,15 @@ private:
         bool                    lastFrameHadPixelChange{false};
         bool                    inSystemMemory{false};
         bool                    hasValidDirtyRects{false};
+        bool                    changeExpected{false}; // the last frame changed a watched area
+        UINT                    pendingListBytes{0};   // size of a list of changed areas not read yet
+        int64_t                 presentQpc{0};
     };
 
+    void ReadChangedAreas(size_t slotIdx, UINT listBytes) noexcept;
+
     [[nodiscard]] HRESULT MapStagingWithSpin(
+        size_t slotIdx,
         ID3D11Texture2D* tex,
         uint64_t spinBudgetUs,
         D3D11_MAPPED_SUBRESOURCE& outMapped

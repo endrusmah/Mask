@@ -409,34 +409,16 @@ DxgiDesktopCapture::AcquireStatus DxgiDesktopCapture::AcquireMonitorFrame(
     const bool hadEverGotFrame = slot.everGotFrame;
     const bool hadPixelChange  = (frameInfo.LastPresentTime.QuadPart != 0 || !hadEverGotFrame);
 
-    slot.hasValidDirtyRects = false;
+    slot.hasValidDirtyRects = false; // reads as "anything may have changed"
     dirtyRectCount_         = 0U;
     moveRectCount_          = 0U;
     dirtyRectsSlotIdx_      = kMaxMonitors;
-    // The buffers never grow here. A list too long for them (or a nonsense size from a driver) is
-    // skipped, which reads as "anything may have changed".
-    if (hadEverGotFrame && frameInfo.TotalMetadataBufferSize > 0U &&
-        frameInfo.TotalMetadataBufferSize <= kMaxMetadataBytes) {
-        UINT moveRectsSize = 0U;
-        const HRESULT moveHr = slot.dup->GetFrameMoveRects(
-            static_cast<UINT>(moveRects_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)),
-            moveRects_.data(),
-            &moveRectsSize
-        );
-        if (SUCCEEDED(moveHr) && (moveRectsSize % sizeof(DXGI_OUTDUPL_MOVE_RECT)) == 0U) {
-            const size_t moveCount = static_cast<size_t>(moveRectsSize) / sizeof(DXGI_OUTDUPL_MOVE_RECT);
-            UINT dirtyRectsSize = 0U;
-            const HRESULT dirtyHr = slot.dup->GetFrameDirtyRects(
-                static_cast<UINT>(dirtyRects_.size() * sizeof(RECT)),
-                dirtyRects_.data(),
-                &dirtyRectsSize
-            );
-            if (SUCCEEDED(dirtyHr) && (dirtyRectsSize % sizeof(RECT)) == 0U) {
-                moveRectCount_          = (std::min)(moveCount, moveRects_.size());
-                dirtyRectCount_         = (std::min)(static_cast<size_t>(dirtyRectsSize) / sizeof(RECT), dirtyRects_.size());
-                slot.hasValidDirtyRects = true;
-                dirtyRectsSlotIdx_      = idx;
-            }
+    slot.pendingListBytes   = 0U;
+    if (hadEverGotFrame && frameInfo.TotalMetadataBufferSize > 0U) {
+        if (hadPixelChange && slot.changeExpected) {
+            slot.pendingListBytes = frameInfo.TotalMetadataBufferSize;
+        } else {
+            ReadChangedAreas(idx, frameInfo.TotalMetadataBufferSize);
         }
     }
 
@@ -456,8 +438,27 @@ DxgiDesktopCapture::AcquireStatus DxgiDesktopCapture::AcquireMonitorFrame(
     slot.frameAcquired           = true;
     slot.everGotFrame            = true;
     slot.lastFrameHadPixelChange = hadPixelChange;
+    slot.presentQpc              = frameInfo.LastPresentTime.QuadPart;
     outSlotIdx                   = idx;
     return AcquireStatus::FrameReady;
+}
+
+// The buffers never grow here. A list too long for them (or a nonsense size from a driver) is skipped, which
+// reads as "anything may have changed".
+void DxgiDesktopCapture::ReadChangedAreas(size_t slotIdx, UINT listBytes) noexcept {
+    auto& slot = outputs_[slotIdx];
+    if (slot.dup == nullptr || listBytes > kMaxMetadataBytes) return;
+    UINT moveBytes = 0U, dirtyBytes = 0U;
+    if (FAILED(slot.dup->GetFrameMoveRects(static_cast<UINT>(moveRects_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)),
+                                           moveRects_.data(), &moveBytes)) ||
+        (moveBytes % sizeof(DXGI_OUTDUPL_MOVE_RECT)) != 0U ||
+        FAILED(slot.dup->GetFrameDirtyRects(static_cast<UINT>(dirtyRects_.size() * sizeof(RECT)),
+                                            dirtyRects_.data(), &dirtyBytes)) ||
+        (dirtyBytes % sizeof(RECT)) != 0U) return;
+    moveRectCount_          = (std::min)(static_cast<size_t>(moveBytes) / sizeof(DXGI_OUTDUPL_MOVE_RECT), moveRects_.size());
+    dirtyRectCount_         = (std::min)(static_cast<size_t>(dirtyBytes) / sizeof(RECT), dirtyRects_.size());
+    slot.hasValidDirtyRects = true;
+    dirtyRectsSlotIdx_      = slotIdx;
 }
 
 bool DxgiDesktopCapture::TryCopyRoiBatchViaMapDesktopSurface(
@@ -642,7 +643,7 @@ bool DxgiDesktopCapture::CopyRoiBatchFromAcquiredFrame(
             }
 
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            const HRESULT mapHr = MapStagingWithSpin(atomicStagingTex_, kReadbackSpinUs, mapped);
+            const HRESULT mapHr = MapStagingWithSpin(slotIdx, atomicStagingTex_, kReadbackSpinUs, mapped);
             if (FAILED(mapHr) || mapped.pData == nullptr) {
                 return false;
             }
@@ -721,7 +722,7 @@ bool DxgiDesktopCapture::CopyRoiBatchFromAcquiredFrame(
         }
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const HRESULT mapHr = MapStagingWithSpin(stagingTex_, kReadbackSpinUs, mapped);
+        const HRESULT mapHr = MapStagingWithSpin(slotIdx, stagingTex_, kReadbackSpinUs, mapped);
         if (FAILED(mapHr) || mapped.pData == nullptr) {
             return false;
         }
@@ -786,6 +787,7 @@ void DxgiDesktopCapture::ReleaseAcquiredFrame(size_t slotIdx) noexcept {
 }
 
 HRESULT DxgiDesktopCapture::MapStagingWithSpin(
+    size_t slotIdx,
     ID3D11Texture2D* tex,
     uint64_t spinBudgetUs,
     D3D11_MAPPED_SUBRESOURCE& outMapped
@@ -793,6 +795,9 @@ HRESULT DxgiDesktopCapture::MapStagingWithSpin(
     // Asking for the copy itself sees it done sooner than a query placed behind it. The budget outlasts nearly
     // every copy: once this thread sleeps in Map, waking up alone costs more than the rest of the check.
     context_->Flush();
+    if (auto& slot = outputs_[slotIdx]; slot.pendingListBytes != 0U) {
+        ReadChangedAreas(slotIdx, std::exchange(slot.pendingListBytes, 0U));
+    }
     HRESULT mapHr = context_->Map(tex, 0U, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &outMapped);
     if (mapHr == DXGI_ERROR_WAS_STILL_DRAWING) {
         const uint64_t spinStartUs = QueryMonotonicUs();
