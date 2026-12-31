@@ -14,6 +14,8 @@ using namespace pixel_internal;
 
 namespace {
 
+constexpr uint64_t kDueSpinUs = 700ULL;
+
 void PushAuxCommandToShared(
     mask::core::EngineSharedState& sharedState,
     const mask::core::AuxOutputCommand& cmd
@@ -927,6 +929,8 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             if (!batchReqs.empty()) (void)CaptureGdiBatch(gdi, batchReqs.data(), batchReqs.size());
 
             // 4. CPU color / template evaluation
+            const uint64_t shownUs = (status == DxgiDesktopCapture::AcquireStatus::FrameReady)
+                ? dxgi.FrameShownUs(dxgiSlotIdx) : 0ULL;
             for (const auto& job : monJobs) {
                 if (job.sharedCapture) {
                     // The root job was captured earlier in this pass. Copy only this
@@ -1011,6 +1015,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     rts.cachedDecision = info.armed && !suppressed && rts.cachedPatch.valid && !info.isPreviewTarget;
                     rts.decisionX = info.screenX;
                     rts.decisionY = info.screenY;
+                    rts.frameUs   = shownUs;
                     EvaluateCompiledRoiSlot(
                         roi,
                         localSnapshot.get(),
@@ -1171,6 +1176,20 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             }
         } else if ((anyLegacyEnabled || anyCompiledRoiEnabled) && !paused && !previewOn) {
             waitUs = 4'000U;
+        }
+        // A delayed press is due soon: a timer can be half a millisecond late, so stay awake for the last stretch.
+        if (anyDelaySoon) {
+            uint64_t dueUs = ~0ULL;
+            for (const auto& rts : roiRuntimes) {
+                if (rts.reactionPending) dueUs = (std::min)(dueUs, rts.reactionFireAtUs);
+            }
+            const uint64_t fromUs = QueryMonotonicUs();
+            if (dueUs != ~0ULL && dueUs <= fromUs + kDueSpinUs) {
+                while (QueryMonotonicUs() < dueUs && !stopRequested_.load(std::memory_order_relaxed)) _mm_pause();
+                continue;
+            }
+            // Until then look for new frames at the usual pace, but wake early enough for that stretch.
+            if (dueUs != ~0ULL) waitUs = static_cast<uint32_t>((std::min<uint64_t>)(waitUs, dueUs - fromUs - kDueSpinUs));
         }
         WaitForNextTick(waitTimer, waitUs);
     }

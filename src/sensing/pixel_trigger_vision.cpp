@@ -1042,11 +1042,14 @@ void EvaluateCompiledRoiSlot(
                     const uint64_t span = (hi >= lo) ? (hi - lo + 1ULL) : 1ULL;
                     chosenUs            = lo + (NextReactionPrng(rts.prngState) % span);
                 }
-                if (chosenUs == 0ULL) {
+                // The delay counts from when the frame was shown, not from when it had been read back.
+                const uint64_t shownUs = (rts.frameUs != 0ULL && rts.frameUs <= evalUs && evalUs - rts.frameUs < 50'000ULL)
+                    ? rts.frameUs : evalUs;
+                if (shownUs + chosenUs <= evalUs) {
                     publishNow();
                 } else {
                     rts.reactionPending  = true;
-                    rts.reactionFireAtUs = evalUs + chosenUs;
+                    rts.reactionFireAtUs = shownUs + chosenUs;
                 }
             } else if (evalUs >= rts.reactionFireAtUs) {
                 publishNow();

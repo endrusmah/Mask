@@ -68,19 +68,22 @@ inline void SafeRelease(T*& ptr) noexcept {
     return raw != 0;
 }
 
-[[nodiscard]] inline uint64_t QueryMonotonicUs() noexcept {
+[[nodiscard]] inline uint64_t QpcToUs(uint64_t ticks) noexcept {
     static const int64_t kQpf = []() noexcept {
         LARGE_INTEGER f{};
         QueryPerformanceFrequency(&f);
         return (f.QuadPart > 0) ? f.QuadPart : 10'000'000LL;
     }();
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const uint64_t ticks = static_cast<uint64_t>(now.QuadPart);
     const uint64_t freq  = static_cast<uint64_t>(kQpf);
     const uint64_t sec   = ticks / freq;
     const uint64_t rem   = ticks % freq;
     return sec * 1'000'000ULL + (rem * 1'000'000ULL) / freq;
+}
+
+[[nodiscard]] inline uint64_t QueryMonotonicUs() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return QpcToUs(static_cast<uint64_t>(now.QuadPart));
 }
 
 // =====================================================================================
@@ -237,6 +240,12 @@ public:
 
     [[nodiscard]] bool IsSlotAlive(size_t slotIdx) const noexcept {
         return IsReady() && (slotIdx < outputCount_) && outputs_[slotIdx].valid && (outputs_[slotIdx].dup != nullptr);
+    }
+
+    // When the frame being held was shown, on the QueryMonotonicUs clock; 0 if Windows did not say.
+    [[nodiscard]] uint64_t FrameShownUs(size_t slotIdx) const noexcept {
+        return slotIdx < outputCount_ && outputs_[slotIdx].presentQpc > 0
+            ? QpcToUs(static_cast<uint64_t>(outputs_[slotIdx].presentQpc)) : 0ULL;
     }
 
     [[nodiscard]] bool LastFrameHadPixelChange(size_t slotIdx) const noexcept {
@@ -616,6 +625,7 @@ struct CompiledRoiRuntime {
     bool     reactionPending{false};
     uint64_t reanchorAtUs{0};
     uint64_t reactionFireAtUs{0};
+    uint64_t frameUs{0}; // when the frame being checked was shown; 0 if unknown
     uint64_t prngState{0xD1B54A32D192ED03ULL};
     uint64_t triggersFired{0};
     uint32_t lastPipelineUs{0};
