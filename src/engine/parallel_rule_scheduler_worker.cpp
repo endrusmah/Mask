@@ -63,11 +63,13 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                 slot.exclusiveMouseLockHeld = false;
                 ReleaseMomentaryLayers(slot.momentaryLayerMask);
 
+                const uint64_t pendingBit = 1ULL << (ruleIdx & 63U);
                 const bool cancelled = slot.stopRequested.load(std::memory_order_acquire) ||
                                        (slot.cancelGen.load(std::memory_order_acquire) != myCancelGen);
                 if (!cancelled &&
                     ruleIdx < kMaxCompiledTrackedRules &&
-                    rulePendingQueue_[ruleIdx].exchange(false, std::memory_order_acq_rel)) {
+                    (rulePendingBits_[ruleIdx >> 6U].load(std::memory_order_acquire) & pendingBit) != 0ULL &&
+                    (rulePendingBits_[ruleIdx >> 6U].fetch_and(~pendingBit, std::memory_order_acq_rel) & pendingBit) != 0ULL) {
                     if (!sharedState_.automationPaused.load(std::memory_order_acquire) &&
                         !TriggersSuppressed() &&
                         snap->generation == cachedSnapshotGen_.load(std::memory_order_acquire)) {

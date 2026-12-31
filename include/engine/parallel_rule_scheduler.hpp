@@ -469,7 +469,7 @@ private:
     std::array<std::atomic<int64_t>, kMaxVarSlots>              vars_{};
     std::array<std::atomic<uint64_t>, kMaxCooldownSlots>        cooldownExpireTsc_{};
     std::array<uint64_t, kMaxCompiledTrackedRules>              ruleCooldownExpireTsc_{};
-    std::array<std::atomic<bool>, kMaxCompiledTrackedRules>     rulePendingQueue_{};
+    std::array<std::atomic<uint64_t>, 4>                        rulePendingBits_{}; // Queue policy: run once more when done
     std::array<uint64_t, 4>                                     ruleToggleBits_{};
     std::array<uint64_t, 4>                                     holdArmedBits_{};
     std::array<uint64_t, 4>                                     compositePrevActiveBits_{};

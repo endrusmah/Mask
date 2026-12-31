@@ -359,14 +359,14 @@ void ParallelRuleScheduler::TriggerRuleChain(
 
             case mask::rules::ConcurrencyPolicy::Queue:
                 if (ruleIndex < kMaxCompiledTrackedRules) {
-                    rulePendingQueue_[ruleIndex].store(true, std::memory_order_release);
+                    rulePendingBits_[ruleIndex >> 6U].fetch_or(1ULL << (ruleIndex & 63U), std::memory_order_release);
                 }
                 return;
 
             case mask::rules::ConcurrencyPolicy::Cancel:
                 CancelWorkersForRule(ruleIndex, false);
                 if (ruleIndex < kMaxCompiledTrackedRules) {
-                    rulePendingQueue_[ruleIndex].store(false, std::memory_order_release);
+                    rulePendingBits_[ruleIndex >> 6U].fetch_and(~(1ULL << (ruleIndex & 63U)), std::memory_order_release);
                 }
                 return;
 

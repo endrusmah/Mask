@@ -148,8 +148,8 @@ void ParallelRuleScheduler::AbortAllWorkers() noexcept {
     for (auto& gtr : gamepadTimedReleases_) {
         gtr = GamepadTimedRelease{};
     }
-    for (auto& pq : rulePendingQueue_) {
-        pq.store(false, std::memory_order_release);
+    for (auto& word : rulePendingBits_) {
+        word.store(0ULL, std::memory_order_release);
     }
     holdArmedBits_.fill(0ULL);
     compositePrevActiveBits_.fill(0ULL);
