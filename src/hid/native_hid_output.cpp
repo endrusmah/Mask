@@ -207,6 +207,7 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         // Written only under spinGuard: no locked add needed.
         slot.sentEdges.store(slot.sentEdges.load(std::memory_order_relaxed) + edges.total, std::memory_order_relaxed);
         slot.unacceptedEdges.store(edges.total, std::memory_order_relaxed);
+        slot.unacceptedUnseen = edges.total - edges.confirmable;
     }
     std::atomic_ref<uint32_t>(slot.localSeqNo).store(evenSeq, std::memory_order_release);
     std::atomic_ref<uint32_t>(shm->seqNo).store(evenSeq, std::memory_order_release);
@@ -240,6 +241,8 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
 
+        // The new sequence number must be visible before we ask whether the companion is parked.
+        if (hCEv != nullptr) std::atomic_thread_fence(std::memory_order_seq_cst);
         if (hCEv != nullptr &&
             (std::atomic_ref<uint32_t>(sig->companionCaps).load(std::memory_order_acquire) & 1U) != 0U &&
             std::atomic_ref<int32_t>(sig->companionParked).load(std::memory_order_acquire) == 0) {

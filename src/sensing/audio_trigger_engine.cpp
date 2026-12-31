@@ -42,6 +42,8 @@ inline constexpr double kSilenceFloorDb     = -96.0;
 inline constexpr int32_t kSilenceFloorDbX100 = -9600;
 inline constexpr uint64_t kWasapiRetryUs    = 500'000ULL;
 inline constexpr uint64_t kSilentDecayUs    = 40'000ULL;
+inline constexpr uint64_t kMaxSilentStepUs  = 100'000ULL;
+inline constexpr uint64_t kDefaultDeviceCheckUs = 1'000'000ULL;
 
 // Standard GUIDs for WAVE_FORMAT_EXTENSIBLE without needing <ksmedia.h> include-order workarounds
 inline constexpr GUID kSubFormatPcm = {
@@ -637,6 +639,25 @@ public:
         return true;
     }
 
+    // True once Windows plays through another default device than the one being listened to. Without
+    // this the old one keeps capturing silence for as long as it stays plugged in.
+    [[nodiscard]] bool DefaultDeviceChanged() const noexcept {
+        if (!IsReady()) return false;
+        IMMDevice* now = nullptr;
+        if (FAILED(enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &now)) || now == nullptr) {
+            SafeRelease(now);
+            return false;
+        }
+        LPWSTR nowId = nullptr;
+        LPWSTR ourId = nullptr;
+        const bool changed = SUCCEEDED(now->GetId(&nowId)) && SUCCEEDED(device_->GetId(&ourId)) &&
+                             nowId != nullptr && ourId != nullptr && wcscmp(nowId, ourId) != 0;
+        CoTaskMemFree(nowId);
+        CoTaskMemFree(ourId);
+        SafeRelease(now);
+        return changed;
+    }
+
     enum class DrainStatus : uint8_t {
         GotAudio      = 0,
         NoPackets     = 1,
@@ -874,6 +895,8 @@ DWORD WINAPI AudioTriggerEngine::WorkerThreadProc(LPVOID param) noexcept {
 void AudioTriggerEngine::WorkerLoop() noexcept {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInited = SUCCEEDED(comHr);
+    // Fading filters end in denormal numbers, which are very slow to compute with: treat them as zero.
+    _mm_setcsr(_mm_getcsr() | 0x8040U);
 
     {
         WasapiLoopbackCapture loopback{};
@@ -896,6 +919,7 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
         std::array<uint64_t, 4> prevPublishedMatched{};
         bool hasPublishedMatched = false;
         uint64_t lastPacketUs    = 0ULL;
+        uint64_t deviceCheckedUs = 0ULL;
         AudioDspPipeline::BandLevelsDbX100 latestLevels{};
 
         DWORD mmcssTask     = 0U;
@@ -982,6 +1006,13 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
             }
 
             const uint64_t nowUs = QueryMonotonicUs();
+            if (nowUs - deviceCheckedUs >= kDefaultDeviceCheckUs) {
+                deviceCheckedUs = nowUs;
+                if (loopback.DefaultDeviceChanged()) {
+                    loopback.Shutdown();
+                    dsp.ResetFilters();
+                }
+            }
             if (!loopback.EnsureStarted(nowUs)) {
                 setAudioThreadPriority(false);
                 ClearPublishedAudioState();
@@ -1033,7 +1064,9 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
                     lastPacketUs = nowUs;
                 } else if ((nowUs - lastPacketUs) >= kSilentDecayUs) {
                     const uint32_t sr         = (std::max<uint32_t>)(8000U, loopback.SampleRateHz());
-                    const size_t silentFrames = static_cast<size_t>(sr / 100U); // 10ms silent flush
+                    // Nothing is playing, so nothing arrives: account for all the time since the last look.
+                    const uint64_t silentUs   = (std::min)(nowUs - lastPacketUs, kMaxSilentStepUs);
+                    const size_t silentFrames = static_cast<size_t>(sr * silentUs / 1'000'000ULL);
                     latestLevels              = dsp.ProcessSilenceBlock(silentFrames);
                     for (size_t b = 0U; b < 4U; ++b) {
                         sharedState_.audioPeakDbX100[b].store(latestLevels.dbX100[b], std::memory_order_release);
@@ -1041,7 +1074,7 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
                     dsp.EvaluateConditions(
                         localSnapshot.get(),
                         latestLevels,
-                        10'000ULL,
+                        silentUs,
                         paused || suppressed,
                         matchedBits
                     );

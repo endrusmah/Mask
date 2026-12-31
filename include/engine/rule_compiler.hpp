@@ -466,6 +466,8 @@ public:
 private:
     mutable SRWLOCK                             lock_ = SRWLOCK_INIT;
     std::shared_ptr<const CompiledRuleSnapshot> currentSnapshot_{};
+    // Replaced snapshots, kept until no engine thread holds them so the publisher frees them, not a worker.
+    std::vector<std::shared_ptr<const CompiledRuleSnapshot>> retired_{};
     alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> publishedGen_{0ULL};
     alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> roiGen_{0ULL};
     std::array<std::atomic<uint64_t>, 4>                      roiMatchedBits_{};

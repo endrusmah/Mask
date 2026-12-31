@@ -1,7 +1,21 @@
 #include "core/watchdog.hpp"
 #include "engine/parallel_output_hub.hpp"
 
+#include <realtimeapiset.h>
+#include <algorithm>
+
 namespace mask::safety {
+
+namespace {
+
+// Time awake, in 100 ns steps. Stands still while the PC sleeps.
+[[nodiscard]] uint64_t AwakeTime100Ns() noexcept {
+    ULONGLONG t = 0;
+    (void)QueryUnbiasedInterruptTime(&t);
+    return t;
+}
+
+} // namespace
 
 std::atomic<Watchdog*> Watchdog::s_activeWatchdogInstance{nullptr};
 
@@ -150,18 +164,23 @@ void Watchdog::WatchdogThreadMain() noexcept {
     const HANDLE wakeEvent = mask::input::GameInputGlobalContext::watchdogWakeEvent;
 
     uint64_t lastHeartbeat = sharedState_.heartbeatCounter.load(std::memory_order_acquire);
-    DWORD    silentTicks   = 0;
+    uint64_t lastLook      = AwakeTime100Ns();
+    uint64_t silent100Ns   = 0;
     bool     stallReported = false;
 
     while (watchdogRunning_.load(std::memory_order_acquire) &&
            sharedState_.engineRunning.load(std::memory_order_acquire)) {
 
-        bool fullTick = true;
         if (wakeEvent != nullptr) {
-            fullTick = (WaitForSingleObject(wakeEvent, kTickMs) == WAIT_TIMEOUT);
+            (void)WaitForSingleObject(wakeEvent, kTickMs);
         } else {
             Sleep(kTickMs);
         }
+        // Go by the clock, so early wakes cannot hide a stall. One look counts for two ticks at most:
+        // when the whole PC froze, the engine gets a chance to run before it is called stuck.
+        const uint64_t look = AwakeTime100Ns();
+        const uint64_t sinceLook = (std::min<uint64_t>)(look - lastLook, 2ULL * kTickMs * 10'000ULL);
+        lastLook = look;
 
         // 1. Physical Emergency Panic Chord (L-Ctrl + R-Ctrl + Esc)
         if (sharedState_.emergencyPanicTriggered.exchange(false, std::memory_order_acq_rel)) {
@@ -173,12 +192,12 @@ void Watchdog::WatchdogThreadMain() noexcept {
         const uint64_t currentHeartbeat = sharedState_.heartbeatCounter.load(std::memory_order_acquire);
         if (currentHeartbeat != lastHeartbeat) {
             lastHeartbeat = currentHeartbeat;
-            silentTicks   = 0;
+            silent100Ns   = 0;
             stallReported = false;
-        } else if (currentHeartbeat > 0 && fullTick) {
-            ++silentTicks;
-            const DWORD timeoutMs = static_cast<DWORD>(watchdogTimeoutMs_.load(std::memory_order_acquire));
-            if (!stallReported && silentTicks * kTickMs >= timeoutMs) {
+        } else if (currentHeartbeat > 0) {
+            silent100Ns += sinceLook;
+            const uint64_t timeoutMs = watchdogTimeoutMs_.load(std::memory_order_acquire);
+            if (!stallReported && silent100Ns >= timeoutMs * 10'000ULL) {
                 stallReported = true;
                 SafeStop(mask::core::SafeStopReason::EngineStall);
             }
@@ -214,6 +233,21 @@ bool Watchdog::RunWatchdogSelfTest() noexcept {
         s_stopCount.fetch_add(1U, std::memory_order_acq_rel);
     };
 
+    // Step 2 needs the wake event. The app may own one already.
+    HANDLE& wake = mask::input::GameInputGlobalContext::watchdogWakeEvent;
+    const bool ownWake = wake == nullptr;
+    if (ownWake) wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    struct WakeGuard {
+        HANDLE& event;
+        bool own;
+        ~WakeGuard() {
+            if (own && event != nullptr) {
+                (void)CloseHandle(event);
+                event = nullptr;
+            }
+        }
+    } wakeGuard{wake, ownWake}; // outlives the watchdog below
+
     Watchdog wd(state, onStop, 50U); // clamps to 100 ms
     if (wd.GetTimeoutMs() != 100U) {
         return false;
@@ -244,17 +278,32 @@ bool Watchdog::RunWatchdogSelfTest() noexcept {
         return false;
     }
 
-    // 2. Panic chord verification
+    // 2. A stall is still noticed while something keeps waking the watchdog
+    state.automationPaused.store(false, std::memory_order_release);
+    state.heartbeatCounter.store(2ULL, std::memory_order_release);
+    for (int i = 0; i < 100 && s_stopCount.load(std::memory_order_acquire) < 2U; ++i) {
+        mask::input::WakeWatchdog();
+        Sleep(5);
+    }
+    if (s_stopCount.load(std::memory_order_acquire) != 2U ||
+        s_lastReason.load(std::memory_order_acquire) != static_cast<uint8_t>(mask::core::SafeStopReason::EngineStall)) {
+        state.engineRunning.store(false, std::memory_order_release);
+        wd.Stop(false);
+        transport.Shutdown(false);
+        return false;
+    }
+
+    // 3. Panic chord verification
     state.automationPaused.store(false, std::memory_order_release);
     state.syntheticHeldState['W'].store(1U, std::memory_order_release);
     state.emergencyPanicTriggered.store(true, std::memory_order_release);
     for (int i = 0; i < 20; ++i) {
-        if (s_stopCount.load(std::memory_order_acquire) >= 2U) {
+        if (s_stopCount.load(std::memory_order_acquire) >= 3U) {
             break;
         }
         Sleep(10);
     }
-    const bool panicOk = (s_stopCount.load(std::memory_order_acquire) >= 2U) &&
+    const bool panicOk = (s_stopCount.load(std::memory_order_acquire) >= 3U) &&
                          (s_lastReason.load(std::memory_order_acquire) == static_cast<uint8_t>(mask::core::SafeStopReason::PanicChord)) &&
                          state.automationPaused.load(std::memory_order_acquire) &&
                          (state.syntheticHeldState['W'].load(std::memory_order_acquire) == 0U);

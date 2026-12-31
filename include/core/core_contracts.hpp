@@ -597,21 +597,6 @@ public:
         return DrainSince(cursor, outBuffer, maxOut);
     }
 
-    void Clear() noexcept {
-        const uint64_t head = writeSeq.load(std::memory_order_acquire);
-        for (auto& s : slots) {
-            while (s.writing.exchange(1U, std::memory_order_acquire) != 0U) {}
-            const uint64_t cur = s.seq.load(std::memory_order_relaxed);
-            s.seq.store(cur + 1ULL, std::memory_order_release);
-            s.ticket = 0ULL;
-            s.event  = InspectorEvent{};
-            s.seq.store(0ULL, std::memory_order_release);
-            s.writing.store(0U, std::memory_order_release);
-        }
-        (void)head;
-        writeSeq.store(0ULL, std::memory_order_release);
-    }
-
     [[nodiscard]] uint64_t WriteSeq() const noexcept {
         return writeSeq.load(std::memory_order_acquire);
     }

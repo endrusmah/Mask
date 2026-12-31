@@ -4,6 +4,9 @@
 
 #include "parallel_output_internal.hpp"
 
+#include <bit>
+#include <numeric>
+
 namespace mask::hid {
 
 using namespace output_hub_internal;
@@ -280,6 +283,15 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
     }
 }
 
+// How many keys or buttons this item changes compared with the item before it.
+uint32_t ParallelOutputHub::TakeAskedEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
+    const auto now = ControlsOf(item);
+    uint32_t edges = 0U;
+    for (size_t w = 0; w < now.size(); ++w) edges += static_cast<uint32_t>(std::popcount(now[w] ^ lane.askedBits[w]));
+    lane.askedBits = now;
+    return edges;
+}
+
 void ParallelOutputHub::NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
     const auto now = ControlsOf(item);
     if (now == lane.downBits) return;
@@ -341,6 +353,8 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
     SubmitResult result = SubmitResult::Cancelled;
     size_t inRun = 1U; // items this submit covers
     size_t sentRun = 0U;
+    std::array<uint32_t, WindowsInput::kMaxRun> asked{}; // edges of each item in the run
+    asked[0] = TakeAskedEdges(lane, item);
     if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, index)) {
         // Keys on their way to Windows: whatever else is waiting and due now shares the call. Every press
         // and release stays its own event, in order.
@@ -366,6 +380,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
                 lane.inPair = (run[inRun].simulatedFlag & kPairStart) != 0U;
                 run[inRun].simulatedFlag &= static_cast<uint8_t>(~kPairStart);
                 whole = run[inRun];
+                asked[inRun] = TakeAskedEdges(lane, whole);
                 NoteEdges(lane, whole);
                 ++inRun;
             }
@@ -400,7 +415,9 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             break;
         }
         if (result == SubmitResult::Busy || result == SubmitResult::Unavailable) {
-            if (item.IsTransition() && !item.IsGamepad()) transport.CountLost(role, static_cast<uint32_t>(inRun - sentRun));
+            if (item.IsTransition() && !item.IsGamepad()) {
+                transport.CountLost(role, std::accumulate(asked.begin() + sentRun, asked.begin() + inRun, 0U));
+            }
         }
         if (viaRun && result == SubmitResult::Written) {
             // A hold counts from when Windows had the press, not from when it was offered.
@@ -663,7 +680,9 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
             VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2
         };
 
+        mouseLane_.stopWaiting.store(true, std::memory_order_release);
         AcquireSpin(mouseGuard_);
+        mouseLane_.stopWaiting.store(false, std::memory_order_release);
         for (size_t t = 0U; t < kNumPriorityTiers; ++t) {
             mouseLockOwners_[t] = 0ULL;
         }
@@ -691,7 +710,11 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
 
     // 2. Keyboard lane neutral
     {
+        kbLane_.stopWaiting.store(true, std::memory_order_release);
+        winKeyLane_.stopWaiting.store(true, std::memory_order_release);
         AcquireSpin(kbGuard_);
+        kbLane_.stopWaiting.store(false, std::memory_order_release);
+        winKeyLane_.stopWaiting.store(false, std::memory_order_release);
         for (size_t w = 0U; w < 4U; ++w) {
             uint64_t bits = heldKbVkBits_[w];
             while (bits != 0ULL) {
@@ -727,7 +750,9 @@ void ParallelOutputHub::ReleaseAllNeutral() noexcept {
 
     // 3. Gamepad lane neutral
     {
+        gamepadLane_.stopWaiting.store(true, std::memory_order_release);
         AcquireSpin(gamepadGuard_);
+        gamepadLane_.stopWaiting.store(false, std::memory_order_release);
         gamepadSlots_.fill(GamepadContribution{});
         gamepadPreviouslyActive_ = false;
 

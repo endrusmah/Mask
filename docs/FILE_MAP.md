@@ -17,7 +17,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `app_dev_state.cpp` -- Hidden `--ui-state` option that opens a given screen for screenshots (see the header comment for tokens).
 - `app_commands.cpp` -- Top-level UI command dispatcher (`CmdKind`), `EditorServices` adapter, Settings/Inspector command routing, file dialogs, and trust-gate confirmations.
 - `app_graph_ops.cpp` -- Node-graph bank load/save/import/export, legacy migration, undo/redo/clipboard edits, eyedropper apply, and `CompileGraph -> PublishSnapshot`.
-- `app_engine_threads.cpp` -- Engine coordinator thread (`Games` MMCSS), `ParallelOutputHub`/`ParallelRuleScheduler` wiring, monitor bounds refresh, and startup pacing self-test.
+- `app_engine_threads.cpp` -- Engine coordinator thread (`Pro Audio` MMCSS), `ParallelOutputHub`/`ParallelRuleScheduler` wiring, monitor bounds refresh, and startup pacing self-test.
 - `app_settings_io.cpp` -- Persistent settings synchronization, startup/elevation helpers, and data-folder/profile I/O orchestration.
 - `app_tray.cpp` -- System tray icon registration, context menu, balloon notifications, and show/hide-to-tray transitions.
 - `app_selftest.cpp` -- Offline `--self-test` suite runner and `--bench` CLI harness covering all subsystems, graph modules, inspector, and canvas.

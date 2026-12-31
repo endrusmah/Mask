@@ -8,6 +8,8 @@
 
 #include "native_hid_internal.hpp"
 
+#include <utility>
+
 namespace mask::hid {
 
 using namespace hid_internal;
@@ -43,6 +45,7 @@ void NativeHidTransport::OpenSlotCountersLocked(SlotChannel& slot, size_t roleId
     slot.firstEdgeTsc = 0ULL;
     slot.lastWriteTsc = 0ULL;
     slot.unacceptedEdges.store(0U, std::memory_order_relaxed);
+    slot.unacceptedUnseen = 0U;
     slot.ledger.Reset(roleIdx == static_cast<size_t>(HidDeviceRole::Keyboard)
         ? kRepeatFloorUs * tscTicksPerUs_.load(std::memory_order_relaxed) : 0ULL);
 }
@@ -163,6 +166,7 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
         if (!delivered) return false;
         if (acked) {
             const uint32_t taken = slot.unacceptedEdges.exchange(0U, std::memory_order_relaxed);
+            slot.unacceptedUnseen = 0U;
             if (taken != 0U) slot.acceptedEdges.fetch_add(taken, std::memory_order_relaxed);
         }
         return gentle || legacyOverwrite_ || PaceAllows(slot, edges, now);
@@ -216,10 +220,11 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
     if (legacyOverwrite_ && slot.isLoopback && ackWaitEnabled_.load(std::memory_order_relaxed)) return SubmitResult::Busy;
 
     // A stop or panic release replaces the undelivered frame. With confirmation the ledger finds out
-    // whether that lost anything; without it, assume it did.
+    // whether that lost anything; without it, and for keys and buttons it never covers, assume it did.
     const uint32_t replaced = slot.unacceptedEdges.exchange(0U, std::memory_order_relaxed);
-    if (gentle && replaced != 0U && !slot.ledger.Heard()) {
-        slot.lostEdges.fetch_add(replaced, std::memory_order_relaxed);
+    const uint32_t unseen = std::exchange(slot.unacceptedUnseen, 0U);
+    if (gentle && replaced != 0U) {
+        slot.lostEdges.fetch_add(slot.ledger.Heard() ? unseen : replaced, std::memory_order_relaxed);
     }
     return SubmitResult::Written;
 }
@@ -262,6 +267,8 @@ SubmitResult NativeHidTransport::SubmitWindowsInput(
         if (wait.discardBefore != nullptr && wait.discardBefore->load(std::memory_order_acquire) > wait.index) {
             return SubmitResult::Cancelled;
         }
+        if (windowsBlocked_.load(std::memory_order_seq_cst)) return SubmitResult::Unavailable;
+        if (!WindowsInputOn()) return SubmitResult::Cancelled; // the lane tries again through the device
         uint32_t edges = 0U;
         const bool done = windowsInput_.SendMouse(item.buttonsMask, item.dx, item.dy, item.wheel, item.pan, edges);
         slot.sentEdges.fetch_add(edges, std::memory_order_relaxed);

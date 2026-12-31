@@ -200,7 +200,9 @@ bool ParallelOutputHub::PushToLaneLocked(
         const uint64_t start = mask::timing::TimingEngine::ReadTsc();
         const uint64_t limit = timingEngine_.MicrosecondsToTsc(32'000ULL);
         do {
-            if (!running_.load(std::memory_order_acquire) || mask::timing::TimingEngine::ReadTsc() - start >= limit) {
+            const bool giveWay = (item.simulatedFlag & kNeutral) == 0U && lane.stopWaiting.load(std::memory_order_acquire);
+            if (giveWay || !running_.load(std::memory_order_acquire) ||
+                mask::timing::TimingEngine::ReadTsc() - start >= limit) {
                 if (item.IsTransition() && !item.IsGamepad()) {
                     NativeHidTransport::Instance().CountLost(static_cast<HidDeviceRole>(item.kind), 1U);
                 }

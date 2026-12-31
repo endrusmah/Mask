@@ -113,7 +113,7 @@ flowchart LR
     end
 
     subgraph RT["Real-Time Engine Threads"]
-        Coord["Engine Coordinator (MMCSS Games)"]
+        Coord["Engine Coordinator (MMCSS Pro Audio)"]
         Sched["ParallelRuleScheduler (Parked Worker Pool)"]
         Seq["ComplexSequenceEngine (Multi-Step + Approval Gate)"]
         Hub["ParallelOutputHub (3 Lanes: Mouse / KB / Gamepad)"]
@@ -230,7 +230,7 @@ flowchart LR
 | Thread | Ownership | Scheduling / Notes |
 | --- | --- | --- |
 | UI / Main Win32 thread | `src/app/app_window*.cpp`, `src/ui/*` | Event-driven; animation timer runs only while focused, visible, and animating/live; `TrimGpu()` on minimize/tray. |
-| Engine Coordinator | `src/app/app_engine_threads.cpp` | `AvSetMmThreadCharacteristicsW(L"Games")`, `THREAD_PRIORITY_HIGHEST`; syncs snapshots, ticks scheduler, pumps heartbeat. |
+| Engine Coordinator | `src/app/app_engine_threads.cpp` | `BoostThreadToProAudio()`: `Pro Audio` MMCSS, `THREAD_PRIORITY_TIME_CRITICAL`; syncs snapshots, ticks scheduler, pumps heartbeat. |
 | Rule Scheduler Workers | `src/engine/parallel_rule_scheduler_worker.cpp` | Parked pool awakened for concurrent flows; zero allocations, `TimingEngine` phase-locked waits. |
 | Output Hub Lanes (x3) | `src/engine/parallel_output_hub.cpp` | Dedicated Mouse, Keyboard, and Gamepad drain threads using `TimingEngine` / `Pro Audio` precision pacing. |
 | Input / Hook Thread | `src/input/remap_devices.cpp`, `input_pipeline.cpp` | Dedicated Raw Input + LL hook message pump; protects Pause (`F8`), Stop-All, and panic chord detection. |

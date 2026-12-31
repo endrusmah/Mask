@@ -103,8 +103,8 @@ bool GdiRoiCapture::CaptureRect(
 // ---- DxgiDesktopCapture --------------------------------------------------------------
 
 DxgiDesktopCapture::DxgiDesktopCapture() noexcept {
-    dirtyRects_.reserve(64U);
-    moveRects_.reserve(64U);
+    dirtyRects_.resize(kMaxMetadataBytes / sizeof(RECT));
+    moveRects_.resize(kMaxMetadataBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT));
 }
 
 void DxgiDesktopCapture::Shutdown() noexcept {
@@ -117,8 +117,6 @@ void DxgiDesktopCapture::Shutdown() noexcept {
         out = OutputSlot{};
     }
     outputCount_ = 0;
-    dirtyRects_.clear();
-    moveRects_.clear();
     dirtyRectCount_    = 0U;
     moveRectCount_     = 0U;
     dirtyRectsSlotIdx_ = kMaxMonitors;
@@ -140,12 +138,6 @@ bool DxgiDesktopCapture::EnsureInitialized(uint64_t nowUs, const MonitorInfoEntr
     }
 
     Shutdown();
-    if (dirtyRects_.capacity() < 64U) {
-        dirtyRects_.reserve(64U);
-    }
-    if (moveRects_.capacity() < 64U) {
-        moveRects_.reserve(64U);
-    }
 
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
@@ -431,15 +423,10 @@ DxgiDesktopCapture::AcquireStatus DxgiDesktopCapture::AcquireMonitorFrame(
     dirtyRectCount_         = 0U;
     moveRectCount_          = 0U;
     dirtyRectsSlotIdx_      = kMaxMonitors;
-    if (hadEverGotFrame && frameInfo.TotalMetadataBufferSize > 0U) {
-        const size_t totalBytes = static_cast<size_t>(frameInfo.TotalMetadataBufferSize);
-        const size_t maxMoveCount = (std::max<size_t>)(
-            64U,
-            (totalBytes + sizeof(DXGI_OUTDUPL_MOVE_RECT) - 1U) / sizeof(DXGI_OUTDUPL_MOVE_RECT)
-        );
-        if (moveRects_.size() < maxMoveCount) {
-            moveRects_.resize(maxMoveCount);
-        }
+    // The buffers never grow here. A list too long for them (or a nonsense size from a driver) is
+    // skipped, which reads as "anything may have changed".
+    if (hadEverGotFrame && frameInfo.TotalMetadataBufferSize > 0U &&
+        frameInfo.TotalMetadataBufferSize <= kMaxMetadataBytes) {
         UINT moveRectsSize = 0U;
         const HRESULT moveHr = slot.dup->GetFrameMoveRects(
             static_cast<UINT>(moveRects_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)),
@@ -448,13 +435,6 @@ DxgiDesktopCapture::AcquireStatus DxgiDesktopCapture::AcquireMonitorFrame(
         );
         if (SUCCEEDED(moveHr) && (moveRectsSize % sizeof(DXGI_OUTDUPL_MOVE_RECT)) == 0U) {
             const size_t moveCount = static_cast<size_t>(moveRectsSize) / sizeof(DXGI_OUTDUPL_MOVE_RECT);
-            const size_t maxDirtyCount = (std::max<size_t>)(
-                64U,
-                (totalBytes + sizeof(RECT) - 1U) / sizeof(RECT)
-            );
-            if (dirtyRects_.size() < maxDirtyCount) {
-                dirtyRects_.resize(maxDirtyCount);
-            }
             UINT dirtyRectsSize = 0U;
             const HRESULT dirtyHr = slot.dup->GetFrameDirtyRects(
                 static_cast<UINT>(dirtyRects_.size() * sizeof(RECT)),
@@ -848,6 +828,9 @@ HRESULT DxgiDesktopCapture::MapStagingWithSpin(
                 );
             }
         }
+        if (FAILED(qHr)) {
+            return qHr; // device lost: the next acquire sees it and starts over
+        }
         if (qHr == S_OK && signaled != FALSE) {
             const HRESULT fastHr = context_->Map(tex, 0U, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &outMapped);
             if (fastHr != DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -992,7 +975,8 @@ void DxgiDesktopCapture::CopyRowTo00RRGGBB(
 }
 
 bool DxgiDesktopCapture::EnsureStagingTextureFormat(DXGI_FORMAT fmt) noexcept {
-    if (stagingTex_ != nullptr && atomicStagingTex_ != nullptr && stagingFormat_ == fmt) {
+    // atomicStagingTex_ is optional: without it single pixels are read through stagingTex_.
+    if (stagingTex_ != nullptr && stagingFormat_ == fmt) {
         return true;
     }
     if (device_ == nullptr || !IsSupportedFormat(fmt)) {

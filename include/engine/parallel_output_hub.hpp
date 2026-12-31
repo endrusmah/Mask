@@ -186,6 +186,9 @@ private:
         // Items before this position are dropped unsent. Set by stop/panic, read while waiting.
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> discardBefore{0ULL};
 
+        // A stop is waiting for this lane's guard: whoever holds it must not sit on a full lane.
+        std::atomic<bool> stopWaiting{false};
+
         // Lane thread only
         alignas(mask::core::kCacheLineSize) HANDLE waitTimer{nullptr};
         uint64_t popped{0ULL};
@@ -196,6 +199,7 @@ private:
         bool     inPair{false};
         mask::core::OutputBatchItem resync{};
         std::array<uint64_t, 5>     downBits{};    // controls now down on the device
+        std::array<uint64_t, 5>     askedBits{};   // controls down after the last item taken, sent or not
         std::array<uint64_t, 264>   changeTsc{};   // when each last changed on the device
         std::array<uint64_t, 264>   changeEnqTsc{};// when the rule asked for that change
     };
@@ -222,6 +226,7 @@ private:
     [[nodiscard]] uint64_t EdgeDueTsc(
         const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
     void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
+    [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
     void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
         DeviceLane& lane,

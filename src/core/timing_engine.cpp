@@ -114,24 +114,21 @@ void TimingEngine::SetSpinPolicy(uint32_t policy) noexcept {
     }
     spinPolicy_ = clamped;
     spinPolicyApplied_ = true;
+    // Other threads read the lead while they wait; the limits belong to the engine thread.
+    std::atomic_ref<uint64_t> sharedLead(spinLeadTimeTsc_);
+    const uint64_t lead = sharedLead.load(std::memory_order_relaxed);
 
     switch (clamped) {
         case 1U: // MaxPrecision
             minSpinLeadTsc_ = NanosecondsToTsc(600'000ULL);   // 600 us
             maxSpinLeadTsc_ = NanosecondsToTsc(2'500'000ULL); // 2.5 ms
             leadMarginTsc_  = NanosecondsToTsc(200'000ULL);   // 200 us safety margin
-            if (spinLeadTimeTsc_ < minSpinLeadTsc_) {
-                spinLeadTimeTsc_ = minSpinLeadTsc_;
-            } else if (spinLeadTimeTsc_ > maxSpinLeadTsc_) {
-                spinLeadTimeTsc_ = maxSpinLeadTsc_;
-            }
             break;
 
         case 2U: // Eco
             minSpinLeadTsc_ = NanosecondsToTsc(60'000ULL);    // 60 us
             maxSpinLeadTsc_ = NanosecondsToTsc(800'000ULL);   // 800 us
             leadMarginTsc_  = NanosecondsToTsc(50'000ULL);    // 50 us safety margin
-            spinLeadTimeTsc_ = std::clamp<uint64_t>(spinLeadTimeTsc_, minSpinLeadTsc_, maxSpinLeadTsc_);
             break;
 
         case 0U: // Auto
@@ -139,9 +136,9 @@ void TimingEngine::SetSpinPolicy(uint32_t policy) noexcept {
             minSpinLeadTsc_ = NanosecondsToTsc(150'000ULL);   // 150 us
             maxSpinLeadTsc_ = NanosecondsToTsc(2'000'000ULL); // 2.0 ms
             leadMarginTsc_  = NanosecondsToTsc(100'000ULL);   // 100 us safety margin
-            spinLeadTimeTsc_ = std::clamp<uint64_t>(spinLeadTimeTsc_, minSpinLeadTsc_, maxSpinLeadTsc_);
             break;
     }
+    sharedLead.store(std::clamp<uint64_t>(lead, minSpinLeadTsc_, maxSpinLeadTsc_), std::memory_order_relaxed);
 }
 
 HANDLE TimingEngine::BoostThreadToProAudio() noexcept {
@@ -191,10 +188,11 @@ uint64_t TimingEngine::WaitUntilTsc(uint64_t targetTsc) noexcept {
     }
 
     const uint64_t remainingTsc = targetTsc - nowTsc;
+    const uint64_t lead = std::atomic_ref<const uint64_t>(spinLeadTimeTsc_).load(std::memory_order_relaxed);
 
     // Phase A: Kernel High-Resolution Sleep if remaining > 1.5ms
-    if (remainingTsc > sleepThresholdTsc_ && remainingTsc > spinLeadTimeTsc_ && waitableTimer_ != nullptr) {
-        const uint64_t sleepTsc = remainingTsc - spinLeadTimeTsc_;
+    if (remainingTsc > sleepThresholdTsc_ && remainingTsc > lead && waitableTimer_ != nullptr) {
+        const uint64_t sleepTsc = remainingTsc - lead;
         const uint64_t sleepNs  = TscToNanoseconds(sleepTsc);
         // SetWaitableTimer uses negative 100-nanosecond relative intervals
         const uint64_t sleep100Ns = (std::min<uint64_t>)(

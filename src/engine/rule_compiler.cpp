@@ -381,8 +381,22 @@ void CompiledSnapshotHolder::PublishSnapshot(
     mask::core::EngineSharedState* sharedState
 ) noexcept {
     const uint64_t newGen = (snapshot != nullptr) ? snapshot->generation : 0ULL;
+    std::vector<std::shared_ptr<const CompiledRuleSnapshot>> unused; // freed on return, outside the lock
     AcquireSRWLockExclusive(&lock_);
+    if (currentSnapshot_ != nullptr && currentSnapshot_ != snapshot) {
+        retired_.push_back(std::move(currentSnapshot_));
+    }
     currentSnapshot_ = snapshot;
+    for (size_t i = 0; i < retired_.size();) {
+        // Nobody can take a new reference to a retired snapshot, so a count of one stays one.
+        if (retired_[i].use_count() == 1) {
+            unused.push_back(std::move(retired_[i]));
+            retired_[i] = std::move(retired_.back());
+            retired_.pop_back();
+        } else {
+            ++i;
+        }
+    }
     ReleaseSRWLockExclusive(&lock_);
 
     for (auto& w : roiMatchedBits_) {

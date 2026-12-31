@@ -515,6 +515,7 @@ private:
         uint64_t                  firstEdgeTsc{0};         // first edge Windows should report; starts its grace period
         uint64_t                  lastWriteTsc{0};
         std::atomic<uint32_t>     unacceptedEdges{0};      // edges in the frame now in shared memory
+        uint32_t                  unacceptedUnseen{0};     // of those, the ones Windows never reports back
         std::atomic<uint64_t>     sentEdges{0};
         std::atomic<uint64_t>     acceptedEdges{0};
         std::atomic<uint64_t>     lostEdges{0};

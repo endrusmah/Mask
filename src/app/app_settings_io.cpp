@@ -300,6 +300,7 @@ void App::StartOutputWorker() noexcept {
 
     outputWorker_ = std::thread([this, mouseProf, kbProf, gpProf]() noexcept {
         auto& transport = mask::hid::NativeHidTransport::Instance();
+        transport.SetTscFrequencyHz(timingEngine_.GetTscFrequencyHz()); // measured once, at startup
         const bool ok = transport.InitializeLiveHardware(
             mouseProf.c_str(),
             kbProf.c_str(),

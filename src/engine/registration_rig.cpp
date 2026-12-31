@@ -526,6 +526,27 @@ namespace {
         ? true : Fail("long outage", false);
 }
 
+// One report can let go of a key and press another. Losing it loses two edges, not one.
+[[nodiscard]] bool LostSwapsCountBothKeys() {
+    RigConfig cfg{};
+    cfg.keyboard = true;
+    cfg.stallAtFrame = 2U;
+    cfg.stallMs = 300U;
+    cfg.giveUpMs = 100U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("lost swaps: start", true);
+    bool ok = rig.hub->SetKeyDown(1U, 1U, 'A');
+    for (uint32_t i = 0; i < 10U && ok; ++i) {
+        ok = rig.hub->SetSeamlessSwap(1U, 1U, (i & 1U) != 0U ? 'S' : 'A', (i & 1U) != 0U ? 'A' : 'S');
+    }
+    Sleep(380U);
+    ok = ok && rig.Drain(1000U);
+    // Swap 1 was waiting in the section; the other nine were given up.
+    if (ok && rig.LostDelta() == 18U) return true;
+    std::printf("    ok %d, reported lost %llu\n", ok ? 1 : 0, static_cast<unsigned long long>(rig.LostDelta()));
+    return Fail("lost swaps count both keys", true);
+}
+
 // E toggles an endless loop of one timed key press, as the graph compiler emits it ("hold for" has no
 // pause between a release and the next press). Runs through the real scheduler, hub and transport.
 class ToggleFlow {
@@ -909,7 +930,8 @@ bool RunRegistrationSelfTest() noexcept {
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        return KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage();
+        return KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage() &&
+               LostSwapsCountBothKeys();
     } catch (...) {
         return false;
     }

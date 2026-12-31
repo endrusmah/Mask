@@ -48,6 +48,7 @@
 namespace mask::triggers::pixel_internal {
 
 inline constexpr int32_t  kPatchSize                = 32;
+inline constexpr size_t   kMaxMetadataBytes         = 64U * 1024U; // longest list of changed areas looked at
 inline constexpr int32_t  kMaxLoupeRadius           = 7;  // 15x15 preview loupe
 inline constexpr int32_t  kMaxZoneRadius            = 15; // max 31x31 zone fits within 32x32 capture patch
 inline constexpr uint64_t kMinColorChangedReanchorUs = 50'000ULL;
