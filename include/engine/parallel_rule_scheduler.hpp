@@ -151,6 +151,7 @@ private:
         // Job payload written by Coordinator before incrementing commandGen
         std::shared_ptr<const CompiledRuleSnapshot> jobSnapshot{};
         uint64_t jobLaunchTsc{0ULL};
+        uint64_t jobFirstPressTsc{0ULL}; // when the launching thread sent the first step's press; 0 = it did not
         uint32_t jobRuleIndex{0U};
         uint32_t jobExpectedCancelGen{0U};
         uint16_t jobTriggerVk{0U};
@@ -159,7 +160,6 @@ private:
         bool     jobTriggeredByHold{false};
         bool     jobTriggeredByAlwaysActive{false};
         bool     jobSkipFirstAction{false};
-        bool     jobFirstPressDone{false}; // the engine thread already sent the first step's press
 
         // Worker-private execution state
         uint64_t prngState{0x9E3779B97F4A7C15ULL};
@@ -240,7 +240,7 @@ private:
         bool triggeredByHold,
         bool triggeredByAlwaysActive,
         bool skipFirstAction,
-        bool firstPressDone,
+        uint64_t firstPressTsc,
         uint64_t launchTsc,
         uint32_t myCancelGen
     ) noexcept;

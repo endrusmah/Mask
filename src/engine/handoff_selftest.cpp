@@ -131,6 +131,27 @@ constexpr uint16_t kF = 'F';
     return released || Fail("the release waited for the worker");
 }
 
+// The worker only learns of the press later, but the hold counts from the press.
+[[nodiscard]] bool HoldLengthIgnoresALateWorker(Rig& rig) {
+    const auto tap = KeyStep(KeyActionMode::Tap, kF, 20.0, 1.0);
+    rig.Use({Rule('Q', TriggerMode::Press, {tap, tap})});
+    double best = 1e9; // the shortest of a few: a busy PC can only make a hold longer
+    for (int i = 0; i < 3; ++i) {
+        rig.device.Forget();
+        {
+            FrozenThread worker(HandoffProbe::WorkerThread(*rig.sched, 0U));
+            rig.Key('Q', true);
+            HandoffSpinUs(5'000U);
+        }
+        rig.Key('Q', false);
+        if (!rig.Quiet() || !Tapped(rig.device, kF, 2U)) return Fail("late worker: taps", static_cast<double>(rig.device.Count()));
+        const double us = HandoffUsSince(rig.device.At(0U).tsc) - HandoffUsSince(rig.device.At(1U).tsc);
+        if (us < 18'500.0) return Fail("a 20 ms hold came out short, us", us);
+        best = (std::min)(best, us);
+    }
+    return best < 22'000.0 || Fail("a late worker stretched a 20 ms hold, us", best);
+}
+
 [[nodiscard]] bool FirstStepsOfEveryKind(Rig& rig) {
     const auto wheel = KeyStep(KeyActionMode::Tap, mask::core::kVkWheelUp, 1.0, 1.0);
     rig.Use({Rule('Q', TriggerMode::Press, {wheel, wheel, wheel})});
@@ -298,6 +319,7 @@ bool RunHandoffSelfTest() {
     constexpr Test tests[]{
         {"cancelled before the worker wakes", &CancelledBeforeTheWorkerWakes},
         {"release does not wait for the worker", &ReleaseDoesNotWaitForTheWorker},
+        {"hold length", &HoldLengthIgnoresALateWorker},
         {"first steps", &FirstStepsOfEveryKind},
         {"seven keys", &SevenKeysDown},
         {"concurrency policies", &EveryPolicyKeepsItsPresses},

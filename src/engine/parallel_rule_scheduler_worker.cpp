@@ -39,7 +39,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         bool byHold                = slot.jobTriggeredByHold;
         bool byAlways              = slot.jobTriggeredByAlwaysActive;
         bool skipFirst             = slot.jobSkipFirstAction;
-        bool firstPressed          = slot.jobFirstPressDone;
+        uint64_t firstPressTsc     = slot.jobFirstPressTsc;
         uint64_t launchTsc         = slot.jobLaunchTsc;
         const uint32_t myCancelGen = slot.jobExpectedCancelGen;
 
@@ -54,7 +54,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                     byHold,
                     byAlways,
                     skipFirst,
-                    std::exchange(firstPressed, false),
+                    std::exchange(firstPressTsc, 0ULL),
                     launchTsc,
                     myCancelGen
                 );
@@ -133,7 +133,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
     bool triggeredByHold,
     bool triggeredByAlwaysActive,
     bool skipFirstAction,
-    bool firstPressDone,
+    uint64_t firstPressTsc,
     uint64_t launchTsc,
     uint32_t myCancelGen
 ) noexcept {
@@ -150,7 +150,8 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
     const uint64_t runawayClampTsc = timingEngine_.NanosecondsToTsc(50'000'000ULL);
     const uint64_t catchUpTsc = timingEngine_.NanosecondsToTsc(200'000ULL);
     uint64_t nextTargetTsc = launchTsc;
-    auto advancePhaseLocked = [&](uint64_t stepTsc) noexcept -> bool {
+    // `beganTsc`: when the step began, if that was before this thread got to it.
+    auto advancePhaseLocked = [&](uint64_t stepTsc, uint64_t beganTsc = 0ULL) noexcept -> bool {
         if (slot.stopRequested.load(std::memory_order_acquire) ||
             slot.cancelGen.load(std::memory_order_acquire) != myCancelGen) {
             return false;
@@ -158,7 +159,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         if (stepTsc == 0ULL) {
             return true;
         }
-        const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
+        const uint64_t nowTsc = beganTsc != 0ULL ? beganTsc : mask::timing::TimingEngine::ReadTsc();
         if (nowTsc > nextTargetTsc && (nowTsc - nextTargetTsc) > runawayClampTsc) {
             nextTargetTsc = nowTsc;
         }
@@ -316,7 +317,8 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         switch (act.kind) {
             case mask::rules::ActionNodeKind::KeyAction: {
                 const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
-                const bool pressed = std::exchange(firstPressDone, false); // only ever set for the first step
+                const uint64_t pressedTsc = std::exchange(firstPressTsc, 0ULL);
+                const bool pressed = pressedTsc != 0ULL; // only ever set for the first step
                 if (mode == mask::rules::KeyActionMode::Tap) {
                     if (instantTap(act)) {
                         if (!pressed && !tapOnce(act.vkCode, act.send)) return;
@@ -332,7 +334,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                         static_cast<mask::rules::JitterMode>(act.effectiveJitterMode),
                         act.effectiveJitterPct,
                         slot.prngState);
-                    if (!advancePhaseLocked(downTsc)) {
+                    if (!advancePhaseLocked(downTsc, pressedTsc)) {
                         return;
                     }
                     if (act.vkCode != 0U && !mask::input::InputDispatcher::IsWheelVirtualKey(act.vkCode)) {

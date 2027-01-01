@@ -489,8 +489,9 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.jobTriggeredByHold          = triggeredByHold;
     w.jobTriggeredByAlwaysActive = triggeredByAlwaysActive;
     w.jobSkipFirstAction          = skipFirstAction;
-    w.jobFirstPressDone           = SendFirstPress(
-        rule, rule.firstActionIdx + (skipFirstAction ? 1U : 0U), static_cast<uint8_t>(freeIdx));
+    w.jobFirstPressTsc            = SendFirstPress(
+        rule, rule.firstActionIdx + (skipFirstAction ? 1U : 0U), static_cast<uint8_t>(freeIdx))
+        ? mask::timing::TimingEngine::ReadTsc() : 0ULL;
     mask::core::AtHandoff(mask::core::HandoffPoint::FirstPressSent);
 
     w.commandGen.fetch_add(1U, std::memory_order_acq_rel);
