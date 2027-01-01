@@ -205,6 +205,9 @@ flowchart LR
    - **Registration before speed.** The shared section holds one frame, so a new one is written only
      after the driver took the last (`WaitForRoomLocked`). A refusal is `SubmitResult::Busy`: the lane
      thread keeps the item and tries again. Only a stop/panic release may replace an undelivered frame.
+   - A driver that joins the multi-frame queue (`hid/hid_ring_contract.hpp`, `native_hid_ring.cpp`) takes up to
+     63 waiting frames instead of one; a stop still goes out next. No released driver does so yet: the driver's
+     half is a patch in `third_party/hidmaestro_ring/`, and without it nothing changes.
    - Behind the driver, Windows' own mouse/keyboard queue (about 100 entries) drops overflow silently.
      Raw Input reports from Mask's own device feed the `EdgeLedger`; at most 32 edges are in flight.
      Without reports the transport falls back to a fixed pace, which cannot detect a loss.
