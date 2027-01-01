@@ -989,16 +989,22 @@ void EvaluateCompiledRoiSlot(
         roi.matchRule == mask::core::ColorTriggerMatchRule::AnyPixel) {
         // Runtime lifetime is tied to one immutable snapshot.
         if (!rts.rgb.ready) rts.rgb.Prepare(roi);
-        rts.vision.hasBaseline = false;
-        vRes.matched = rts.rgb.Matches(patch, sx, sy, (std::min<int>)(roi.radiusPx, kMaxZoneRadius));
+        if (rts.vision.hasBaseline) rts.vision.hasBaseline = false;
+        const int radius = (std::min<int>)(roi.radiusPx, kMaxZoneRadius);
+        const bool matched = radius == 0
+            ? rts.rgb.MatchesPixel(patch.SampleClamped(sx, sy))
+            : rts.rgb.Matches(patch, sx, sy, radius);
+        vRes.matched = matched;
+        rts.lastResult = VisionAnalyzer::VisionResult{matched, 0U, 0U, 0U, 0U};
     } else if (armed && !suppressed && patch.valid && !outLoupeMask15x15 &&
                TryMatchAvx2(roi, snap, explicitTemplatePtr, patch, sx, sy, rts.vision, vRes.matched)) {
         // Decided; without a preview nobody reads the average or the distance.
+        rts.lastResult = VisionAnalyzer::VisionResult{vRes.matched, 0U, 0U, 0U, 0U};
     } else {
         vRes = VisionAnalyzer::AnalyzeCompiledRoi(roi, snap, explicitTemplatePtr, patch,
                                                   sx, sy, armed, rts.vision, outLoupeMask15x15);
+        rts.lastResult = vRes;
     }
-    rts.lastResult = vRes;
 
     if (!armed || suppressed || !patch.valid) {
         rts.consecutiveMatches = 0U;

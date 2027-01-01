@@ -159,12 +159,16 @@ struct PixelPatch {
     bool     valid{false};
     bool     fromDxgi{false};
 
-    [[nodiscard]] uint32_t SampleClamped(int32_t screenX, int32_t screenY) const noexcept {
+    [[nodiscard]] static constexpr int32_t ClampInt(int32_t v, int32_t hi) noexcept {
+        return v < 0 ? 0 : (v > hi ? hi : v);
+    }
+
+    [[nodiscard]] __forceinline uint32_t SampleClamped(int32_t screenX, int32_t screenY) const noexcept {
         if (!valid || width <= 0 || height <= 0) {
             return 0U;
         }
-        const int32_t lx = std::clamp(screenX - originScreenX, 0, width - 1);
-        const int32_t ly = std::clamp(screenY - originScreenY, 0, height - 1);
+        const int32_t lx = ClampInt(screenX - originScreenX, width - 1);
+        const int32_t ly = ClampInt(screenY - originScreenY, height - 1);
         return pixels[static_cast<size_t>(ly * kPatchSize + lx)];
     }
 };
@@ -562,41 +566,57 @@ struct LabTables {
 // analyzer for preview, averages, baselines, and perceptual color spaces.
 struct RgbWindow {
     uint32_t lower{}, upper{};
+    uint8_t loR{}, loG{}, loB{}, spanR{}, spanG{}, spanB{};
     bool ready{};
 
     void Prepare(const mask::runtime::CompiledScreenRoi& roi) noexcept {
         lower = 0;
         upper = 0xff000000U;
+        uint8_t loC[3]{}, spanC[3]{};
         for (unsigned c = 0; c < 3; ++c) {
             const int t = static_cast<int>(std::lround(std::clamp(roi.targetColor[c], 0.f, 255.f)));
             const int d = static_cast<int>(std::clamp(roi.tolerance[c], 0.f, 255.f));
+            const int lo = (std::max)(0, t-d);
+            const int hi = (std::min)(255, t+d);
             const auto shift = 16 - 8*c;
-            lower |= static_cast<uint32_t>((std::max)(0, t-d)) << shift;
-            upper |= static_cast<uint32_t>((std::min)(255, t+d)) << shift;
+            lower |= static_cast<uint32_t>(lo) << shift;
+            upper |= static_cast<uint32_t>(hi) << shift;
+            loC[c] = static_cast<uint8_t>(lo);
+            spanC[c] = static_cast<uint8_t>(hi - lo);
         }
+        loR = loC[0]; loG = loC[1]; loB = loC[2];
+        spanR = spanC[0]; spanG = spanC[1]; spanB = spanC[2];
         ready = true;
     }
 
+    [[nodiscard]] __forceinline bool MatchesPixel(uint32_t px) const noexcept {
+        const bool okR = (((px >> 16U) & 0xFFU) - static_cast<uint32_t>(loR)) <= static_cast<uint32_t>(spanR);
+        const bool okG = (((px >> 8U)  & 0xFFU) - static_cast<uint32_t>(loG)) <= static_cast<uint32_t>(spanG);
+        const bool okB = ((px          & 0xFFU) - static_cast<uint32_t>(loB)) <= static_cast<uint32_t>(spanB);
+        return okR & okG & okB;
+    }
+
     bool Matches(const PixelPatch& patch, int x, int y, int radius) const noexcept {
-        const auto lo = _mm_set1_epi32(static_cast<int>(lower));
-        const auto hi = _mm_set1_epi32(static_cast<int>(upper));
-        auto test = [&](const __m128i px) {
-            const auto outside = _mm_or_si128(_mm_subs_epu8(lo, px), _mm_subs_epu8(px, hi));
-            return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(outside, _mm_setzero_si128())));
-        };
-        const auto center = patch.SampleClamped(x, y);
-        if ((test(_mm_cvtsi32_si128(static_cast<int>(center))) & 1) != 0) return true;
+        if (MatchesPixel(patch.SampleClamped(x, y))) return true;
         if (!radius) return false;
 
         // Clamped edge pixels can be repeated in the scalar reference. A
         // duplicate cannot change an AnyPixel result, so visit each once.
         const int cx = x - patch.originScreenX, cy = y - patch.originScreenY;
-        const int x0 = std::clamp(cx-radius, 0, patch.width-1);
-        const int x1 = std::clamp(cx+radius, 0, patch.width-1);
-        const int y0 = std::clamp(cy-radius, 0, patch.height-1);
-        const int y1 = std::clamp(cy+radius, 0, patch.height-1);
+        const int maxX = patch.width - 1, maxY = patch.height - 1;
+        const int x0 = PixelPatch::ClampInt(cx-radius, maxX);
+        const int x1 = PixelPatch::ClampInt(cx+radius, maxX);
+        const int y0 = PixelPatch::ClampInt(cy-radius, maxY);
+        const int y1 = PixelPatch::ClampInt(cy+radius, maxY);
         if (radius >= 7 && HasAvx2Checks()) // no quicker for the small areas most flows use
             return AnyInRgbWindowAvx2(patch.pixels + y0*kPatchSize + x0, x1-x0+1, y1-y0+1, lower, upper);
+        const auto lo = _mm_set1_epi32(static_cast<int>(lower));
+        const auto hi = _mm_set1_epi32(static_cast<int>(upper));
+        const auto zero = _mm_setzero_si128();
+        auto test = [&](const __m128i px) {
+            const auto outside = _mm_or_si128(_mm_subs_epu8(lo, px), _mm_subs_epu8(px, hi));
+            return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(outside, zero)));
+        };
         for (int row = y0; row <= y1; ++row) {
             const auto* pixels = patch.pixels + row*kPatchSize;
             int col = x0;
