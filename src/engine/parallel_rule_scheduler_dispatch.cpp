@@ -289,6 +289,23 @@ void ParallelRuleScheduler::EvaluateCompositeAndAlwaysActive(
     }
 }
 
+void ParallelRuleScheduler::WaitForWorkersOfRule(uint32_t ruleIndex) const noexcept {
+    const uint64_t waitLimit = mask::timing::TimingEngine::ReadTsc() + timingEngine_.NanosecondsToTsc(2'000'000ULL);
+    while (CountActiveWorkersForRule(ruleIndex) > 0U && mask::timing::TimingEngine::ReadTsc() < waitLimit) {
+        _mm_pause();
+    }
+}
+
+// Every worker of the rule has been told to stop. Only the thread that launches workers may ask.
+bool ParallelRuleScheduler::OnlyCancelledWorkersForRule(uint32_t ruleIndex) const noexcept {
+    for (const auto& w : workers_) {
+        if (w.busy.load(std::memory_order_acquire) &&
+            w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex &&
+            w.cancelGen.load(std::memory_order_acquire) == w.jobExpectedCancelGen) return false;
+    }
+    return true;
+}
+
 void ParallelRuleScheduler::TriggerRuleChain(
     uint32_t ruleIndex,
     uint16_t triggerVk,
@@ -310,7 +327,12 @@ void ParallelRuleScheduler::TriggerRuleChain(
         }
     }
 
-    const uint32_t activeCount = CountActiveWorkersForRule(ruleIndex);
+    uint32_t activeCount = CountActiveWorkersForRule(ruleIndex);
+    if (activeCount > 0U && OnlyCancelledWorkersForRule(ruleIndex)) {
+        // The last run is over and its worker just has not woken to notice. That must not cost this press.
+        WaitForWorkersOfRule(ruleIndex);
+        activeCount = CountActiveWorkersForRule(ruleIndex);
+    }
     if (rule.isAtomicSingleTap && !skipFirstAction && activeCount == 0U) {
         if (rule.cooldownNs > 0ULL && ruleIndex < kMaxCompiledTrackedRules) {
             ruleCooldownExpireTsc_[ruleIndex] = currentTsc + timingEngine_.NanosecondsToTsc(rule.cooldownNs);
@@ -350,16 +372,10 @@ void ParallelRuleScheduler::TriggerRuleChain(
             case mask::rules::ConcurrencyPolicy::Ignore:
                 return;
 
-            case mask::rules::ConcurrencyPolicy::Restart: {
+            case mask::rules::ConcurrencyPolicy::Restart:
                 CancelWorkersForRule(ruleIndex, false);
-                const uint64_t waitLimit = mask::timing::TimingEngine::ReadTsc() +
-                    timingEngine_.NanosecondsToTsc(2'000'000ULL);
-                while (CountActiveWorkersForRule(ruleIndex) > 0U &&
-                       mask::timing::TimingEngine::ReadTsc() < waitLimit) {
-                    _mm_pause();
-                }
+                WaitForWorkersOfRule(ruleIndex);
                 break;
-            }
 
             case mask::rules::ConcurrencyPolicy::Queue:
                 if (ruleIndex >= kMaxCompiledTrackedRules) return;

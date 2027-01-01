@@ -115,6 +115,26 @@ constexpr uint16_t kF = 'F';
     return true;
 }
 
+// The same key again at once, before the last run's worker has noticed that it is over.
+[[nodiscard]] bool QuickPressesAllCount(Rig& rig) {
+    const uint16_t code = HandoffDevice::CodeOf(kF);
+    for (const auto policy : {ConcurrencyPolicy::Restart, ConcurrencyPolicy::Ignore, ConcurrencyPolicy::Queue, ConcurrencyPolicy::Parallel}) {
+        rig.Use({Rule('Q', TriggerMode::Hold, {KeyStep(KeyActionMode::HoldWhileHeld, kF)}, policy)});
+        for (uint32_t i = 0; i < 200U; ++i) {
+            rig.Key('Q', true);
+            HandoffSpinUs(i % 40U);
+            rig.Key('Q', false);
+            if ((i & 7U) == 0U && !rig.Quiet()) return Fail("stuck after a short press");
+        }
+        if (!rig.Quiet() || !rig.device.AllUp()) return Fail("stuck key after short presses");
+        if (rig.device.Edges(code, true) != 200U) {
+            std::printf("    policy %u: %u of 200 quick presses arrived\n", static_cast<unsigned>(policy), rig.device.Edges(code, true));
+            return false;
+        }
+    }
+    return true;
+}
+
 // Letting go must not wait for a worker that is slow to wake.
 [[nodiscard]] bool ReleaseDoesNotWaitForTheWorker(Rig& rig) {
     rig.Use({Rule('Q', TriggerMode::Hold, {KeyStep(KeyActionMode::HoldWhileHeld, kF)})});
@@ -333,6 +353,7 @@ bool RunHandoffSelfTest() {
     struct Test { const char* name; bool (*run)(Rig&); };
     constexpr Test tests[]{
         {"cancelled before the worker wakes", &CancelledBeforeTheWorkerWakes},
+        {"quick presses", &QuickPressesAllCount},
         {"release does not wait for the worker", &ReleaseDoesNotWaitForTheWorker},
         {"hold length", &HoldLengthIgnoresALateWorker},
         {"full lane", &FullOtherLaneDoesNotBlockTheEngine},

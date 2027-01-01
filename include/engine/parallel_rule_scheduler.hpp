@@ -274,6 +274,8 @@ private:
     void CancelWorkersForTriggerVk(uint16_t vk) noexcept;
     void CancelWorkersForChord(uint8_t chordIdx) noexcept;
     [[nodiscard]] uint32_t CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept;
+    void WaitForWorkersOfRule(uint32_t ruleIndex) const noexcept; // at most 2 ms
+    [[nodiscard]] bool OnlyCancelledWorkersForRule(uint32_t ruleIndex) const noexcept;
 
     // ---- PRNG & Jitter Helpers -------------------------------------------------------
     [[nodiscard]] static uint64_t NextRandomU64(uint64_t& state) noexcept;

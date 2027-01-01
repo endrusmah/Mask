@@ -223,6 +223,7 @@ bool App::RunHandoffSelfTest() noexcept {
         for (const uint16_t code : {left, f, right}) {
             if (device.Edges(code, true) != device.Edges(code, false)) fail("presses and releases differ", device.Edges(code, true), device.Edges(code, false));
         }
+        if (device.Edges(left, true) != presses[0]) fail("held button", device.Edges(left, true), presses[0]);
         if (device.Edges(right, true) != presses[2]) fail("instant tap", device.Edges(right, true), presses[2]);
         std::printf("    handoff stress: %u + %u + %u presses, %zu edges\n", presses[0], presses[1], presses[2], device.Count());
     }
