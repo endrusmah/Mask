@@ -16,6 +16,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -42,7 +43,7 @@ inline constexpr uint8_t kCoordinatorWorkerId  = 56U;
  *   while active (with 50ms idle grace before reverting), and paces every action delay, dwell, recovery,
  *   wait, and Bezier slice with an absolute __rdtscp() phase-locked clock via WaitUntilTscOrCancel().
  */
-class alignas(mask::core::kCacheLineSize) ParallelRuleScheduler {
+class alignas(mask::core::kApart) ParallelRuleScheduler {
 public:
     using ComplexSeqTriggerCallback = void(*)(uint8_t sequenceIndex) noexcept;
     using RuntimeBridgeCallback     = void(*)(const RuntimeBridgeCommand& cmd) noexcept;
@@ -61,7 +62,8 @@ public:
     // ---- Lifecycle -------------------------------------------------------------------
     void Start() noexcept;
     void Shutdown() noexcept;
-    void AbortAllWorkers() noexcept;
+    // `launching`: called by the thread that launches flows, which may let go of every key itself at once.
+    void AbortAllWorkers(bool launching = false) noexcept;
 
     // ---- Snapshot, Sensors, Monitors & Bridge ----------------------------------------
     void SetSnapshotHolder(CompiledSnapshotHolder* holder) noexcept;
@@ -136,6 +138,14 @@ private:
         uint32_t whileConditionIdx{kInvalidIndex};
     };
 
+    // What a waiting worker promises: it looks at cancelGen again before it does anything else, so the thread that
+    // cancels it can release its output at once instead of waiting for it to wake.
+    enum class AtRest : uint8_t {
+        No      = 0,
+        Outputs = 1, // still has other things to undo: a layer, a lock, keys a "press" step left down
+        Fully   = 2  // its output is all there is, so the flow may start again elsewhere straight away
+    };
+
     struct alignas(mask::core::kCacheLineSize) WorkerSlot {
         std::thread thread{};
         HANDLE      wakeEvent{nullptr};
@@ -143,9 +153,12 @@ private:
 
         std::atomic<uint32_t> commandGen{0U};
         std::atomic<uint32_t> cancelGen{0U};
-        std::atomic<bool>     busy{false};
         std::atomic<bool>     stopRequested{false};
-        std::atomic<bool>     holding{false}; // nothing left to do but keep the output down until cancelled
+        std::atomic<bool>     parked{false};  // waiting for a job: only then does a new one need the event
+        // The job is only "keep this key down", already done by the launching thread: the worker sleeps on. Whoever
+        // takes this flag back to false lets the key go and frees the slot.
+        std::atomic<bool>     holdsAlone{false};
+        std::atomic<AtRest>   atRest{AtRest::No};
 
         std::atomic<uint32_t> assignedRuleIndex{kInvalidIndex};
         std::atomic<uint32_t> assignedSourceRuleIndex{kInvalidIndex};
@@ -161,6 +174,7 @@ private:
         uint32_t jobRuleIndex{0U};
         uint32_t jobExpectedCancelGen{0U};
         uint16_t jobTriggerVk{0U};
+        uint16_t jobHoldVk{0U}; // for holdsAlone
         uint8_t  jobChordIndex{0xFFU};
         uint8_t  jobPriorityTier{1U};
         bool     jobTriggeredByHold{false};
@@ -171,6 +185,7 @@ private:
         uint64_t prngState{0x9E3779B97F4A7C15ULL};
         uint32_t momentaryLayerMask{0U};
         bool     exclusiveMouseLockHeld{false};
+        bool     leftKeysDown{false}; // a "press" step ran in this job
     };
 
     struct AuxTimedRelease {
@@ -256,6 +271,7 @@ private:
         uint64_t targetTsc,
         uint32_t expectedCancelGen
     ) const noexcept;
+    static void SetAtRest(WorkerSlot& slot) noexcept;
 
     [[nodiscard]] bool ExecuteBezierOnWorker(
         size_t slotIdx,
@@ -268,6 +284,13 @@ private:
 
     // `letGoHere` only from the thread that launches workers: the slot must not get a new job meanwhile.
     void CancelWorkerSlot(size_t slotIdx, bool letGoHere = false) noexcept;
+    void EndHoldAlone(size_t slotIdx, bool launching) noexcept; // only after winning holdsAlone
+    void FreeWorkerSlot(size_t slotIdx) noexcept;
+    void WakeWorkers() noexcept; // does the wakes noted above
+    struct WakeAtExit {
+        ParallelRuleScheduler& scheduler;
+        ~WakeAtExit() { scheduler.WakeWorkers(); }
+    };
     [[nodiscard]] bool SendFirstPress(const CompiledRule& rule, uint32_t actionIndex, uint8_t workerId) noexcept;
     [[nodiscard]] static bool IsInstantTap(const CompiledAction& action) noexcept;
     [[nodiscard]] bool StopWorkersOrLeaveIt() noexcept;
@@ -275,8 +298,17 @@ private:
     void CancelWorkersForTriggerVk(uint16_t vk) noexcept;
     void CancelWorkersForChord(uint8_t chordIdx) noexcept;
     [[nodiscard]] uint32_t CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept;
-    void WaitForWorkersOfRule(uint32_t ruleIndex) const noexcept; // at most 2 ms
+    void WaitForWorkersOfRule(uint32_t ruleIndex) noexcept; // at most 2 ms
     [[nodiscard]] bool OnlyCancelledWorkersForRule(uint32_t ruleIndex) const noexcept;
+    // Calls fn(index, slot) for every worker that has a job. Pairs with the worker's release, so a slot seen
+    // free is really finished with; seq_cst (a plain load on x64) for AbortAllWorkers.
+    template <typename Fn>
+    void ForEachBusyWorker(Fn&& fn) const noexcept {
+        for (uint32_t left = busyWorkers_.load(std::memory_order_seq_cst); left != 0U; left &= left - 1U) {
+            const auto i = static_cast<size_t>(std::countr_zero(left));
+            fn(i, workers_[i]);
+        }
+    }
 
     // ---- PRNG & Jitter Helpers -------------------------------------------------------
     [[nodiscard]] static uint64_t NextRandomU64(uint64_t& state) noexcept;
@@ -461,11 +493,20 @@ private:
     // 32 Parallel Rule Worker Pool
     std::array<WorkerSlot, kMaxParallelWorkers> workers_{};
 
+    // Bit i = worker i has a job. Set by the thread that launches, cleared by the worker when it is done with
+    // the slot. One word, because every trigger asks about all 32 workers and each slot is a separate cache miss.
+    alignas(mask::core::kCacheLineSize) std::atomic<uint32_t> busyWorkers_{0U};
+    static_assert(kMaxParallelWorkers == 32U, "busyWorkers_ has one bit per worker.");
+    // Launching thread only: workers to wake once every press and release of this pass is out. Waking a thread
+    // takes longer than sending, so a wake in between would hold up the next flow on the same key.
+    uint32_t launchedToWake_{0U};
+    uint32_t cancelledToWake_{0U};
+
     // Thread-Safe Shared Rule Variables, Cooldowns, Layer Stack & Sensors
     std::array<std::atomic<int64_t>, kMaxVarSlots>              vars_{};
     std::array<std::atomic<uint64_t>, kMaxCooldownSlots>        cooldownExpireTsc_{};
     std::array<uint64_t, kMaxCompiledTrackedRules>              ruleCooldownExpireTsc_{};
-    std::array<std::atomic<bool>, kMaxCompiledTrackedRules>     rulePendingQueue_{};
+    std::array<std::atomic<uint64_t>, 4>                        rulePendingBits_{}; // Queue policy: run once more when done
     std::array<uint64_t, 4>                                     ruleToggleBits_{};
     std::array<uint64_t, 4>                                     holdArmedBits_{};
     std::array<uint64_t, 4>                                     compositePrevActiveBits_{};

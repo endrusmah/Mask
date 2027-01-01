@@ -10,7 +10,7 @@ namespace mask::runtime {
 // =====================================================================================
 
 void ParallelRuleScheduler::CoordinatorTick(uint64_t currentTsc, bool borrowed) noexcept {
-    if (!borrowed && std::exchange(abortOwed_, false)) AbortAllWorkers();
+    if (!borrowed && std::exchange(abortOwed_, false)) AbortAllWorkers(true);
     borrowedTick_ = borrowed;
     if (ProcessPendingQueues(currentTsc)) EvaluateDynamicAndTimers(currentTsc);
     borrowedTick_ = false;
@@ -26,22 +26,23 @@ bool ParallelRuleScheduler::CanBorrowTick() const noexcept {
 // take 50 ms, which an input thread must not do: Windows holds up the whole PC's keyboard for a hook.
 // False = that wait is left to the engine, which does it before anything else.
 bool ParallelRuleScheduler::StopWorkersOrLeaveIt() noexcept {
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        if (workers_[i].busy.load(std::memory_order_acquire)) CancelWorkerSlot(i, true);
+    if (!borrowedTick_) {
+        AbortAllWorkers(true);
+        return true;
     }
-    if (borrowedTick_) {
-        abortOwed_ = true;
-        return false;
-    }
-    AbortAllWorkers();
-    return true;
+    ForEachBusyWorker([this](size_t i, const WorkerSlot&) noexcept { CancelWorkerSlot(i, true); });
+    abortOwed_ = true;
+    return false;
 }
 
 bool ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
+    const WakeAtExit wakes{*this};
     SyncSnapshotAtTickBoundary();
 
-    if (!borrowedTick_ && sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
-        AbortAllWorkers();
+    // Look first: writing on every pass would take the line of flags away from every thread that reads it.
+    if (!borrowedTick_ && sharedState_.flushAllRequested.load(std::memory_order_acquire) &&
+        sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
+        AbortAllWorkers(true);
     }
 
     mask::core::MacroConfig cmd{};
@@ -56,7 +57,7 @@ bool ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
     if (suppressed && !wasSuppressed_) {
         if (borrowedTick_) return false;
         ReleaseLegacyTriggerFollowingSlots();
-        AbortAllWorkers();
+        AbortAllWorkers(true);
     }
     wasSuppressed_ = suppressed;
 
@@ -113,6 +114,7 @@ bool ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
 }
 
 void ParallelRuleScheduler::EvaluateDynamicAndTimers(uint64_t currentTsc) noexcept {
+    const WakeAtExit wakes{*this};
     SyncSnapshotAtTickBoundary();
 
     if (auxTimedActiveMask_ != 0U) {

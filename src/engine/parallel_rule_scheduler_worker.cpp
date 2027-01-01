@@ -16,6 +16,8 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask rule worker");
     auto& slot = workers_[slotIdx];
     uint32_t seenCmdGen = 0U;
+    bool justWorked = false;
+    const uint64_t lingerTsc = timingEngine_.MicrosecondsToTsc(50ULL);
     // Boosted for good: a sleeping thread costs nothing, while boosting it after a trigger arrived
     // roughly doubled the time to the first click after a pause.
     const HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
@@ -24,7 +26,25 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         const uint32_t curCmdGen = slot.commandGen.load(std::memory_order_acquire);
         if (curCmdGen == seenCmdGen) {
             if (slot.wakeEvent != nullptr) {
-                (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
+                // Right after a job, max precision looks for the next one a moment longer: a launch that comes in
+                // time needs no wake. Once only, so an idle worker still sleeps.
+                if (std::exchange(justWorked, false) && sharedState_.spinPolicy.load(std::memory_order_relaxed) == 1U) {
+                    const uint64_t start = mask::timing::TimingEngine::ReadTsc();
+                    while (slot.commandGen.load(std::memory_order_acquire) == seenCmdGen &&
+                           !slot.stopRequested.load(std::memory_order_relaxed) &&
+                           mask::timing::TimingEngine::ReadTsc() - start < lingerTsc) {
+                        _mm_pause();
+                    }
+                    continue;
+                }
+                // Say so, then look again. WakeWorkers publishes the job, then looks at `parked`. With both
+                // sides seq_cst at least one sees the other, so no job is left waiting.
+                slot.parked.store(true, std::memory_order_seq_cst);
+                if (slot.commandGen.load(std::memory_order_seq_cst) == seenCmdGen &&
+                    !slot.stopRequested.load(std::memory_order_acquire)) {
+                    (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
+                }
+                slot.parked.store(false, std::memory_order_relaxed);
             } else {
                 Sleep(1U);
             }
@@ -33,7 +53,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
 
         seenCmdGen = curCmdGen;
 
-        std::shared_ptr<const CompiledRuleSnapshot> snap = slot.jobSnapshot;
+        const std::shared_ptr<const CompiledRuleSnapshot> snap = std::move(slot.jobSnapshot);
         const uint32_t ruleIdx     = slot.jobRuleIndex;
         const uint16_t trigVk      = slot.jobTriggerVk;
         bool byHold                = slot.jobTriggeredByHold;
@@ -63,12 +83,14 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                 slot.exclusiveMouseLockHeld = false;
                 ReleaseMomentaryLayers(slot.momentaryLayerMask);
 
+                const uint64_t pendingBit = 1ULL << (ruleIdx & 63U);
                 const bool cancelled = slot.stopRequested.load(std::memory_order_acquire) ||
                                        (slot.cancelGen.load(std::memory_order_acquire) != myCancelGen);
                 slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_seq_cst); // before looking for a queued run
                 if (!cancelled &&
                     ruleIdx < kMaxCompiledTrackedRules &&
-                    rulePendingQueue_[ruleIdx].exchange(false, std::memory_order_acq_rel)) {
+                    (rulePendingBits_[ruleIdx >> 6U].load(std::memory_order_acquire) & pendingBit) != 0ULL &&
+                    (rulePendingBits_[ruleIdx >> 6U].fetch_and(~pendingBit, std::memory_order_acq_rel) & pendingBit) != 0ULL) {
                     if (!sharedState_.automationPaused.load(std::memory_order_acquire) &&
                         !TriggersSuppressed() &&
                         snap->generation == cachedSnapshotGen_.load(std::memory_order_acquire)) {
@@ -90,17 +112,31 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         }
 
         mask::core::AtHandoff(mask::core::HandoffPoint::WorkerLeaving);
-        slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
-        slot.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
-        slot.assignedTriggerVk.store(0U, std::memory_order_release);
-        slot.assignedChordIndex.store(0xFFU, std::memory_order_release);
-        slot.assignedTriggeredByHold.store(false, std::memory_order_release);
-        slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
-        slot.jobSnapshot.reset();
-        slot.busy.store(false, std::memory_order_release);
+        FreeWorkerSlot(slotIdx);
+        justWorked = true;
     }
 
     mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
+}
+
+// The last thing anybody does with a job: the slot may be given a new one from here on.
+void ParallelRuleScheduler::FreeWorkerSlot(size_t slotIdx) noexcept {
+    auto& slot = workers_[slotIdx];
+    slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
+    slot.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
+    slot.assignedTriggerVk.store(0U, std::memory_order_release);
+    slot.assignedChordIndex.store(0xFFU, std::memory_order_release);
+    slot.assignedTriggeredByHold.store(false, std::memory_order_release);
+    slot.assignedTriggeredByAlwaysActive.store(false, std::memory_order_release);
+    busyWorkers_.fetch_and(~(1U << slotIdx), std::memory_order_release);
+}
+
+// seq_cst here and in CancelWorkerSlot: the worker says it rests and then reads cancelGen, the other thread
+// bumps cancelGen and then asks whether it rests. On the way out the worker takes the promise back first and
+// reads cancelGen after that, so a release sent on its behalf is never followed by a press from it.
+void ParallelRuleScheduler::SetAtRest(WorkerSlot& slot) noexcept {
+    const bool more = slot.leftKeysDown || slot.exclusiveMouseLockHeld || slot.momentaryLayerMask != 0U;
+    slot.atRest.store(more ? AtRest::Outputs : AtRest::Fully, std::memory_order_seq_cst);
 }
 
 bool ParallelRuleScheduler::WaitPhaseLocked(
@@ -108,13 +144,24 @@ bool ParallelRuleScheduler::WaitPhaseLocked(
     uint64_t targetTsc,
     uint32_t expectedCancelGen
 ) const noexcept {
+    const auto cancelled = [&]() noexcept {
+        return slot.stopRequested.load(std::memory_order_acquire) ||
+               slot.cancelGen.load(std::memory_order_seq_cst) != expectedCancelGen;
+    };
+    if (!cancelled() && mask::timing::TimingEngine::ReadTsc() >= targetTsc) {
+        return true;
+    }
+    SetAtRest(slot);
+    const auto wakeUp = [&]() noexcept {
+        slot.atRest.store(AtRest::No, std::memory_order_seq_cst);
+        return !cancelled();
+    };
     for (;;) {
-        if (slot.stopRequested.load(std::memory_order_acquire) ||
-            slot.cancelGen.load(std::memory_order_acquire) != expectedCancelGen) {
-            return false;
+        if (cancelled()) {
+            return wakeUp();
         }
         if (mask::timing::TimingEngine::ReadTsc() >= targetTsc) {
-            return true;
+            return wakeUp();
         }
         if (timingEngine_.WaitUntilTscOrCancel(
                 targetTsc,
@@ -122,7 +169,7 @@ bool ParallelRuleScheduler::WaitPhaseLocked(
                 slot.wakeEvent,
                 &slot.cancelGen,
                 expectedCancelGen)) {
-            return true;
+            return wakeUp();
         }
     }
 }
@@ -143,6 +190,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         return;
     }
     auto& slot = workers_[slotIdx];
+    slot.leftKeysDown = false;
     const auto& rule = snap.rules[ruleIndex];
     const uint8_t workerId   = static_cast<uint8_t>(slotIdx);
     const uint8_t tier       = static_cast<uint8_t>(rule.priority);
@@ -185,7 +233,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
 
     auto isCancelled = [&]() noexcept -> bool {
         return slot.stopRequested.load(std::memory_order_acquire) ||
-               slot.cancelGen.load(std::memory_order_acquire) != myCancelGen;
+               slot.cancelGen.load(std::memory_order_seq_cst) != myCancelGen; // seq_cst: see SetAtRest
     };
 
     const auto instantTap = [](const CompiledAction& a) noexcept { return IsInstantTap(a); };
@@ -365,6 +413,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                         // Paced like a tap, or a loop of presses and releases would run far ahead of the device.
                         if (!isDown(act.vkCode) && !waitForBacklog(act.vkCode, mask::hid::kHubPacedBacklog, false, act.send)) return;
                         leftDown[(act.vkCode & 0xFFU) >> 6U] |= 1ULL << (act.vkCode & 63U);
+                        slot.leftKeysDown = true;
                         if (!press(kCoordinatorWorkerId, act.vkCode, act.send)) {
                             return;
                         }
@@ -738,18 +787,18 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
             case mask::rules::ActionNodeKind::StopFlow: {
                 const auto scope = static_cast<mask::rules::StopScope>(act.subMode);
                 if (scope != mask::rules::StopScope::ThisRun) {
-                    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-                        if (i == slotIdx || !workers_[i].busy.load(std::memory_order_acquire)) {
-                            continue;
+                    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
+                        if (i == slotIdx) {
+                            return;
                         }
                         if (scope == mask::rules::StopScope::EntireFlow) {
-                            const auto* other = snap.GetRule(workers_[i].assignedRuleIndex.load(std::memory_order_acquire));
+                            const auto* other = snap.GetRule(w.assignedRuleIndex.load(std::memory_order_acquire));
                             if (other == nullptr || rule.flowGroupId == 0U || other->flowGroupId != rule.flowGroupId) {
-                                continue;
+                                return;
                             }
                         }
                         CancelWorkerSlot(i);
-                    }
+                    });
                 }
                 stoppedByFlow = true;
                 pc = ruleEnd;
@@ -764,7 +813,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         triggeredByHold &&
         (heldAnyKey || heldAnyGamepad || slot.momentaryLayerMask != 0U || slot.exclusiveMouseLockHeld)) {
         mask::core::AtHandoff(mask::core::HandoffPoint::WorkerHolding);
-        slot.holding.store(true, std::memory_order_seq_cst);
+        SetAtRest(slot);
         while (!isCancelled()) {
             if (slot.wakeEvent != nullptr) {
                 (void)WaitForSingleObject(slot.wakeEvent, INFINITE);
@@ -772,7 +821,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
                 Sleep(1U);
             }
         }
-        slot.holding.store(false, std::memory_order_release);
+        slot.atRest.store(AtRest::No, std::memory_order_release); // cancelled: nothing follows but cleaning up
     }
 }
 
@@ -890,51 +939,90 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     auto& w = workers_[slotIdx];
     w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
     mask::core::AtHandoff(mask::core::HandoffPoint::SlotCancelled);
-    // A worker that only keeps something down has nothing more to add: let go from here, without waiting for
-    // it to wake. It then finds nothing left to release.
-    if (letGoHere && w.holding.load(std::memory_order_seq_cst) && outputHub_.HasSlack()) {
-        outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
+    if (w.holdsAlone.load(std::memory_order_seq_cst) && w.holdsAlone.exchange(false, std::memory_order_acq_rel)) {
+        EndHoldAlone(slotIdx, letGoHere);
+        return;
     }
-    if (w.wakeEvent != nullptr) {
+    // Let go from here, without waiting for the worker to wake. It then finds nothing left to release.
+    const auto rest = letGoHere ? w.atRest.load(std::memory_order_seq_cst) : AtRest::No;
+    if (rest != AtRest::No && outputHub_.HasSlack()) {
+        outputHub_.ReleaseAllOwnedByWorker(static_cast<uint8_t>(slotIdx));
+        if (rest == AtRest::Fully) {
+            // The run is over for everyone else. The worker only has to notice and free the slot.
+            w.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
+            w.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
+            w.assignedTriggerVk.store(0U, std::memory_order_release);
+        }
+    }
+    if (letGoHere) {
+        cancelledToWake_ |= 1U << slotIdx;
+    } else if (w.wakeEvent != nullptr) {
         (void)SetEvent(w.wakeEvent);
     }
 }
 
-void ParallelRuleScheduler::CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort) noexcept {
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        auto& w = workers_[i];
-        if (!w.busy.load(std::memory_order_acquire)) {
-            continue;
+void ParallelRuleScheduler::EndHoldAlone(size_t slotIdx, bool launching) noexcept {
+    auto& w = workers_[slotIdx];
+    sharedState_.graphTelemetry.activeInstances.fetch_sub(1U, std::memory_order_relaxed);
+    if (outputHub_.HasSlack()) {
+        (void)outputHub_.SetKeyUp(
+            static_cast<uint8_t>(slotIdx), w.jobPriorityTier, w.jobHoldVk, static_cast<int32_t>(w.jobRuleIndex));
+        FreeWorkerSlot(slotIdx);
+        return;
+    }
+    // Output is backed up, and a refused key-up would leave the key down for good. A job without a snapshot makes
+    // the worker let go: it can wait for room, and counts what it cannot deliver. The slot stays busy until then.
+    w.commandGen.fetch_add(1U, std::memory_order_release);
+    if (launching) {
+        launchedToWake_ |= 1U << slotIdx;
+    } else if (w.wakeEvent != nullptr) {
+        (void)SetEvent(w.wakeEvent);
+    }
+}
+
+void ParallelRuleScheduler::WakeWorkers() noexcept {
+    const uint32_t cancelled = std::exchange(cancelledToWake_, 0U);
+    const uint32_t launched = std::exchange(launchedToWake_, 0U) & ~cancelled;
+    if ((cancelled | launched) == 0U) {
+        return;
+    }
+    // The jobs above were published with plain stores: order them before the look at `parked`.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (uint32_t left = cancelled | launched; left != 0U; left &= left - 1U) {
+        const auto& w = workers_[static_cast<size_t>(std::countr_zero(left))];
+        // A cancelled worker may be in any of its waits, so it always gets the event.
+        const bool needed = (cancelled & left & (~left + 1U)) != 0U || w.parked.load(std::memory_order_relaxed);
+        if (needed && w.wakeEvent != nullptr) {
+            (void)SetEvent(w.wakeEvent);
         }
+    }
+}
+
+void ParallelRuleScheduler::CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort) noexcept {
+    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
         if (w.assignedRuleIndex.load(std::memory_order_acquire) != ruleIndex) {
-            continue;
+            return;
         }
         if (onlyHoldOrReleaseToAbort) {
             const bool byHold = w.assignedTriggeredByHold.load(std::memory_order_acquire);
             const auto* r = (activeSnap_ != nullptr) ? activeSnap_->GetRule(ruleIndex) : nullptr;
             const bool relAbort = (r != nullptr && r->releaseToAbort);
             if (!byHold && !relAbort) {
-                continue;
+                return;
             }
         }
         CancelWorkerSlot(i, true);
-    }
+    });
 }
 
 void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
     if (vk == 0U || activeSnap_ == nullptr) {
         return;
     }
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        auto& w = workers_[i];
-        if (!w.busy.load(std::memory_order_acquire)) {
-            continue;
-        }
-        if (w.assignedTriggerVk.load(std::memory_order_acquire) != vk) {
-            continue;
-        }
-        if (w.assignedTriggeredByAlwaysActive.load(std::memory_order_acquire)) {
-            continue;
+    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
+        if (w.assignedTriggerVk.load(std::memory_order_acquire) != vk ||
+            w.assignedTriggeredByAlwaysActive.load(std::memory_order_acquire)) {
+            return;
         }
         const uint32_t rIdx = w.assignedRuleIndex.load(std::memory_order_acquire);
         const auto* r = activeSnap_->GetRule(rIdx);
@@ -945,29 +1033,25 @@ void ParallelRuleScheduler::CancelWorkersForTriggerVk(uint16_t vk) noexcept {
         if (abortOnRel) {
             CancelWorkerSlot(i, true);
         }
-    }
+    });
 }
 
 void ParallelRuleScheduler::CancelWorkersForChord(uint8_t chordIdx) noexcept {
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        auto& w = workers_[i];
-        if (w.busy.load(std::memory_order_acquire) &&
-            w.assignedChordIndex.load(std::memory_order_acquire) == chordIdx &&
+    ForEachBusyWorker([&](size_t i, const WorkerSlot& w) noexcept {
+        if (w.assignedChordIndex.load(std::memory_order_acquire) == chordIdx &&
             w.assignedTriggeredByHold.load(std::memory_order_acquire)) {
             CancelWorkerSlot(i, true);
         }
-    }
+    });
 }
 
 uint32_t ParallelRuleScheduler::CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept {
     uint32_t cnt = 0U;
-    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
-        const auto& w = workers_[i];
-        if (w.busy.load(std::memory_order_acquire) &&
-            w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex) {
+    ForEachBusyWorker([&](size_t, const WorkerSlot& w) noexcept {
+        if (w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex) {
             ++cnt;
         }
-    }
+    });
     return cnt;
 }
 

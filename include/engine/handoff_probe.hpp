@@ -23,7 +23,7 @@ struct HandoffProbe {
 
     static auto& Slot(size_t i) noexcept { return mask::hid::NativeHidTransport::Instance().slots_[i]; }
     static HANDLE WorkerThread(Scheduler& s, size_t i) noexcept { return s.workers_[i].thread.native_handle(); }
-    static bool WorkerHolds(const Scheduler& s, size_t i) noexcept { return s.workers_[i].holding.load(); }
+    static bool WorkerHolds(const Scheduler& s, size_t i) noexcept { return s.workers_[i].atRest.load() != Scheduler::AtRest::No; }
     static HANDLE LaneThread(Hub& h, size_t i) noexcept {
         std::thread* const all[4]{&h.mouseThread_, &h.keyboardThread_, &h.winKeyThread_, &h.gamepadThread_};
         return all[i & 3U]->native_handle();

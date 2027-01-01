@@ -7,12 +7,15 @@
 #include <atomic>
 #include <array>
 #include <type_traits>
+#include <algorithm>
 #include <new>
+#include <intrin.h>
 #include <string_view>
 
 namespace mask::core {
 
 inline constexpr size_t kCacheLineSize = 64;
+inline constexpr size_t kApart         = 128; // the CPU fetches lines in pairs, so what threads fight over stays two lines apart
 inline constexpr size_t kMaxMacroSlots = 64;
 inline constexpr size_t kMaxSequenceSteps = 8;
 inline constexpr size_t kMaxComplexSequences = 16;
@@ -527,6 +530,8 @@ public:
         Slot& s = slots[t & kIndexMask];
         while (s.writing.exchange(1U, std::memory_order_acquire) != 0U) {
             // Contention occurs only if >= Capacity writers wrap simultaneously onto the exact same slot.
+            // Wait by reading, so the writer in there keeps its cache line.
+            while (s.writing.load(std::memory_order_relaxed) != 0U) _mm_pause();
         }
         const uint64_t curSeq = s.seq.load(std::memory_order_relaxed);
         s.seq.store(curSeq + 1ULL, std::memory_order_release); // Odd: write in progress
@@ -748,34 +753,27 @@ public:
     SPSCQueue& operator=(const SPSCQueue&) = delete;
 
     [[nodiscard]] bool try_push(const T& item) noexcept {
-        const size_t currentTail = tail_.load(std::memory_order_relaxed);
-        const size_t nextTail = (currentTail + 1) & kIndexMask;
-
-        if (nextTail == headCache_) [[unlikely]] {
+        const size_t t = tail_.load(std::memory_order_relaxed);
+        if (t - headCache_ >= Capacity) [[unlikely]] {
             headCache_ = head_.load(std::memory_order_acquire);
-            if (nextTail == headCache_) [[unlikely]] {
+            if (t - headCache_ >= Capacity) [[unlikely]] {
                 return false; // Queue full
             }
         }
 
-        buffer_[currentTail] = item;
-        tail_.store(nextTail, std::memory_order_release);
+        buffer_[t & kIndexMask] = item;
+        tail_.store(t + 1, std::memory_order_release);
         return true;
     }
 
     // Producer-only. One release publishes both edges, including across wrap.
     // The single consumer can only increase the space available after this check.
-    [[nodiscard]] bool can_push_pair() noexcept {
-        const auto t = tail_.load(std::memory_order_relaxed);
-        const auto enough = [&] { return ((headCache_ - t - 1) & kIndexMask) >= 2; };
-        if (!enough()) headCache_ = head_.load(std::memory_order_acquire);
-        return enough();
-    }
+    [[nodiscard]] bool can_push_pair() noexcept { return has_room(2); }
 
     // Producer-only: space for `n` more items right now.
     [[nodiscard]] bool has_room(size_t n) noexcept {
         const auto t = tail_.load(std::memory_order_relaxed);
-        const auto enough = [&] { return ((headCache_ - t - 1) & kIndexMask) >= n; };
+        const auto enough = [&] { return Capacity - (t - headCache_) >= n; };
         if (!enough()) headCache_ = head_.load(std::memory_order_acquire);
         return enough();
     }
@@ -783,9 +781,9 @@ public:
     [[nodiscard]] bool try_push_pair(const T& first, const T& second) noexcept {
         if (!can_push_pair()) return false;
         const auto t = tail_.load(std::memory_order_relaxed);
-        buffer_[t] = first;
+        buffer_[t & kIndexMask] = first;
         buffer_[(t + 1) & kIndexMask] = second;
-        tail_.store((t + 2) & kIndexMask, std::memory_order_release);
+        tail_.store(t + 2, std::memory_order_release);
         return true;
     }
 
@@ -799,8 +797,8 @@ public:
             }
         }
 
-        outItem = buffer_[currentHead];
-        head_.store((currentHead + 1) & kIndexMask, std::memory_order_release);
+        outItem = buffer_[currentHead & kIndexMask];
+        head_.store(currentHead + 1, std::memory_order_release);
         return true;
     }
 
@@ -808,13 +806,14 @@ public:
     [[nodiscard]] const T* peek() noexcept {
         const size_t h = head_.load(std::memory_order_relaxed);
         if (h == tailCache_) tailCache_ = tail_.load(std::memory_order_acquire);
-        return h == tailCache_ ? nullptr : &buffer_[h];
+        return h == tailCache_ ? nullptr : &buffer_[h & kIndexMask];
     }
 
     [[nodiscard]] size_t size_approx() const noexcept {
-        const size_t t = tail_.load(std::memory_order_acquire);
+        // Head first: read the other way round, a busy queue could look as if more was taken than ever put in.
         const size_t h = head_.load(std::memory_order_acquire);
-        return (t - h) & kIndexMask;
+        const size_t t = tail_.load(std::memory_order_acquire);
+        return (std::min)(t - h, Capacity);
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -824,6 +823,7 @@ public:
 private:
     static constexpr size_t kIndexMask = Capacity - 1;
 
+    // Both positions only ever grow, so "full" and "empty" never look alike and every slot is used.
     // Producer-owned cache line
     alignas(kCacheLineSize) std::atomic<size_t> tail_{0};
     size_t headCache_{0};
@@ -844,7 +844,7 @@ private:
  * Capacity must be a power of two >= 2.
  */
 template <typename T, size_t Capacity>
-class alignas(kCacheLineSize) MPSCQueue {
+class alignas(kApart) MPSCQueue {
     static_assert((Capacity >= 2) && ((Capacity & (Capacity - 1)) == 0),
                   "MPSCQueue Capacity must be a power of 2 >= 2.");
     static_assert(std::is_trivially_copyable_v<T>,
@@ -874,8 +874,9 @@ public:
             const size_t seq = cell->sequence.load(std::memory_order_acquire);
             const intptr_t dif = static_cast<intptr_t>(seq - pos);
             if (dif == 0) {
+                // Relaxed: the cell's own sequence number is what hands the data over.
                 if (tail_.compare_exchange_weak(pos, pos + 1,
-                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed,
                                                 std::memory_order_relaxed)) {
                     break;
                 }
@@ -919,25 +920,27 @@ private:
     static constexpr size_t kIndexMask = Capacity - 1;
 
     // Producer-shared cache line (claimed via CAS by concurrent producers)
-    alignas(kCacheLineSize) std::atomic<size_t> tail_{0};
-    uint8_t padProducer_[kCacheLineSize - sizeof(std::atomic<size_t>)]{};
+    alignas(kApart) std::atomic<size_t> tail_{0};
+    uint8_t padProducer_[kApart - sizeof(std::atomic<size_t>)]{};
 
     // Consumer-owned cache line (advanced solely by the single consumer)
-    alignas(kCacheLineSize) std::atomic<size_t> head_{0};
-    uint8_t padConsumer_[kCacheLineSize - sizeof(std::atomic<size_t>)]{};
+    alignas(kApart) std::atomic<size_t> head_{0};
+    uint8_t padConsumer_[kApart - sizeof(std::atomic<size_t>)]{};
 
-    // Data storage aligned to cache line boundary
-    alignas(kCacheLineSize) std::array<Cell, Capacity> buffer_{};
+    // Neighbouring entries share a line on purpose: giving each its own made a hand-off slower.
+    alignas(kApart) std::array<Cell, Capacity> buffer_{};
 };
 
 /**
  * @brief Shared Engine State across GameInput Thread, Real-Time Engine Thread, Watchdog Thread, and UI Thread.
  * Strictly pre-allocated and cache-line segregated.
  */
-struct alignas(kCacheLineSize) EngineSharedState {
-    // Cache Line 0: Lifecycle, Watchdog Heartbeat & Interactive Key-Binding Capture State
-    alignas(kCacheLineSize) std::atomic<uint64_t> heartbeatCounter{0};
-    std::atomic<bool>     engineRunning{true};
+struct alignas(kApart) EngineSharedState {
+    // Written on every engine pass, so nothing else lives here.
+    alignas(kApart) std::atomic<uint64_t> heartbeatCounter{0};
+
+    // What every trigger reads on its way to the device and hardly anybody writes: one line, so one miss.
+    alignas(kApart) std::atomic<bool> engineRunning{true};
     std::atomic<bool>     emergencyPanicTriggered{false}; // Set by the input thread on the panic chord; consumed by the watchdog
     std::atomic<bool>     automationPaused{false};
     std::atomic<bool>     flushAllRequested{false};
@@ -948,10 +951,21 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<uint16_t> capturedVk{0};              // Written by GameInput or UI when captureBindTarget != 0
     std::atomic<uint32_t> captureSerial{0};           // Incremented every time a new key-capture session starts
     std::atomic<uint32_t> outputFailureStreak{0};     // Consecutive failed hardware report submissions
-    std::atomic<uint64_t> lastSyntheticHardwareWriteTsc{0}; // Used by GameInput pipeline as secondary echo guard
+    std::atomic<uint16_t> globalPauseVk{kVkDefaultPause};
+    std::atomic<uint16_t> globalStopAllVk{0};
+    std::atomic<bool>     simulateOnly{false};
+    std::atomic<bool>     inspectorEnabled{false};
+    std::atomic<bool>     benchDryRunOutput{false};
+    std::atomic<uint8_t>  registrationMode{0};        // core::RegistrationMode
+    std::atomic<uint8_t>  frameSafeHoldMs{20};        // FrameSafe: shortest press
+    std::atomic<uint8_t>  frameSafeGapMs{20};         // FrameSafe: shortest gap before the same press again
+    std::atomic<uint32_t> foregroundExeSeq{0U};       // guards foregroundExeLower
+
+    // Written by every press and release.
+    alignas(kApart) std::atomic<uint64_t> lastSyntheticHardwareWriteTsc{0}; // Used by GameInput pipeline as secondary echo guard
     std::atomic<uint32_t> activeMouseButtonMask{0};         // Tracked HMMouseButtons bitmask currently held on virtual mouse
     std::atomic<uint8_t>  activeKeyModifierMask{0};         // Tracked HMKeyModifiers bitmask currently held on virtual keyboard
-    std::atomic<uint64_t> telemetrySequence{0};
+    alignas(kApart) std::atomic<uint64_t> telemetrySequence{0};
     TelemetrySnapshot     telemetry{};
 
     // Keys the input thread must verify by polling (macro triggers + built-in hotkeys). Written by the UI thread.
@@ -959,16 +973,11 @@ struct alignas(kCacheLineSize) EngineSharedState {
     std::atomic<bool>     anyMacroEnabled{false};
 
     // Global runtime policy, hotkeys, and remapping layer state (written by UI/Input, read across threads)
-    alignas(kCacheLineSize) std::atomic<uint16_t> globalPauseVk{kVkDefaultPause};
-    std::atomic<uint16_t> globalStopAllVk{0};
-    std::atomic<uint8_t>  activeRemapLayer{0};
+    alignas(kCacheLineSize) std::atomic<uint8_t> activeRemapLayer{0};
     std::atomic<bool>     remapUnlocked{true};
     std::atomic<bool>     lowPowerUiMode{false};
     std::atomic<uint32_t> armedPollIntervalUs{1000};
     std::atomic<uint32_t> spinPolicy{0};              // 0=Auto, 1=MaxPrecision, 2=Eco
-    std::atomic<uint8_t>  registrationMode{0};        // core::RegistrationMode
-    std::atomic<uint8_t>  frameSafeHoldMs{20};        // FrameSafe: shortest press
-    std::atomic<uint8_t>  frameSafeGapMs{20};         // FrameSafe: shortest gap before the same press again
     std::atomic<bool>     panicChordEnabled{true};
     std::atomic<bool>     soundFeedbackEnabled{false};
 
@@ -996,15 +1005,12 @@ struct alignas(kCacheLineSize) EngineSharedState {
     SPSCQueue<OutputBatchItem, 4096>   outputBatchQueue{};
 
     // Benchmark Instrumentation (--bench E2E latency & dry-run verification)
-    alignas(kCacheLineSize) std::atomic<bool> benchDryRunOutput{false};
-    std::atomic<uint64_t> benchLastCompleteTsc{0};
+    alignas(kCacheLineSize) std::atomic<uint64_t> benchLastCompleteTsc{0};
     std::atomic<uint64_t> benchLastCompleteToken{0};
     std::atomic<uint64_t> benchCompletedCount{0};
 
     // Schema v3 Runtime Controls, Multi-Layer Mask, Audio Peaks, Radial Menu & Live Inspector
-    alignas(kCacheLineSize) std::atomic<bool> simulateOnly{false};
-    std::atomic<bool>     inspectorEnabled{false};
-    std::atomic<uint32_t> activeLayerMask{1U};        // Bitmask across up to 32 layers (bit 0 = Base)
+    alignas(kCacheLineSize) std::atomic<uint32_t> activeLayerMask{1U};        // Bitmask across up to 32 layers (bit 0 = Base)
     std::array<std::atomic<int32_t>, 4> audioPeakDbX100{}; // Full(0)/Low(1)/Mid(2)/High(3) peak in dBFS * 100
     std::atomic<uint64_t> compiledSnapshotGen{0ULL};
     std::atomic<bool>     radialMenuVisible{false};
@@ -1015,9 +1021,8 @@ struct alignas(kCacheLineSize) EngineSharedState {
     GraphTelemetry graphTelemetry{};
 
     // Foreground app tracking & lock-free wakeup sequence counters
-    alignas(kCacheLineSize) std::atomic<uint32_t> foregroundExeSeq{0U};
-    char                  foregroundExeLower[64]{};
-    std::atomic<uint32_t> engineWakeSeq{0U};
+    alignas(kCacheLineSize) char foregroundExeLower[64]{};
+    alignas(kApart) std::atomic<uint32_t> engineWakeSeq{0U}; // bumped by every input event
     std::atomic<uint32_t> sensorWakeSeq{0U};
 
     EngineSharedState() noexcept {

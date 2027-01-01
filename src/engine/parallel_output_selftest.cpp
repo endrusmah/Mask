@@ -270,8 +270,9 @@ bool ParallelOutputHub::RunParallelOutputSelfTest() noexcept {
     if (ok) {
         mask::core::SPSCQueue<uint32_t, 4> q;
         uint32_t v{};
-        if (!q.try_push_pair(1,2) || q.try_push_pair(3,4) || !q.try_pop(v) || v != 1 ||
-            !q.try_pop(v) || v != 2 || !q.empty() || !q.try_push(3) || !q.try_push_pair(4,5) ||
+        if (!q.try_push(9) || !q.try_push_pair(1,2) || q.try_push_pair(3,4) || q.size_approx() != 3 ||
+            !q.try_push(8) || q.try_push(7) || q.size_approx() != 4 || !q.try_pop(v) || v != 9 || !q.try_pop(v) || v != 1 ||
+            !q.try_pop(v) || v != 2 || !q.try_pop(v) || v != 8 || !q.empty() || !q.try_push(3) || !q.try_push_pair(4,5) ||
             !q.try_pop(v) || v != 3 || !q.try_pop(v) || v != 4 || !q.try_pop(v) || v != 5 || !q.empty()) fail();
         const auto before = transport.SubmittedPackets();
         if (!hub.SetKeyDown(2,1,'K') || !hub.TapInstant(3,1,'K',-1) ||

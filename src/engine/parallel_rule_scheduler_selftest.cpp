@@ -795,6 +795,57 @@ bool ParallelRuleScheduler::RunParallelSchedulerSelfTest() noexcept {
         return fail(what);
     }
 
+    // ---- 9. Stops from another thread while flows start and end: nothing may stay down --
+    {
+        RuleProfile prof{};
+        prof.EnsureBaseLayer();
+        const auto add = [&](uint16_t trigger, uint16_t output, KeyActionMode mode) {
+            RuleChain rc{};
+            rc.enabled = true;
+            rc.trigger.vkCode = trigger;
+            rc.trigger.mode = TriggerMode::Hold;
+            ActionNode ka{};
+            ka.kind = ActionNodeKind::KeyAction;
+            ka.keyAction.mode = mode;
+            ka.keyAction.vkCode = output;
+            ka.keyAction.downMs = 0.02;
+            ka.keyAction.upMs = 0.02;
+            rc.actions.push_back(ka);
+            if (mode == KeyActionMode::Tap) rc.actions.push_back(ka);
+            prof.rules.push_back(rc);
+        };
+        add('Q', 'G', KeyActionMode::HoldWhileHeld); // no worker wakes for this one
+        add('W', 'H', KeyActionMode::Tap);
+        sched->SetCompiledSnapshot(RuleCompiler::Compile(prof));
+
+        std::atomic<bool> done{false};
+        std::thread stopper([&]() noexcept { // the part of AbortAllWorkers that meets a launch
+            while (!done.load(std::memory_order_acquire)) {
+                for (auto& w : sched->workers_) {
+                    w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
+                }
+                sched->ForEachBusyWorker([&](size_t i, const WorkerSlot&) noexcept { sched->CancelWorkerSlot(i); });
+                for (int i = 0; i < 40; ++i) _mm_pause();
+            }
+        });
+        for (uint32_t n = 0U; n < 3'000U; ++n) {
+            for (const bool down : {true, false}) {
+                pushKey('Q', down, te->ReadTsc());
+                pushKey('W', down, te->ReadTsc());
+                sched->CoordinatorTick(te->ReadTsc());
+                for (uint32_t i = 0U; i < (n * 7U) % 64U; ++i) _mm_pause();
+            }
+        }
+        done.store(true, std::memory_order_release);
+        stopper.join();
+        if (!waitUntilIdle(5'000U) || !hub->FlushAndDrainForTest(5'000U) ||
+            st->graphTelemetry.activeInstances.load() != 0U ||
+            st->syntheticHeldState['G'].load(std::memory_order_acquire) != 0U ||
+            st->syntheticHeldState['H'].load(std::memory_order_acquire) != 0U) {
+            return fail("9. stops while flows start and end");
+        }
+    }
+
     sched->Shutdown();
     hub->Shutdown();
     transport.Shutdown(false);
