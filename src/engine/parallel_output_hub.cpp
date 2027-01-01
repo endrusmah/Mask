@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <numeric>
+#include <utility>
 
 namespace mask::hid {
 
@@ -28,13 +29,11 @@ ParallelOutputHub::~ParallelOutputHub() noexcept {
 }
 
 void ParallelOutputHub::AcquireSpin(std::atomic_flag& flag) noexcept {
-    while (flag.test_and_set(std::memory_order_acquire)) {
-        while (flag.test(std::memory_order_relaxed)) _mm_pause();
-    }
+    SpinAcquire(flag);
 }
 
 void ParallelOutputHub::ReleaseSpin(std::atomic_flag& flag) noexcept {
-    flag.clear(std::memory_order_release);
+    SpinRelease(flag);
 }
 
 uint8_t ParallelOutputHub::ClampTier(uint8_t tier) noexcept {
@@ -169,8 +168,8 @@ constexpr uint64_t kCatchUpUs            = 200ULL;
 constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
 
 // Every control an item can hold down: mouse buttons, HID key usages + modifiers, or pad buttons.
-[[nodiscard]] std::array<uint64_t, 5> ControlsOf(const mask::core::OutputBatchItem& item) noexcept {
-    std::array<uint64_t, 5> bits{};
+[[nodiscard]] inline LaneControls ControlsOf(const mask::core::OutputBatchItem& item) noexcept {
+    LaneControls bits{};
     if (item.IsMouse()) {
         bits[0] = item.buttonsMask;
     } else if (item.IsKeyboard()) {
@@ -189,8 +188,8 @@ constexpr uint64_t kSpacingSlackUs       = 50ULL;      // not worth a wait
 
 // When the changes in `item` may go out, 0 if at once. Also gives the change that decides it.
 uint64_t ParallelOutputHub::EdgeDueTsc(
-    const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept {
-    const auto now = ControlsOf(item);
+    const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now,
+    uint64_t& base, uint8_t& code, bool& wasDown) const noexcept {
     const bool frameSafe = sharedState_.registrationMode.load(std::memory_order_relaxed) ==
         static_cast<uint8_t>(mask::core::RegistrationMode::FrameSafe);
     const uint64_t minHold = frameSafe
@@ -226,17 +225,19 @@ uint64_t ParallelOutputHub::EdgeDueTsc(
 // time the rule asked for (a stall must not squash a 20 ms press into nothing) and, in FrameSafe mode,
 // the minimum hold and gap. Order never changes. Returns false if a stop cancelled the item.
 bool ParallelOutputHub::WaitForEdgeSpacing(
-    DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait) noexcept {
-    if (ControlsOf(item) == lane.downBits) return true;
-    const bool viaWindows = NativeHidTransport::Instance().UsesWindowsInput(item);
+    DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t index, bool mayWait) noexcept {
+    if (now == lane.downBits) return true;
     uint64_t base = 0ULL;
     uint8_t  dueCode = 0U;
     bool     dueWasDown = false;
-    uint64_t due = EdgeDueTsc(lane, item, base, dueCode, dueWasDown);
+    uint64_t due = EdgeDueTsc(lane, item, now, base, dueCode, dueWasDown);
     const uint64_t slack = timingEngine_.MicrosecondsToTsc(kSpacingSlackUs);
+    // Nothing to keep apart, as for nearly every press: due the moment the last change was made.
+    if (due <= base + slack) return true;
+    const bool viaWindows = NativeHidTransport::Instance().UsesWindowsInput(item);
     // The target's clock starts when the change arrives, not when it was sent. This change will take about
     // as long to get there, so only a change that is later than usual moves the next one.
-    bool settling = due > base + slack && !item.IsGamepad();
+    bool settling = !item.IsGamepad();
     const uint64_t need = due - base;
     const uint64_t margin = timingEngine_.MicrosecondsToTsc(kReportMarginUs);
     const uint64_t overdue = timingEngine_.MicrosecondsToTsc(kOverdueLimitUs);
@@ -285,23 +286,21 @@ bool ParallelOutputHub::WaitForEdgeSpacing(
 }
 
 // How many keys or buttons this item changes compared with the item before it.
-uint32_t ParallelOutputHub::TakeAskedEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
-    const auto now = ControlsOf(item);
+uint32_t ParallelOutputHub::TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept {
     uint32_t edges = 0U;
     for (size_t w = 0; w < now.size(); ++w) edges += static_cast<uint32_t>(std::popcount(now[w] ^ lane.askedBits[w]));
     lane.askedBits = now;
     return edges;
 }
 
-void ParallelOutputHub::NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept {
-    const auto now = ControlsOf(item);
+void ParallelOutputHub::NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc, uint64_t changedTsc) noexcept {
     if (now == lane.downBits) return;
-    const uint64_t t = mask::timing::TimingEngine::ReadTsc();
+    const uint64_t t = changedTsc != 0ULL ? changedTsc : mask::timing::TimingEngine::ReadTsc();
     for (size_t w = 0; w < now.size(); ++w) {
         for (uint64_t diff = now[w] ^ lane.downBits[w]; diff != 0ULL; diff &= diff - 1ULL) {
             const size_t c = w * 64U + FirstSetBitIndex64(diff);
             lane.changeTsc[c]    = t;
-            lane.changeEnqTsc[c] = item.enqueueTsc;
+            lane.changeEnqTsc[c] = askedTsc;
         }
     }
     lane.downBits = now;
@@ -312,15 +311,14 @@ void ParallelOutputHub::RetryResync(DeviceLane& lane) noexcept {
     const SubmitWait wait{lane.resync.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate, nullptr, 0ULL};
     const SubmitResult r = NativeHidTransport::Instance().SubmitLaneItem(lane.resync, false, wait);
     if (r == SubmitResult::Busy || r == SubmitResult::Cancelled) return;
-    if (r == SubmitResult::Written) NoteEdges(lane, lane.resync);
+    if (r == SubmitResult::Written) NoteEdges(lane, ControlsOf(lane.resync), lane.resync.enqueueTsc);
     lane.resyncPending = false;
     lane.stalled       = false;
     lane.stallSinceTsc = 0ULL;
 }
 
 // A frame went out: what every path has to record, apart from the lane's own state.
-void ParallelOutputHub::NoteWritten(uint64_t benchToken, size_t items) noexcept {
-    sharedState_.benchTotalBatches.fetch_add(items, std::memory_order_release);
+void ParallelOutputHub::NoteWritten(uint64_t benchToken) noexcept {
     if (benchToken != 0ULL) {
         sharedState_.benchLastCompleteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
         sharedState_.benchLastCompleteToken.store(benchToken, std::memory_order_release);
@@ -331,40 +329,147 @@ void ParallelOutputHub::NoteWritten(uint64_t benchToken, size_t items) noexcept 
     }
 }
 
-// Sends the next item from the thread that queued it. Only ever does what the lane thread would have done
-// at once: anything that needs a wait, a retry or a stop stays queued, untouched, for the lane thread.
-// The caller holds the lane's producer guard and `draining`.
-bool ParallelOutputHub::TrySendInline(DeviceLane& lane) noexcept {
-    const mask::core::OutputBatchItem* const next = lane.fifo.peek();
-    if (next == nullptr || &lane == &winKeyLane_) return false;
+// Sends up to `n` new items from the thread that made them, without queueing them, while the lane thread is
+// parked with nothing queued. Returns how many went out; the caller queues the rest. The caller holds the
+// lane's producer guard, so nothing can be queued ahead of them meanwhile.
+size_t ParallelOutputHub::SendDirectLocked(DeviceLane& lane, const mask::core::OutputBatchItem* items, size_t n) noexcept {
+    // Nothing is queued yet, so there is no wake-up to miss and a plain look is enough. `draining` decides:
+    // acquiring it shows everything its last holder wrote.
+    if (&lane == &winKeyLane_ || !lane.laneWaiting.load(std::memory_order_acquire) ||
+        lane.draining.test_and_set(std::memory_order_acquire)) return 0U;
+    mask::core::AtHandoff(mask::core::HandoffPoint::InlineTaken);
+    size_t sent = 0U;
+    if (lane.fifo.empty()) {
+        while (sent < n && SendNow(lane, items[sent])) ++sent;
+        if (sent != 0U) {
+            // They count as queued and done. Done first: nobody may see one as still on its way.
+            lane.completedCount.store(lane.popped, std::memory_order_release);
+            lane.enqueuedCount.store(lane.enqueuedCount.load(std::memory_order_relaxed) + sent, std::memory_order_release);
+        }
+    }
+    mask::core::AtHandoff(mask::core::HandoffPoint::InlineDone);
+    ReleaseSpin(lane.draining);
+    return sent;
+}
+
+// Only ever does what the lane thread would have done at once: anything that needs a wait, a retry or a stop
+// is left alone for the lane thread. The caller holds the lane's producer guard and `draining`.
+bool ParallelOutputHub::SendNow(DeviceLane& lane, const mask::core::OutputBatchItem& next) noexcept {
     const uint64_t index = lane.popped;
     if (lane.stalled || lane.resyncPending || (lane.inPair && lane.pairSuppressed) ||
-        (next->simulatedFlag & kNeutral) != 0U || lane.discardBefore.load(std::memory_order_acquire) > index) return false;
+        (next.simulatedFlag & kNeutral) != 0U || lane.discardBefore.load(std::memory_order_acquire) > index) return false;
     // Motion too large for one report is sent in parts, and a part must not be sent twice.
-    if (next->IsMouse() && (std::abs(next->dx) > 32'767 || std::abs(next->dy) > 32'767 ||
-                            std::abs(next->wheel) > 127 || std::abs(next->pan) > 127)) return false;
+    const auto within = [](int32_t v, int32_t limit) noexcept { return v >= -limit && v <= limit; };
+    if (next.IsMouse() && !(within(next.dx, 32'767) && within(next.dy, 32'767) &&
+                            within(next.wheel, 127) && within(next.pan, 127))) return false;
 
     auto& transport = NativeHidTransport::Instance();
-    if (transport.UsesWindowsInput(*next) ||
-        transport.SuppressesWrites(*next, sharedState_.benchDryRunOutput.load(std::memory_order_relaxed),
+    if (transport.UsesWindowsInput(next) ||
+        transport.SuppressesWrites(next, sharedState_.benchDryRunOutput.load(std::memory_order_relaxed),
                                    sharedState_.simulateOnly.load(std::memory_order_acquire))) return false;
-    if (next->IsTransition() && !WaitForEdgeSpacing(lane, *next, index, false)) return false;
+    const LaneControls controls = ControlsOf(next);
+    if (next.IsTransition() && !WaitForEdgeSpacing(lane, next, controls, index, false)) return false;
 
-    mask::core::OutputBatchItem item = *next;
+    mask::core::OutputBatchItem item = next;
     const bool pairStart = (item.simulatedFlag & kPairStart) != 0U;
     item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
-    if (transport.SubmitLaneItem(item, false, SubmitWait{SubmitWait::Mode::Immediate, &lane.discardBefore, index, true}) !=
+    uint64_t writtenTsc = 0ULL;
+    if (transport.SubmitLaneItem(item, false, SubmitWait{SubmitWait::Mode::Immediate, &lane.discardBefore, index, true, &writtenTsc}) !=
         SubmitResult::Written) return false;
 
     lane.inPair         = pairStart;
     lane.pairSuppressed = false;
-    (void)TakeAskedEdges(lane, item);
-    NoteEdges(lane, item);
+    lane.askedBits = controls;
+    NoteEdges(lane, controls, item.enqueueTsc, writtenTsc);
     lane.stallSinceTsc = 0ULL;
-    NoteWritten(item.benchToken, 1U);
-    (void)lane.fifo.try_pop(item);
-    lane.completedCount.store(++lane.popped, std::memory_order_release);
+    NoteWritten(item.benchToken);
+    ++lane.popped;
     return true;
+}
+
+// A report that only moves the mouse. An empty one is left alone: it was sent to be noticed.
+static bool OnlyMoves(const mask::core::OutputBatchItem& item) noexcept {
+    return item.IsMouse() && !item.IsTransition() && item.wheel == 0 && item.pan == 0 && item.benchToken == 0ULL &&
+        (item.simulatedFlag & (kPairStart | kNeutral)) == 0U && (item.dx != 0 || item.dy != 0);
+}
+
+// Adds the motion in `next` to `item`. Only motion that carries on the same way: turning back at a screen
+// edge ends somewhere else than the sum of both moves would.
+static bool JoinMotion(mask::core::OutputBatchItem& item, const mask::core::OutputBatchItem& next) noexcept {
+    if (!OnlyMoves(next) || next.buttonsMask != item.buttonsMask || next.deviceSlot != item.deviceSlot) return false;
+    const auto turns = [](int32_t a, int32_t b) noexcept { return (a > 0 && b < 0) || (a < 0 && b > 0); };
+    const int64_t x = static_cast<int64_t>(item.dx) + next.dx;
+    const int64_t y = static_cast<int64_t>(item.dy) + next.dy;
+    if (turns(item.dx, next.dx) || turns(item.dy, next.dy) || x != static_cast<int32_t>(x) || y != static_cast<int32_t>(y)) return false;
+    item.dx = static_cast<int32_t>(x);
+    item.dy = static_cast<int32_t>(y);
+    return true;
+}
+
+// Adds the presses in `next` to the presses in `item`, or releases to releases, for keys only: Windows turns
+// one key report into one event per key, but one mouse report into one event for all its buttons, which some
+// games read only in part. A press never shares a report with a release, so every change stays visible.
+// Within a report Windows takes modifiers first and then the keys in their order, so new keys go to the end,
+// and a modifier may not join a key pressed before it.
+static bool JoinKeys(const LaneControls& down, mask::core::OutputBatchItem& item, const LaneControls& now,
+                     const mask::core::OutputBatchItem& next, const LaneControls& then) noexcept {
+    if (!next.IsKeyboard() || !next.IsTransition() || next.benchToken != 0ULL || (next.simulatedFlag & kNeutral) != 0U ||
+        next.deviceSlot != item.deviceSlot) return false;
+    LaneControls first{};
+    LaneControls second{};
+    uint64_t pressed = 0ULL;
+    uint64_t released = 0ULL;
+    uint64_t twice = 0ULL;
+    for (size_t w = 0; w < first.size(); ++w) {
+        first[w]  = now[w] ^ down[w];
+        second[w] = then[w] ^ now[w];
+        pressed  |= (first[w] & now[w]) | (second[w] & then[w]);
+        released |= (first[w] & down[w]) | (second[w] & now[w]);
+        twice    |= first[w] & second[w];
+    }
+    if (twice != 0ULL || (pressed != 0ULL) == (released != 0ULL)) return false;
+    if (pressed != 0ULL && second[4] != 0ULL) {
+        if ((first[0] | first[1] | first[2] | first[3]) != 0ULL || (second[4] & (~second[4] + 1ULL)) < first[4]) return false;
+    }
+    mask::core::OutputBatchItem joined = next;
+    if (pressed != 0ULL) {
+        joined.keyCount = item.keyCount;
+        for (size_t i = 0; i < 6U; ++i) joined.hidKeyCodes[i] = item.hidKeyCodes[i];
+        for (uint8_t i = 0; i < next.keyCount && i < 6U; ++i) {
+            const uint8_t k = next.hidKeyCodes[i];
+            if (k == 0U || ((now[k >> 6U] >> (k & 63U)) & 1ULL) != 0ULL) continue;
+            if (joined.keyCount >= 6U) return false;
+            joined.hidKeyCodes[joined.keyCount++] = k;
+        }
+    }
+    item = joined;
+    item.simulatedFlag &= static_cast<uint8_t>(~kPairStart);
+    return true;
+}
+
+// The device was behind and can take a report now: what is already queued and may share it, does. Stops at
+// the first item that may not, so nothing is ever overtaken.
+void ParallelOutputHub::JoinWaiting(
+    DeviceLane& lane, mask::core::OutputBatchItem& item, JoinedKeys& keys, bool dryRun, bool simOnly) noexcept {
+    const auto& transport = NativeHidTransport::Instance();
+    while (const mask::core::OutputBatchItem* const next = lane.fifo.peek()) {
+        if (lane.discardBefore.load(std::memory_order_acquire) > lane.popped || transport.UsesWindowsInput(*next) ||
+            transport.SuppressesWrites(*next, dryRun, simOnly)) return;
+        if (item.IsMouse()) {
+            if (!JoinMotion(item, *next)) return;
+        } else {
+            // Each key keeps its own due time and its own asked time, so joining never shortens a hold.
+            const LaneControls then = ControlsOf(*next);
+            if (keys.count == keys.steps.size() || !WaitForEdgeSpacing(lane, *next, then, lane.popped, false) ||
+                !JoinKeys(lane.downBits, item, keys.steps[keys.count - 1U].controls, *next, then)) return;
+            keys.steps[keys.count++] = {then, next->enqueueTsc};
+            keys.edges += TakeAskedEdges(lane, then);
+            lane.inPair = (next->simulatedFlag & kPairStart) != 0U;
+        }
+        mask::core::OutputBatchItem taken{};
+        (void)lane.fifo.try_pop(taken);
+        ++lane.popped;
+    }
 }
 
 bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
@@ -404,8 +509,9 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
     size_t inRun = 1U; // items this submit covers
     size_t sentRun = 0U;
     std::array<uint32_t, WindowsInput::kMaxRun> asked{}; // edges of each item in the run
-    asked[0] = TakeAskedEdges(lane, item);
-    if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, index)) {
+    LaneControls controls = ControlsOf(item); // of `whole`
+    asked[0] = TakeAskedEdges(lane, controls);
+    if (suppress || neutral || lane.stalled || !item.IsTransition() || WaitForEdgeSpacing(lane, item, controls, index)) {
         // Keys on their way to Windows: whatever else is waiting and due now shares the call. Every press
         // and release stays its own event, in order.
         std::array<mask::core::OutputBatchItem, WindowsInput::kMaxRun> run{};
@@ -414,7 +520,7 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
         const uint64_t runStart = mask::timing::TimingEngine::ReadTsc();
         run[0] = item;
         if (viaRun && !neutral && !lane.stalled && item.Send() == KeySend::Windows && item.IsTransition()) {
-            NoteEdges(lane, item);
+            NoteEdges(lane, controls, item.enqueueTsc);
             while (inRun < run.size()) {
                 const mask::core::OutputBatchItem* next = lane.fifo.peek();
                 if (next == nullptr || (next->simulatedFlag & kNeutral) != 0U || next->Send() != KeySend::Windows ||
@@ -423,27 +529,55 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
                 uint64_t base = 0ULL;
                 uint8_t code = 0U;
                 bool wasDown = false;
-                if (EdgeDueTsc(lane, *next, base, code, wasDown) >
+                const LaneControls nextControls = ControlsOf(*next);
+                if (EdgeDueTsc(lane, *next, nextControls, base, code, wasDown) >
                     mask::timing::TimingEngine::ReadTsc() + timingEngine_.MicrosecondsToTsc(kSpacingSlackUs)) break;
                 (void)lane.fifo.try_pop(run[inRun]);
                 ++lane.popped;
                 lane.inPair = (run[inRun].simulatedFlag & kPairStart) != 0U;
                 run[inRun].simulatedFlag &= static_cast<uint8_t>(~kPairStart);
                 whole = run[inRun];
-                asked[inRun] = TakeAskedEdges(lane, whole);
-                NoteEdges(lane, whole);
+                controls = nextControls;
+                asked[inRun] = TakeAskedEdges(lane, controls);
+                NoteEdges(lane, controls, whole.enqueueTsc);
                 ++inRun;
             }
         }
         const auto role = static_cast<HidDeviceRole>(item.kind);
         SubmitWait wait{SubmitWait::Mode::Normal, &lane.discardBefore, index};
         if (neutral) wait = SubmitWait{SubmitWait::Mode::Release, nullptr, 0ULL};
+        const bool joinsKeys = &lane == &kbLane_ && !suppress && !neutral && !pairStart && item.IsTransition() && item.benchToken == 0ULL;
+        const bool joins = joinsKeys || (!suppress && !neutral && !pairStart && OnlyMoves(item));
+        JoinedKeys keys;
+        if (joinsKeys) keys.steps[0] = {controls, item.enqueueTsc};
         for (;;) {
+            if (joins && !lane.stalled) {
+                // At once if the device keeps up. If not, wait for it first and only then settle what to send.
+                SubmitWait step = wait;
+                step.mode = SubmitWait::Mode::Immediate;
+                step.inlineTry = true;
+                result = transport.SubmitLaneItem(item, false, step);
+                if (result == SubmitResult::Busy) {
+                    step = wait;
+                    step.roomOnly = true;
+                    result = transport.SubmitLaneItem(item, false, step);
+                }
+                if (result == SubmitResult::Room) {
+                    JoinWaiting(lane, item, keys, dryRun, simOnly);
+                    if (keys.count > 1U) {
+                        whole = item;
+                        controls = keys.steps[keys.count - 1U].controls;
+                        asked[0] += std::exchange(keys.edges, 0U);
+                    }
+                    continue;
+                }
+            } else {
             if (lane.stalled && !neutral) {
                 wait.mode = item.IsGamepad() ? SubmitWait::Mode::Replace : SubmitWait::Mode::Immediate;
             }
             result = viaRun ? transport.SubmitKeyRun(&run[sentRun], inRun - sentRun, wait, sentRun)
                             : transport.SubmitLaneItem(item, suppress, wait);
+            }
             if (result == SubmitResult::Cancelled && lane.discardBefore.load(std::memory_order_acquire) <= index) {
                 (void)SwitchToThread(); // a direct neutral release has the device for a moment
                 continue;
@@ -477,6 +611,10 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
             // Some of it may be down: a stop must not take this lane for empty.
             for (size_t w = 0; w < lane.downBits.size(); ++w) lane.downBits[w] |= heldBefore[w];
         }
+        if (result == SubmitResult::Written) {
+            // In turn, as if they had gone out one by one, so each key's hold is measured from its own request.
+            for (size_t i = 0; i + 1U < keys.count; ++i) NoteEdges(lane, keys.steps[i].controls, keys.steps[i].askedTsc);
+        }
         if (result == SubmitResult::Busy) {
             lane.resync = whole;
             lane.resync.dx = lane.resync.dy = lane.resync.wheel = lane.resync.pan = 0;
@@ -486,12 +624,12 @@ bool ParallelOutputHub::DrainLaneItem(DeviceLane& lane) noexcept {
 
     if (result == SubmitResult::Written) {
         if (!suppress) {
-            NoteEdges(lane, whole);
+            NoteEdges(lane, controls, whole.enqueueTsc);
             lane.stallSinceTsc = 0ULL;
             lane.resyncPending = false;
             if (!item.IsGamepad()) lane.stalled = false;
         }
-        NoteWritten(item.benchToken, inRun);
+        NoteWritten(item.benchToken);
     } else if (result != SubmitResult::Cancelled && !dryRun && !simOnly && !item.IsSimulated() &&
                (item.IsMouse() || item.IsKeyboard()) && (transport.CanReachApps() || transport.UsesWindowsInput(item))) {
         const uint32_t prev = sharedState_.outputFailureStreak.load(std::memory_order_relaxed);

@@ -227,7 +227,8 @@ enum class SubmitResult : uint8_t {
     Written     = 0, // in shared memory; the frame before it was delivered first
     Busy        = 1, // the frame before it is still undelivered: nothing was overwritten, try again
     Cancelled   = 2, // a stop or panic release took over
-    Unavailable = 3  // no such device attached
+    Unavailable = 3, // no such device attached
+    Room        = 4  // SubmitWait::roomOnly: the device can take this report now; nothing was written
 };
 
 // How long an attempt may wait for the frame before it.
@@ -242,7 +243,9 @@ struct SubmitWait {
     // Cancelled as soon as *discardBefore exceeds index.
     const std::atomic<uint64_t>* discardBefore{nullptr};
     uint64_t index{0ULL};
-    bool     inlineTry{false}; // the caller is not the lane thread: report Busy rather than wait for anything
+    bool     inlineTry{false}; // report Busy rather than wait for anything, and do not call it a timeout
+    uint64_t* writtenTsc{nullptr}; // gets the time a report was written, so the caller need not read the clock again
+    bool     roomOnly{false};  // wait as told, but leave the writing to a later call
 };
 
 /**
@@ -394,10 +397,14 @@ public:
 
     // ---- Telemetry & Inspection -----------------------------------------------------
     [[nodiscard]] uint64_t SubmittedPackets() const noexcept {
-        return submittedPackets_.load(std::memory_order_acquire);
+        uint64_t n = submittedPackets_.load(std::memory_order_acquire);
+        for (const SlotChannel& s : slots_) n += s.packets.load(std::memory_order_acquire);
+        return n;
     }
     [[nodiscard]] uint64_t SubmittedBatches() const noexcept {
-        return submittedBatches_.load(std::memory_order_acquire);
+        uint64_t n = submittedBatches_.load(std::memory_order_acquire);
+        for (const SlotChannel& s : slots_) n += s.batches.load(std::memory_order_acquire);
+        return n;
     }
     [[nodiscard]] uint64_t SimulatedPackets() const noexcept {
         return simulatedPackets_.load(std::memory_order_acquire);
@@ -524,6 +531,9 @@ private:
         uint64_t                  lastWriteTsc{0};
         std::atomic<uint32_t>     unacceptedEdges{0};      // edges in the frame now in shared memory
         uint32_t                  unacceptedUnseen{0};     // of those, the ones Windows never reports back
+        std::atomic<uint64_t>     packets{0};              // written under spinGuard, never reset
+        std::atomic<uint64_t>     batches{0};
+        std::atomic<uint64_t>     windowsEdges{0};         // sent through Windows, which takes no spinGuard
         std::atomic<uint64_t>     sentEdges{0};
         std::atomic<uint64_t>     acceptedEdges{0};
         std::atomic<uint64_t>     lostEdges{0};
@@ -563,7 +573,8 @@ private:
         const SlotChannel& slot, size_t roleIdx, const uint8_t* ext, int32_t extLen, const uint8_t* data, int32_t dataLen) noexcept;
     [[nodiscard]] bool PreviousDelivered(const SlotChannel& slot) const noexcept;
     [[nodiscard]] bool PaceAllows(SlotChannel& slot, const EdgeSet& edges, uint64_t nowTsc) noexcept;
-    [[nodiscard]] SubmitResult WaitForRoomLocked(SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait) noexcept;
+    [[nodiscard]] SubmitResult WaitForRoomLocked(
+        SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait, uint64_t& nowTsc) noexcept;
     [[nodiscard]] SubmitResult SubmitItemLocked(
         SlotChannel& slot, mask::core::OutputBatchItem& item, bool waitForAck, const SubmitWait& wait) noexcept;
 
@@ -630,7 +641,7 @@ private:
 
     std::atomic<int32_t>  profileCount_{0};
     std::atomic<uint64_t> ackTimeouts_{0};
-    std::atomic<uint64_t> submittedPackets_{0};
+    std::atomic<uint64_t> submittedPackets_{0}; // apart from those counted per slot
     std::atomic<uint64_t> submittedBatches_{0};
     std::atomic<uint64_t> simulatedPackets_{0};
     std::atomic<uint64_t> dryRunSink_{0};

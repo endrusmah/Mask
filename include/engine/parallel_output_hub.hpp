@@ -35,6 +35,9 @@ inline constexpr size_t  kHubReleaseReserve     = 512U;
 // How far timed and repeating rules may run ahead of the device, in edges.
 inline constexpr uint64_t kHubPacedBacklog      = 8U;
 
+// Every control an item can hold down: mouse buttons, HID key usages + modifiers, or pad buttons.
+using LaneControls = std::array<uint64_t, 5>;
+
 enum class HubSubmit : uint8_t {
     Ok      = 0,
     Full    = 1, // no room in the lane, or six keys already down; nothing was sent or changed
@@ -200,8 +203,8 @@ private:
         mask::core::SPSCQueue<mask::core::OutputBatchItem, kHubLaneFifoCapacity> fifo{};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> enqueuedCount{0ULL};
         std::atomic<bool> laneWaiting{false};
-        // Who may take items: the lane thread, except while it is parked. Then the thread that queues an
-        // item may borrow the lane and send it itself, instead of waiting for the lane thread to wake.
+        // Who may send: the lane thread, except while it is parked. Then the thread that makes an item may
+        // borrow the lane and send it itself, instead of waiting for the lane thread to wake.
         std::atomic_flag  draining{};
         alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> completedCount{0ULL};
         // Items before this position are dropped unsent. Set by stop/panic, read while waiting.
@@ -219,8 +222,8 @@ private:
         bool     pairSuppressed{false};
         bool     inPair{false};
         mask::core::OutputBatchItem resync{};
-        std::array<uint64_t, 5>     downBits{};    // controls now down on the device
-        std::array<uint64_t, 5>     askedBits{};   // controls down after the last item taken, sent or not
+        LaneControls                downBits{};    // controls now down on the device
+        LaneControls                askedBits{};   // controls down after the last item taken, sent or not
         std::array<uint64_t, 264>   changeTsc{};   // when each last changed on the device
         std::array<uint64_t, 264>   changeEnqTsc{};// when the rule asked for that change
     };
@@ -245,13 +248,23 @@ private:
     void StartDiscardLocked(DeviceLane& lane) noexcept;
     // With mayWait false it returns false when the item cannot go out this instant.
     [[nodiscard]] bool WaitForEdgeSpacing(
-        DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t index, bool mayWait = true) noexcept;
-    [[nodiscard]] bool TrySendInline(DeviceLane& lane) noexcept;
-    void NoteWritten(uint64_t benchToken, size_t items) noexcept;
+        DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t index, bool mayWait = true) noexcept;
+    [[nodiscard]] size_t SendDirectLocked(DeviceLane& lane, const mask::core::OutputBatchItem* items, size_t n) noexcept;
+    [[nodiscard]] bool SendNow(DeviceLane& lane, const mask::core::OutputBatchItem& next) noexcept;
+    void NoteWritten(uint64_t benchToken) noexcept;
     [[nodiscard]] uint64_t EdgeDueTsc(
-        const DeviceLane& lane, const mask::core::OutputBatchItem& item, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
-    void NoteEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
-    [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const mask::core::OutputBatchItem& item) noexcept;
+        const DeviceLane& lane, const mask::core::OutputBatchItem& item, const LaneControls& now, uint64_t& base, uint8_t& code, bool& wasDown) const noexcept;
+    void NoteEdges(DeviceLane& lane, const LaneControls& now, uint64_t askedTsc, uint64_t changedTsc = 0ULL) noexcept;
+    [[nodiscard]] static uint32_t TakeAskedEdges(DeviceLane& lane, const LaneControls& now) noexcept;
+    // The key changes that share one report: at most one step per key, six keys and eight modifiers.
+    struct JoinedKeys {
+        struct Step { LaneControls controls; uint64_t askedTsc; };
+        std::array<Step, 14> steps; // the first is the item itself; left unset for anything but keys
+        size_t               count{1U};
+        uint32_t             edges{0U}; // added since the item's own
+    };
+    void JoinWaiting(
+        DeviceLane& lane, mask::core::OutputBatchItem& item, JoinedKeys& keys, bool dryRun, bool simOnly) noexcept;
     void RetryResync(DeviceLane& lane) noexcept;
     [[nodiscard]] bool PushToLaneLocked(
         DeviceLane& lane,

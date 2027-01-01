@@ -163,13 +163,15 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         }
     }
 
+    uint64_t writeTsc = 0ULL; // reading the clock costs as much as writing the frame, so do it once
     // The section holds one frame. On live hardware every write waits for the one before it; a
     // loopback with no reader waits only when asked to.
     if (!slot.isLoopback || slot.paceLikeLive ||
         (slot.ackView && (waitForAck || ackWaitEnabled_.load(std::memory_order_relaxed)))) {
-        const SubmitResult room = WaitForRoomLocked(slot, edges, wait);
+        const SubmitResult room = WaitForRoomLocked(slot, edges, wait, writeTsc);
         if (room != SubmitResult::Written) return room;
     }
+    if (wait.roomOnly) return SubmitResult::Room;
 
     // 1. Transition SeqNo to ODD (write in progress).
     const uint32_t oddSeq = previous + 1U;
@@ -197,7 +199,8 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         slot.tagEpoch = NextTagEpoch(slot.tagEpoch, static_cast<size_t>(&slot - slots_.data()));
     }
     slot.reportTag.store((static_cast<uint64_t>(slot.tagEpoch) << 32) | evenSeq, std::memory_order_release);
-    const uint64_t writeTsc = __rdtsc();
+    if (writeTsc == 0ULL) writeTsc = __rdtsc();
+    if (wait.writtenTsc != nullptr) *wait.writtenTsc = writeTsc;
     slot.lastWriteTsc = writeTsc;
     if (slot.paceTokens != 0U && (edges.confirmable == 0U || !slot.ledger.Heard())) --slot.paceTokens;
     if (edges.total != 0U) {
@@ -210,8 +213,7 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
             }
         }
         slot.lastState = edges.state;
-        // Written only under spinGuard: no locked add needed.
-        slot.sentEdges.store(slot.sentEdges.load(std::memory_order_relaxed) + edges.total, std::memory_order_relaxed);
+        BumpGuarded<uint64_t>(slot.sentEdges, edges.total);
         slot.unacceptedEdges.store(edges.total, std::memory_order_relaxed);
         slot.unacceptedUnseen = edges.total - edges.confirmable;
     }
@@ -263,7 +265,7 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
         (void)SetEvent(hCEv);
     }
 
-    submittedPackets_.fetch_add(1ULL, std::memory_order_release);
+    BumpGuarded<uint64_t>(slot.packets, 1ULL);
     return SubmitResult::Written;
 }
 
@@ -760,7 +762,7 @@ SubmitResult NativeHidTransport::SubmitLaneItem(
         return SubmitResult::Written;
     }
     if (UsesWindowsInput(item)) {
-        return SubmitWindowsInput(item, wait);
+        return wait.roomOnly ? SubmitResult::Room : SubmitWindowsInput(item, wait);
     }
     SlotChannel& slot = slots_[item.kind];
     if (!slot.attached.load(std::memory_order_acquire) ||
@@ -776,10 +778,8 @@ SubmitResult NativeHidTransport::SubmitLaneItem(
     const SubmitResult r = UsesWindowsInput(item) ? SubmitResult::Cancelled
         : slot.attached.load(std::memory_order_acquire) ? SubmitItemLocked(slot, item, true, wait)
         : SubmitResult::Unavailable;
+    if (r == SubmitResult::Written) BumpGuarded<uint64_t>(slot.batches, 1ULL);
     ReleaseSpin(slot.spinGuard);
-    if (r == SubmitResult::Written) {
-        submittedBatches_.fetch_add(1ULL, std::memory_order_release);
-    }
     return r;
 }
 
@@ -986,8 +986,8 @@ void NativeHidTransport::QueryTelemetry(NativeHidTelemetry& out) const noexcept 
     out.ackEnabled       = ackWaitEnabled_.load(std::memory_order_acquire);
     out.profileCount     = profileCount_.load(std::memory_order_acquire);
     out.ackTimeouts = ackTimeouts_.load(std::memory_order_relaxed);
-    out.submittedPackets = submittedPackets_.load(std::memory_order_acquire);
-    out.submittedBatches = submittedBatches_.load(std::memory_order_acquire);
+    out.submittedPackets = SubmittedPackets();
+    out.submittedBatches = SubmittedBatches();
     out.simulatedPackets = simulatedPackets_.load(std::memory_order_acquire);
     out.dryRunSink       = dryRunSink_.load(std::memory_order_relaxed);
 

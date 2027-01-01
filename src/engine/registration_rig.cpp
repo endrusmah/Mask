@@ -24,6 +24,7 @@ struct RigEdge {
     uint8_t code{0};
     bool    down{false};
     double  atMs{0.0};
+    int64_t x{0};                   // mouse: how far it had moved when this happened
 };
 
 // The same scenarios run a second time with a driver that takes frames from the multi-frame ring.
@@ -53,6 +54,9 @@ void BusyWaitUs(uint32_t us) noexcept {
     const auto until = Clock::now() + std::chrono::microseconds(us);
     while (Clock::now() < until) _mm_pause();
 }
+
+// The way the mouse went, as the driver saw it.
+struct RigMotion { int64_t x{0}, y{0}, wheel{0}, farX{0}, nearX{0}; };
 
 constexpr std::array<uint16_t, 3> kButtons{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
 constexpr std::array<uint16_t, 3> kKeys{'A', 'S', VK_LSHIFT};
@@ -149,6 +153,20 @@ public:
     }
 
     [[nodiscard]] std::vector<RigEdge> Received() { const std::lock_guard lock(queueLock_); return received_; }
+    [[nodiscard]] uint32_t Written() const { return std::atomic_ref<uint32_t>(slot_->localSeqNo).load(std::memory_order_acquire); }
+    [[nodiscard]] bool LaneAsleep() const { return Queue().laneWaiting.load(std::memory_order_acquire); }
+    // The lane thread is parked and the driver and Windows are done with everything so far.
+    [[nodiscard]] bool AtRest() {
+        const std::lock_guard lock(queueLock_);
+        return LaneAsleep() && Queue().fifo.empty() && seen_.load() == Written() && queue_.empty() && !readerBusy_ &&
+            slot_->ledger.Outstanding() == 0U;
+    }
+    [[nodiscard]] RigMotion Motion() { const std::lock_guard lock(queueLock_); return motion_; }
+    // How long after key `a` the lane remembers key `b` being asked for.
+    [[nodiscard]] double AskedApartUs(uint8_t a, uint8_t b) const {
+        const auto& t = hub->kbLane_.changeEnqTsc;
+        return static_cast<double>(static_cast<int64_t>(t[b] - t[a])) * 1e6 / static_cast<double>(SharedTiming().GetTscFrequencyHz());
+    }
     [[nodiscard]] double NowMs() const { return std::chrono::duration<double, std::milli>(Clock::now() - start_).count(); }
     [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
     [[nodiscard]] uint32_t Repeats() const noexcept { return repeats_.load(); }
@@ -221,6 +239,7 @@ private:
         // The driver joins within half a second of the start; a scenario begins once it has.
         while (!slot_->ring.ReaderHere()) SwitchToThread();
     }
+    [[nodiscard]] ParallelOutputHub::DeviceLane& Queue() const { return cfg_.keyboard ? hub->kbLane_ : hub->mouseLane_; }
 
     // As the real driver: reads whatever the section holds now, then tells HID class.
     void DriverMain() {
@@ -260,9 +279,14 @@ private:
     void Enqueue(const std::array<uint8_t, 8>& last, const std::array<uint8_t, 8>& now) {
         const std::lock_guard lock(queueLock_);
         const auto add = [&](uint8_t code, bool down) {
-            if (queue_.size() - queueHead_ < 100U) queue_.push_back({code, down}); // else gone, silently
+            if (queue_.size() - queueHead_ < 100U) queue_.push_back({code, down, 0.0, motion_.x}); // else gone, silently
         };
         if (!cfg_.keyboard) {
+            motion_.x += static_cast<int16_t>(now[2] | (now[3] << 8U));
+            motion_.y += static_cast<int16_t>(now[4] | (now[5] << 8U));
+            motion_.wheel += static_cast<int8_t>(now[6]);
+            motion_.farX = (std::max)(motion_.farX, motion_.x);
+            motion_.nearX = (std::min)(motion_.nearX, motion_.x);
             for (uint8_t b = 0; b < 5U; ++b) {
                 if (((last[0] ^ now[0]) >> b) & 1U) add(b, ((now[0] >> b) & 1U) != 0U);
             }
@@ -376,6 +400,7 @@ private:
     std::atomic<uint64_t> droppedByReader_{0};
     std::mutex queueLock_{};
     std::vector<RigEdge> queue_{};
+    RigMotion motion_{};
     size_t queueHead_{0};
     std::atomic<bool> readerBusy_{false};
     std::vector<RigEdge> received_{};
@@ -624,6 +649,143 @@ namespace {
     if (ok && rig.LostDelta() == 18U) return true;
     std::printf("    ok %d, reported lost %llu\n", ok ? 1 : 0, static_cast<unsigned long long>(rig.LostDelta()));
     return Fail("lost swaps count both keys", true);
+}
+
+// A device as slow as the real one, and a lane at rest: each press is with the driver before the call that
+// made it returns, the lane thread sleeps on, and nothing is lost, doubled or reordered.
+[[nodiscard]] bool SentByTheCaller(bool keyboard) {
+    RigConfig cfg{};
+    cfg.keyboard = keyboard;
+    cfg.driverUs = 100U;
+    cfg.readerUs = 20U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("own thread: start", keyboard);
+    constexpr uint32_t kTaps = 150U;
+    uint32_t direct = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < kTaps && ok; ++i) {
+        for (const bool down : {true, false}) {
+            const auto until = Clock::now() + std::chrono::milliseconds(200);
+            while (!rig.AtRest() && Clock::now() < until) _mm_pause();
+            const uint32_t before = rig.Written();
+            ok = ok && (down ? rig.hub->SetKeyDown(1U, 1U, rig.Vk(i)) : rig.hub->SetKeyUp(1U, 1U, rig.Vk(i)));
+            if (rig.Written() != before && rig.LaneAsleep()) ++direct;
+        }
+    }
+    // The same again without waiting, so sending here and by the lane thread take turns.
+    for (uint32_t i = kTaps; i < 2U * kTaps && ok; ++i) {
+        ok = rig.Tap(i);
+        if (i % 7U == 0U) BusyWaitUs(500U);
+    }
+    ok = ok && rig.Drain(3000U) && rig.ReceivedExactly(2U * kTaps);
+    if (ok && direct > kTaps && rig.LostDelta() == 0U && rig.SentDelta() == 4ULL * kTaps) return true;
+    std::printf("    ok %d, %u of %u sent by the caller, received %zu\n", ok ? 1 : 0, direct, 2U * kTaps, rig.Received().size());
+    return Fail("sent by the calling thread", keyboard);
+}
+
+// Motion that piles up behind a slow driver may share reports, but only between two changes of a button or
+// wheel, and only while it keeps going the same way. Every change must find the mouse exactly where it would
+// have been, and the way there must turn at the same places.
+[[nodiscard]] bool MotionTotals() {
+    RigConfig cfg{};
+    cfg.driverUs = 60U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("motion: start", false);
+    std::vector<int64_t> wantX;
+    int64_t x = 0;
+    int64_t y = 0;
+    int64_t wheel = 0;
+    int64_t farX = 0;
+    int64_t nearX = 0;
+    uint32_t moves = 0;
+    uint32_t rnd = 12'345U;
+    bool ok = true;
+    for (uint32_t i = 0; i < 60U && ok; ++i) {
+        const int32_t way = (i % 3U) == 2U ? -1 : 1;
+        for (uint32_t k = 0; k < 40U && ok; ++k, ++moves) {
+            rnd = rnd * 1'664'525U + 1'013'904'223U;
+            const int32_t dx = way * static_cast<int32_t>((k % 20U) == 19U ? 100'000U : (rnd >> 24U));
+            const int32_t dy = ((i & 1U) != 0U ? -1 : 1) * static_cast<int32_t>((rnd >> 16U) & 0x3FU);
+            ok = rig.hub->SetMouseDelta(1U, 1U, dx, dy);
+            x += dx;
+            y += dy;
+            farX = (std::max)(farX, x);
+            nearX = (std::min)(nearX, x);
+        }
+        if ((i & 3U) == 3U) {
+            ok = ok && rig.hub->SetMouseDelta(1U, 1U, 0, 0, 1);
+            ++wheel;
+        } else {
+            ok = ok && rig.hub->SetKeyDown(1U, 1U, rig.Vk(i));
+            wantX.push_back(x);
+            ok = ok && rig.hub->SetMouseDelta(1U, 1U, 7, 0) && rig.hub->SetKeyUp(1U, 1U, rig.Vk(i));
+            x += 7;
+            farX = (std::max)(farX, x);
+            wantX.push_back(x);
+        }
+    }
+    ok = ok && rig.Drain(4000U);
+    const auto got = rig.Received();
+    bool places = got.size() == wantX.size();
+    for (size_t i = 0; i < got.size() && places; ++i) places = got[i].x == wantX[i] && got[i].down == ((i & 1U) == 0U);
+    const auto path = rig.Motion();
+    const uint32_t frames = rig.Seen() / 2U;
+    if (ok && places && path.x == x && path.y == y && path.wheel == wheel && path.farX == farX && path.nearX == nearX &&
+        frames < moves / 2U && rig.LostDelta() == 0U) return true;
+    std::printf("    ok %d, places %d, x %lld of %lld, y %lld of %lld, wheel %lld of %lld, %u reports for %u moves\n", ok ? 1 : 0,
+        places ? 1 : 0, static_cast<long long>(path.x), static_cast<long long>(x), static_cast<long long>(path.y),
+        static_cast<long long>(y), static_cast<long long>(path.wheel), static_cast<long long>(wheel), frames, moves);
+    return Fail("motion totals", false);
+}
+
+// Keys pressed while the driver is busy may share a report. Each press and release still arrives, presses in
+// the order they were made, and a modifier pressed after a key stays after it.
+[[nodiscard]] bool JoinedKeys() {
+    RigConfig cfg{};
+    cfg.keyboard = true;
+    cfg.driverUs = 200U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("joined keys: start", true);
+    constexpr uint8_t kCtrl = 224U, kA = 4U, kC = 6U, kD = 7U, kS = 22U;
+    constexpr uint32_t kRounds = 40U;
+    bool ok = true;
+    for (uint32_t i = 0; i < kRounds && ok; ++i) {
+        for (const uint16_t vk : {uint16_t{'S'}, uint16_t{'D'}, uint16_t{'A'}}) ok = ok && rig.hub->SetKeyDown(1U, 1U, vk);
+        ok = ok && rig.hub->SetKeyDown(1U, 1U, VK_LCONTROL) && rig.hub->SetKeyDown(1U, 1U, 'C');
+        for (const uint16_t vk : {uint16_t{'C'}, uint16_t{VK_LCONTROL}, uint16_t{'A'}, uint16_t{'S'}, uint16_t{'D'}}) {
+            ok = ok && rig.hub->SetKeyUp(1U, 1U, vk);
+        }
+    }
+    ok = ok && rig.Drain(4000U);
+    const auto got = rig.Received();
+    ok = ok && got.size() == 10ULL * kRounds;
+    constexpr std::array<uint8_t, 5> kOrder{kS, kD, kA, kCtrl, kC};
+    for (size_t i = 0; i < got.size() && ok; i += 10U) {
+        std::array<bool, 256> up{};
+        for (size_t k = 0; k < 5U; ++k) {
+            ok = ok && got[i + k].down && got[i + k].code == kOrder[k] && !got[i + 5U + k].down && !up[got[i + 5U + k].code];
+            up[got[i + 5U + k].code] = true;
+        }
+    }
+    const uint32_t frames = rig.Seen() / 2U;
+    if (!ok || frames >= 7U * kRounds || rig.LostDelta() != 0U || rig.SentDelta() != 10ULL * kRounds) {
+        std::printf("    received %zu of %u in %u reports\n", got.size(), 10U * kRounds, frames);
+        return Fail("joined keys", true);
+    }
+
+    // Two holds that shared their press keep their own lengths: S was asked for 5 ms after A.
+    RigConfig stall = cfg;
+    stall.stallAtFrame = 1U;
+    stall.stallMs = 30U;
+    rig.Stop();
+    RegistrationRig late(stall);
+    if (!late.Start()) return Fail("joined holds: start", true);
+    ok = late.hub->SetKeyDown(1U, 1U, 'D') && late.hub->SetKeyDown(1U, 1U, 'A');
+    BusyWaitUs(5'000U);
+    ok = ok && late.hub->SetKeyDown(1U, 1U, 'S') && late.Drain(1000U) && late.Seen() == 4U &&
+        late.AskedApartUs(kA, kS) >= 4'900.0;
+    for (const uint16_t vk : {uint16_t{'A'}, uint16_t{'S'}, uint16_t{'D'}}) ok = ok && late.hub->SetKeyUp(1U, 1U, vk);
+    return ok && late.Drain(1000U) && late.Received().size() == 6U ? true : Fail("joined holds", true);
 }
 
 // E toggles an endless loop of one timed key press, as the graph compiler emits it ("hold for" has no
@@ -1002,14 +1164,14 @@ bool RunRegistrationSelfTest() noexcept {
                 !PacedBlind("no ACK, no confirmation", noAck, 60U) ||
                 !NothingLost("full lane", full, 2'500U) ||
                 !StopDuringStall(keyboard) || !SilentDropIsCounted(keyboard) ||
-                !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
+                !SentByTheCaller(keyboard) || !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
         }
         for (const uint32_t delayUs : {50U, 3'000U, 8'000U}) {
             if (!RateFromFirstPress(5.0, 0.0, delayUs, 0U) || !RateFromFirstPress(3.0, 2.0, delayUs, 0U)) return false;
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        if (!KeysChooseTheirWay() || !ToggleBesideWatcher() || !LongHoldRepeats() || !SeventhKey() || !LongOutage() ||
+        if (!MotionTotals() || !JoinedKeys() || !KeysChooseTheirWay() || !ToggleBesideWatcher() || !LongHoldRepeats() || !SeventhKey() || !LongOutage() ||
             !LostSwapsCountBothKeys()) return false;
 
         // Again with a driver that takes frames from the ring.

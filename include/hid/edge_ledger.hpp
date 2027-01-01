@@ -3,10 +3,11 @@
 // Matches the button/key edges sent through one virtual device with the edges Windows reports back
 // from that same device. Fixed storage, no allocation; both sides hold a very short spin guard.
 
+#include "hid/spin_flag.hpp"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <intrin.h>
 
 namespace mask::hid {
 
@@ -61,10 +62,8 @@ private:
 
     class Guard {
     public:
-        explicit Guard(std::atomic_flag& f) noexcept : flag_(f) {
-            while (flag_.test_and_set(std::memory_order_acquire)) _mm_pause();
-        }
-        ~Guard() noexcept { flag_.clear(std::memory_order_release); }
+        explicit Guard(std::atomic_flag& f) noexcept : flag_(f) { SpinAcquire(flag_); }
+        ~Guard() noexcept { SpinRelease(flag_); }
         Guard(const Guard&) = delete;
         Guard& operator=(const Guard&) = delete;
     private:
