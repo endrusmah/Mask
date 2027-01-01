@@ -197,7 +197,7 @@ void ParallelRuleScheduler::SetCompiledSnapshot(std::shared_ptr<const CompiledRu
 }
 
 void ParallelRuleScheduler::SyncSnapshotAtTickBoundary() noexcept {
-    if (snapshotHolder_ == nullptr) {
+    if (snapshotHolder_ == nullptr || borrowedTick_) {
         return;
     }
     const uint64_t pubGen = snapshotHolder_->PublishedGeneration();

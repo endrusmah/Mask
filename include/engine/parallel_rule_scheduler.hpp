@@ -79,8 +79,13 @@ public:
     void SetScreenRoiMatched(uint32_t roiIndex, bool matched) noexcept;
 
     // ---- Coordinator Tick Entry Points -----------------------------------------------
-    void CoordinatorTick(uint64_t currentTsc) noexcept;
-    void ProcessPendingQueues(uint64_t currentTsc) noexcept;
+    // `borrowed`: an input thread runs this tick for the sleeping engine (App::RunBorrowedEnginePass). Whatever
+    // may take long, such as waiting for the workers to stop, is then left to the engine's own next tick.
+    void CoordinatorTick(uint64_t currentTsc, bool borrowed = false) noexcept;
+    // Whether a borrowed tick would have work it must leave to the engine. Only for the engine or its borrower.
+    [[nodiscard]] bool CanBorrowTick() const noexcept;
+    // False = stopped early, and the rest of the queue is for the engine's own tick.
+    bool ProcessPendingQueues(uint64_t currentTsc) noexcept;
     void EvaluateDynamicAndTimers(uint64_t currentTsc) noexcept;
     [[nodiscard]] uint64_t GetNextCoordinatorDeadlineTsc() const noexcept;
 
@@ -264,6 +269,7 @@ private:
     void CancelWorkerSlot(size_t slotIdx, bool letGoHere = false) noexcept;
     [[nodiscard]] bool SendFirstPress(const CompiledRule& rule, uint32_t actionIndex, uint8_t workerId) noexcept;
     [[nodiscard]] static bool IsInstantTap(const CompiledAction& action) noexcept;
+    [[nodiscard]] bool StopWorkersOrLeaveIt() noexcept;
     void CancelWorkersForRule(uint32_t ruleIndex, bool onlyHoldOrReleaseToAbort = false) noexcept;
     void CancelWorkersForTriggerVk(uint16_t vk) noexcept;
     void CancelWorkersForChord(uint8_t chordIdx) noexcept;
@@ -440,6 +446,8 @@ private:
 
     std::atomic<bool> started_{false};
     bool              wasSuppressed_{false};
+    bool              borrowedTick_{false}; // engine thread, or whoever borrows its pass
+    bool              abortOwed_{false};    // a borrowed tick met a stop: the engine finishes it first
     bool              hasAvx2Bmi2_{false};
     uint64_t          totalHookEventsProcessed_{0ULL};
     uint64_t          coordPrngState_{0x9E3779B97F4A7C15ULL};

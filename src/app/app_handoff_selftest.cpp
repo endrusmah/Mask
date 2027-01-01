@@ -124,7 +124,36 @@ bool App::RunHandoffSelfTest() noexcept {
         if (late.size() > 1U) fail("presses waited for the idle timeout", static_cast<double>(late.size()), late.front());
     }
 
-    // 2. Switching simulation or dry run on and off while a button is down leaves nothing down.
+    // 2. A stop hotkey lets go at once, and the input thread that brought it does not wait for the workers.
+    if (ok) {
+        if (!settle()) fail("busy before a stop hotkey");
+        const size_t before = device.Count();
+        key('B', true);
+        if (!device.WaitForCount(before + 1U, 500U)) fail("no press before a stop hotkey");
+        const ULONGLONG until = GetTickCount64() + 500U;
+        while (!HandoffProbe::WorkerHolds(ruleScheduler_, 0U) && GetTickCount64() < until) _mm_pause();
+        Sleep(3U); // the engine is parked again
+        double callerUs = 0.0;
+        bool released = false;
+        {
+            FrozenThread worker(HandoffProbe::WorkerThread(ruleScheduler_, 0U));
+            const uint64_t t0 = __rdtsc();
+            key(VK_F9, true);
+            callerUs = HandoffUsSince(t0);
+            released = device.WaitForCount(before + 2U, 20U);
+        }
+        key(VK_F9, false);
+        key('B', false);
+        if (!settle() || !device.AllUp()) fail("stuck after a stop hotkey");
+        if (callerUs > 10'000.0) fail("a stop hotkey held up the input thread, us", callerUs);
+        if (!released) fail("a stop hotkey's release waited for the worker");
+        key('B', true);
+        if (!device.WaitForCount(before + 3U, 200U)) fail("no press after a stop hotkey");
+        key('B', false);
+        if (!settle()) fail("busy after a stop hotkey");
+    }
+
+    // 3. Switching simulation or dry run on and off while a button is down leaves nothing down.
     for (uint32_t i = 0; ok && i < 20U; ++i) {
         auto& flag = (i & 1U) == 0U ? state.simulateOnly : state.benchDryRunOutput;
         key('B', true);
@@ -147,7 +176,7 @@ bool App::RunHandoffSelfTest() noexcept {
         }
     }
 
-    // 3. Three input threads, random pauses everywhere, the engine restarted in between.
+    // 4. Three input threads, random pauses everywhere, the engine restarted in between.
     if (ok) {
         device.Forget();
         std::atomic<bool> stop{false};

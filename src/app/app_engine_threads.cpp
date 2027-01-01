@@ -98,8 +98,8 @@ bool App::RunBorrowedEnginePass() noexcept {
         sharedState_.emergencyPanicTriggered.load(std::memory_order_acquire) ||
         controlEpoch_.load(std::memory_order_acquire) != engineSeenEpoch_ ||
         (sharedState_.simulateOnly.load(std::memory_order_acquire) ? 1ULL : 0ULL) != engineSeenSim_ ||
-        !outputHub_.IsIdle()) return false;
-    ruleScheduler_.CoordinatorTick(timingEngine_.ReadTsc());
+        !ruleScheduler_.CanBorrowTick() || !outputHub_.IsIdle()) return false;
+    ruleScheduler_.CoordinatorTick(timingEngine_.ReadTsc(), true);
     return true;
 }
 

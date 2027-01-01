@@ -9,15 +9,38 @@ namespace mask::runtime {
 //  Coordinator Tick, Queues & Dynamic Timers
 // =====================================================================================
 
-void ParallelRuleScheduler::CoordinatorTick(uint64_t currentTsc) noexcept {
-    ProcessPendingQueues(currentTsc);
-    EvaluateDynamicAndTimers(currentTsc);
+void ParallelRuleScheduler::CoordinatorTick(uint64_t currentTsc, bool borrowed) noexcept {
+    if (!borrowed && std::exchange(abortOwed_, false)) AbortAllWorkers();
+    borrowedTick_ = borrowed;
+    if (ProcessPendingQueues(currentTsc)) EvaluateDynamicAndTimers(currentTsc);
+    borrowedTick_ = false;
 }
 
-void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
+bool ParallelRuleScheduler::CanBorrowTick() const noexcept {
+    return !abortOwed_ && TriggersSuppressed() == wasSuppressed_ &&
+           (snapshotHolder_ == nullptr ||
+            snapshotHolder_->PublishedGeneration() == cachedSnapshotGen_.load(std::memory_order_acquire));
+}
+
+// A stop hotkey: what workers only hold down is let go here and now. Waiting for the workers to finish can
+// take 50 ms, which an input thread must not do: Windows holds up the whole PC's keyboard for a hook.
+// False = that wait is left to the engine, which does it before anything else.
+bool ParallelRuleScheduler::StopWorkersOrLeaveIt() noexcept {
+    for (size_t i = 0U; i < kMaxParallelWorkers; ++i) {
+        if (workers_[i].busy.load(std::memory_order_acquire)) CancelWorkerSlot(i, true);
+    }
+    if (borrowedTick_) {
+        abortOwed_ = true;
+        return false;
+    }
+    AbortAllWorkers();
+    return true;
+}
+
+bool ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
     SyncSnapshotAtTickBoundary();
 
-    if (sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
+    if (!borrowedTick_ && sharedState_.flushAllRequested.exchange(false, std::memory_order_acq_rel)) {
         AbortAllWorkers();
     }
 
@@ -31,6 +54,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
     const bool suppressed = TriggersSuppressed();
 
     if (suppressed && !wasSuppressed_) {
+        if (borrowedTick_) return false;
         ReleaseLegacyTriggerFollowingSlots();
         AbortAllWorkers();
     }
@@ -47,7 +71,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
             const bool newPaused = !sharedState_.automationPaused.load(std::memory_order_acquire);
             sharedState_.automationPaused.store(newPaused, std::memory_order_release);
             if (newPaused) {
-                AbortAllWorkers();
+                if (!StopWorkersOrLeaveIt()) return false;
             } else {
                 sharedState_.safeStopReason.store(0U, std::memory_order_release);
             }
@@ -56,7 +80,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
         }
 
         if (stopAllVk != 0U && !capturingBind && ev.isDown && ev.vkCode == stopAllVk) {
-            AbortAllWorkers();
+            if (!StopWorkersOrLeaveIt()) return false;
             continue;
         }
 
@@ -85,6 +109,7 @@ void ParallelRuleScheduler::ProcessPendingQueues(uint64_t currentTsc) noexcept {
     if (auxProcessed == kMaxAuxBatchPerPass && !sharedState_.auxOutputQueue.empty()) {
         mask::input::WakeEngine();
     }
+    return true;
 }
 
 void ParallelRuleScheduler::EvaluateDynamicAndTimers(uint64_t currentTsc) noexcept {
