@@ -362,10 +362,14 @@ void ParallelRuleScheduler::TriggerRuleChain(
             }
 
             case mask::rules::ConcurrencyPolicy::Queue:
-                if (ruleIndex < kMaxCompiledTrackedRules) {
-                    rulePendingQueue_[ruleIndex].store(true, std::memory_order_release);
-                }
-                return;
+                if (ruleIndex >= kMaxCompiledTrackedRules) return;
+                // A worker that is finishing drops its claim on the rule and then looks here; this queues and then
+                // looks for the claim. With both in one global order at least one sees the other, and the
+                // exchange lets only one of them take the run.
+                rulePendingQueue_[ruleIndex].store(true, std::memory_order_seq_cst);
+                if (CountActiveWorkersForRule(ruleIndex) != 0U ||
+                    !rulePendingQueue_[ruleIndex].exchange(false, std::memory_order_acq_rel)) return;
+                break;
 
             case mask::rules::ConcurrencyPolicy::Cancel:
                 CancelWorkersForRule(ruleIndex, false);

@@ -65,6 +65,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
 
                 const bool cancelled = slot.stopRequested.load(std::memory_order_acquire) ||
                                        (slot.cancelGen.load(std::memory_order_acquire) != myCancelGen);
+                slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_seq_cst); // before looking for a queued run
                 if (!cancelled &&
                     ruleIdx < kMaxCompiledTrackedRules &&
                     rulePendingQueue_[ruleIdx].exchange(false, std::memory_order_acq_rel)) {
@@ -75,6 +76,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                         byAlways  = false;
                         skipFirst = false;
                         launchTsc = mask::timing::TimingEngine::ReadTsc();
+                        slot.assignedRuleIndex.store(ruleIdx, std::memory_order_seq_cst);
                         continue;
                     }
                 }

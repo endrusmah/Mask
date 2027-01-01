@@ -226,6 +226,7 @@ constexpr uint16_t kF = 'F';
 [[nodiscard]] bool EveryPolicyKeepsItsPresses(Rig& rig) {
     const auto tap = KeyStep(KeyActionMode::Tap, kF, 0.4, 0.1);
     const uint16_t code = HandoffDevice::CodeOf(kF);
+    const HandoffChaos atHandoffs({});
     for (const auto policy : {ConcurrencyPolicy::Queue, ConcurrencyPolicy::Restart, ConcurrencyPolicy::Parallel, ConcurrencyPolicy::Cancel}) {
         rig.Use({Rule('Q', TriggerMode::Press, {tap, tap}, policy)});
         for (uint32_t i = 0; i < 150U; ++i) {
@@ -240,7 +241,7 @@ constexpr uint16_t kF = 'F';
             rig.Key('Q', true);
             const bool quiet = rig.Quiet();
             const uint32_t downs = rig.device.Edges(code, true), ups = rig.device.Edges(code, false);
-            const bool enough = downs >= 1U;
+            const bool enough = policy == ConcurrencyPolicy::Queue ? downs == 4U : downs >= 1U;
             if (!quiet || !enough || downs != ups || !rig.device.AllUp()) {
                 std::printf("    policy %u, round %u: %u presses, %u releases, quiet %d\n",
                     static_cast<unsigned>(policy), i, downs, ups, quiet ? 1 : 0);
