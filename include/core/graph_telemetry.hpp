@@ -17,13 +17,13 @@ namespace mask::core {
 inline constexpr uint32_t kGraphTelemetrySlots = 1024U;
 inline constexpr uint16_t kNoTelemetrySlot     = 0U;
 
-struct alignas(64) GraphTelemetry {
+struct alignas(128) GraphTelemetry {
     /// TSC timestamp of the most recent execution of each slot (0 = never executed).
     std::array<std::atomic<uint64_t>, kGraphTelemetrySlots> lastExecTsc{};
     /// Monotonic execution counter per slot (wraps; the UI only compares for change).
     std::array<std::atomic<uint32_t>, kGraphTelemetrySlots> execCount{};
     /// Total trigger activations since engine start (drives "TRIGGERS ACTIVATED").
-    alignas(64) std::atomic<uint64_t> triggerActivations{0ULL};
+    alignas(128) std::atomic<uint64_t> triggerActivations{0ULL};
     /// Number of currently running flow instances (drives "RUN STATE: EXECUTING").
     std::atomic<uint32_t> activeInstances{0U};
 

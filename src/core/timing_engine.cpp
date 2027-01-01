@@ -172,7 +172,7 @@ void TimingEngine::SetSpinPolicy(uint32_t policy) noexcept {
             leadMarginTsc_  = NanosecondsToTsc(100'000ULL);   // 100 us safety margin
             break;
     }
-    sharedLead.store(std::clamp<uint64_t>(lead, minSpinLeadTsc_, maxSpinLeadTsc_), std::memory_order_relaxed);
+    sharedLead.store(std::clamp<uint64_t>(lead, minSpinLeadTsc_, maxSpinLeadTsc_.load(std::memory_order_relaxed)), std::memory_order_relaxed);
 }
 
 HANDLE TimingEngine::BoostThreadToProAudio() noexcept {
@@ -240,7 +240,9 @@ uint64_t TimingEngine::WaitUntilTsc(uint64_t targetTsc) noexcept {
             LARGE_INTEGER liDueTime{};
             liDueTime.QuadPart = dueTime100Ns;
             if (SetWaitableTimer(waitableTimer_, &liDueTime, 0, nullptr, nullptr, FALSE)) {
-                WaitForSingleObject(waitableTimer_, 50);
+                // A little longer than the sleep itself, so a long wait never spins out what the timer had left.
+                const uint64_t limitMs = sleepNs / 1'000'000ULL + 50ULL;
+                WaitForSingleObject(waitableTimer_, static_cast<DWORD>((std::min<uint64_t>)(limitMs, 0x7FFF'FFFFULL)));
             }
         }
     }
@@ -334,7 +336,7 @@ bool TimingEngine::WaitUntilTscOrCancel(
     const std::atomic<uint32_t>* cancelSeq,
     uint32_t expectedSeq,
     uint64_t maxSliceNs
-) const noexcept {
+) noexcept {
     if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
         return false;
     }
@@ -373,6 +375,15 @@ bool TimingEngine::WaitUntilTscOrCancel(
             }
             if (capped) {
                 return false;
+            }
+            // Slept past the target: wake earlier from now on. Only the engine thread lowers the lead again.
+            const uint64_t afterTsc = ReadTsc();
+            if (afterTsc > targetTsc) {
+                const uint64_t needed = (std::min<uint64_t>)(
+                    lead + (afterTsc - targetTsc) + leadMarginTsc_.load(std::memory_order_relaxed),
+                    maxSpinLeadTsc_.load(std::memory_order_relaxed));
+                std::atomic_ref<uint64_t> sharedLead(spinLeadTimeTsc_);
+                if (sharedLead.load(std::memory_order_relaxed) < needed) sharedLead.store(needed, std::memory_order_relaxed);
             }
         }
     } else if (wakeEvent != nullptr && WaitForSingleObject(wakeEvent, 0) == WAIT_OBJECT_0) {
@@ -487,7 +498,8 @@ uint64_t TimingEngine::ComputeFixedQ32Ratio(uint64_t numerator, uint64_t denomin
 void TimingEngine::UpdateSpinLead(uint64_t lateTsc) noexcept {
     // Exponential moving average (1/8) of timer oversleep; lead = 2x average + margin.
     lateEmaTsc_ = lateEmaTsc_ - (lateEmaTsc_ >> 3) + (lateTsc >> 3);
-    const uint64_t nextLead = std::clamp<uint64_t>(lateEmaTsc_ * 2ULL + leadMarginTsc_, minSpinLeadTsc_, maxSpinLeadTsc_);
+    const uint64_t nextLead = std::clamp<uint64_t>(lateEmaTsc_ * 2ULL + leadMarginTsc_.load(std::memory_order_relaxed),
+        minSpinLeadTsc_, maxSpinLeadTsc_.load(std::memory_order_relaxed));
     std::atomic_ref<uint64_t>(spinLeadTimeTsc_).store(nextLead, std::memory_order_relaxed);
 }
 

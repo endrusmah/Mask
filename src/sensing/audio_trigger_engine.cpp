@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -390,19 +391,32 @@ enum class PcmSampleFormat : uint8_t {
     return PcmSampleFormat::Unsupported;
 }
 
+// Where the bass-effects channel (the ".1") sits in a frame, or kNoLfe.
+constexpr uint16_t kNoLfe = 0xFFFFU;
+[[nodiscard]] uint16_t LfeChannelOf(const WAVEFORMATEX* wfx) noexcept {
+    if (wfx == nullptr || wfx->nChannels <= 2U || wfx->wFormatTag != WAVE_FORMAT_EXTENSIBLE ||
+        wfx->cbSize < (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) return kNoLfe;
+    const DWORD mask = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx)->dwChannelMask;
+    if ((mask & SPEAKER_LOW_FREQUENCY) == 0U) return kNoLfe;
+    const auto index = static_cast<uint16_t>(std::popcount(static_cast<uint32_t>(mask & (SPEAKER_LOW_FREQUENCY - 1U))));
+    return index < wfx->nChannels ? index : kNoLfe;
+}
+
+// `lfe` is left out: its rumble would drown, and its silence would water down, what the other speakers play.
 void DownmixFramesToMonoFloat(
     const uint8_t* rawData,
     uint32_t frames,
     uint16_t channels,
     PcmSampleFormat fmt,
-    std::vector<float>& outMono
+    std::vector<float>& outMono,
+    uint16_t lfe = kNoLfe
 ) noexcept {
     if (rawData == nullptr || frames == 0U || channels == 0U || fmt == PcmSampleFormat::Unsupported) {
         outMono.clear();
         return;
     }
     outMono.resize(frames);
-    const float invCh = 1.0f / static_cast<float>(channels);
+    const float invCh = 1.0f / static_cast<float>(lfe < channels && channels > 1U ? channels - 1U : channels);
 
     switch (fmt) {
         case PcmSampleFormat::Float32: {
@@ -431,6 +445,7 @@ void DownmixFramesToMonoFloat(
                 double sum = 0.0;
                 const size_t base = static_cast<size_t>(f) * channels;
                 for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    if (ch == lfe) continue;
                     const float s = src[base + ch];
                     sum += std::isfinite(s) ? static_cast<double>(s) : 0.0;
                 }
@@ -446,6 +461,7 @@ void DownmixFramesToMonoFloat(
                 double sum = 0.0;
                 const size_t base = static_cast<size_t>(f) * channels;
                 for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    if (ch == lfe) continue;
                     sum += static_cast<double>(src[base + ch]) * kScale16;
                 }
                 outMono[f] = static_cast<float>(sum * static_cast<double>(invCh));
@@ -459,6 +475,7 @@ void DownmixFramesToMonoFloat(
                 double sum = 0.0;
                 const size_t base = static_cast<size_t>(f) * channels * 3U;
                 for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    if (ch == lfe) continue;
                     const size_t off = base + static_cast<size_t>(ch) * 3U;
                     int32_t v = static_cast<int32_t>(rawData[off]) |
                                 (static_cast<int32_t>(rawData[off + 1U]) << 8) |
@@ -477,6 +494,7 @@ void DownmixFramesToMonoFloat(
                 double sum = 0.0;
                 const size_t base = static_cast<size_t>(f) * channels;
                 for (uint16_t ch = 0U; ch < channels; ++ch) {
+                    if (ch == lfe) continue;
                     sum += static_cast<double>(src[base + ch]) * kScale32;
                 }
                 outMono[f] = static_cast<float>(sum * static_cast<double>(invCh));
@@ -584,6 +602,7 @@ public:
         const PcmSampleFormat fmt = ClassifyWaveFormat(pwfx);
         const uint32_t sr         = pwfx->nSamplesPerSec;
         const uint16_t ch         = pwfx->nChannels;
+        lfe_                      = LfeChannelOf(pwfx);
 
         if (fmt == PcmSampleFormat::Unsupported) {
             CoTaskMemFree(pwfx);
@@ -742,7 +761,7 @@ public:
                 gotAny = true;
                 const bool isSilent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0U) || (pData == nullptr);
                 if (!isSilent) {
-                    DownmixFramesToMonoFloat(pData, numFrames, channels_, format_, scratchMono);
+                    DownmixFramesToMonoFloat(pData, numFrames, channels_, format_, scratchMono, lfe_);
                 }
                 onBlock(isSilent ? nullptr : scratchMono.data(), numFrames, isSilent);
             }
@@ -768,6 +787,7 @@ private:
     HANDLE               audioEvent_{nullptr};
     uint32_t             sampleRateHz_{0U};
     uint16_t             channels_{0U};
+    uint16_t             lfe_{kNoLfe};
     PcmSampleFormat      format_{PcmSampleFormat::Unsupported};
     uint64_t             retryAfterUs_{0ULL};
     bool                 usingEventCallback_{false};
@@ -1399,6 +1419,21 @@ bool AudioTriggerEngine::RunAudioTriggerSelfTest() noexcept {
             steadyLvl.dbX100[2] > -2400) {
             return false;
         }
+    }
+
+    // 5b. Surround: the bass-effects channel counts for nothing, every other channel equally.
+    {
+        WAVEFORMATEXTENSIBLE surround{};
+        surround.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        surround.Format.nChannels  = 8U;
+        surround.Format.cbSize     = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+        surround.dwChannelMask     = KSAUDIO_SPEAKER_7POINT1_SURROUND;
+        const uint16_t lfe = LfeChannelOf(&surround.Format);
+        float frames[16]{};
+        frames[3] = 1.0f;                                             // first frame: only the bass channel
+        for (size_t c = 8U; c < 16U; ++c) frames[c] = c == 11U ? 0.0f : 0.5f; // second: all the others
+        DownmixFramesToMonoFloat(reinterpret_cast<const uint8_t*>(frames), 2U, 8U, PcmSampleFormat::Float32, mono, lfe);
+        if (lfe != 3U || mono.size() != 2U || mono[0] != 0.0f || std::abs(mono[1] - 0.5f) > 1.0e-6f) return false;
     }
 
     // 6. Idle Start/Stop zero-CPU park sanity check

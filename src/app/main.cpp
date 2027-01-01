@@ -110,6 +110,10 @@ void ActivateExistingInstance() noexcept {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // Windows 11 may coarsen the timers of a program whose window is covered or minimized, as Mask's is in a game.
+    PROCESS_POWER_THROTTLING_STATE timers{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                          PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0U};
+    (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &timers, sizeof(timers));
 
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const mask::app::LaunchOptions opts = ParseLaunchArgs();

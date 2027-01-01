@@ -133,7 +133,7 @@ public:
         const std::atomic<uint32_t>* cancelSeq,
         uint32_t expectedSeq,
         uint64_t maxSliceNs = 25'000'000ULL
-    ) const noexcept;
+    ) noexcept;
 
     /**
      * @brief Records a dispatch jitter sample (actualTsc - targetTsc) into a fixed 256-sample ring buffer
@@ -174,8 +174,9 @@ private:
     bool     spinPolicyApplied_{false};
     uint32_t spinPolicy_{0};
     uint64_t minSpinLeadTsc_{450'000ULL};
-    uint64_t maxSpinLeadTsc_{6'000'000ULL};
-    uint64_t leadMarginTsc_{300'000ULL};
+    // Set by the engine thread, read by every thread that waits.
+    std::atomic<uint64_t> maxSpinLeadTsc_{6'000'000ULL};
+    std::atomic<uint64_t> leadMarginTsc_{300'000ULL};
     uint64_t finalStretchTsc_{600ULL};
     uint64_t quietStretchTsc_{9'000ULL};
     uint64_t minSleepTsc_{300'000ULL};

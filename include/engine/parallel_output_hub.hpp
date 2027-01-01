@@ -56,7 +56,7 @@ enum class HubPriorityTier : uint8_t {
  *        dedicated device threads, adaptive HID ack pacing, and priority-tiered 64-worker
  *        ownership bitmask compositing.
  */
-class alignas(mask::core::kCacheLineSize) ParallelOutputHub {
+class alignas(mask::core::kApart) ParallelOutputHub {
 public:
     ParallelOutputHub(
         mask::core::EngineSharedState& sharedState,
@@ -199,22 +199,22 @@ private:
         int16_t  ry{0};
     };
 
-    struct alignas(mask::core::kCacheLineSize) DeviceLane {
+    struct alignas(mask::core::kApart) DeviceLane {
         mask::core::SPSCQueue<mask::core::OutputBatchItem, kHubLaneFifoCapacity> fifo{};
-        alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> enqueuedCount{0ULL};
+        alignas(mask::core::kApart) std::atomic<uint64_t> enqueuedCount{0ULL};
         std::atomic<bool> laneWaiting{false};
         // Who may send: the lane thread, except while it is parked. Then the thread that makes an item may
         // borrow the lane and send it itself, instead of waiting for the lane thread to wake.
         std::atomic_flag  draining{};
-        alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> completedCount{0ULL};
+        alignas(mask::core::kApart) std::atomic<uint64_t> completedCount{0ULL};
         // Items before this position are dropped unsent. Set by stop/panic, read while waiting.
-        alignas(mask::core::kCacheLineSize) std::atomic<uint64_t> discardBefore{0ULL};
+        alignas(mask::core::kApart) std::atomic<uint64_t> discardBefore{0ULL};
 
         // A stop is waiting for this lane's guard: whoever holds it must not sit on a full lane.
         std::atomic<bool> stopWaiting{false};
 
         // Holder of `draining` only
-        alignas(mask::core::kCacheLineSize) HANDLE waitTimer{nullptr};
+        alignas(mask::core::kApart) HANDLE waitTimer{nullptr};
         uint64_t popped{0ULL};
         uint64_t stallSinceTsc{0ULL};     // first refusal since the last frame that went out
         bool     stalled{false};          // the device stopped taking reports; do not wait for it
