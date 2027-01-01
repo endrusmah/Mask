@@ -362,6 +362,17 @@ void ParallelRuleScheduler::TriggerRuleChain(
     }
 
     if (activeCount > 0U) {
+        // If every active worker of this rule is already cancelled and still winding down past the brief wait above,
+        // do not hand a new press to it (Queue would set rulePendingBits_ that the cancelled worker ignores).
+        if (OnlyCancelledWorkersForRule(ruleIndex) &&
+            (rule.concurrency == mask::rules::ConcurrencyPolicy::Queue ||
+             rule.concurrency == mask::rules::ConcurrencyPolicy::Ignore ||
+             rule.concurrency == mask::rules::ConcurrencyPolicy::Restart)) {
+            activeCount = 0U;
+        }
+    }
+
+    if (activeCount > 0U) {
         switch (rule.concurrency) {
             case mask::rules::ConcurrencyPolicy::Ignore:
                 return;
@@ -444,13 +455,19 @@ bool ParallelRuleScheduler::SendFirstPress(const CompiledRule& rule, uint32_t ac
     if (act.kind != mask::rules::ActionNodeKind::KeyAction || act.vkCode == 0U) return false;
     const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
     if (mode != mask::rules::KeyActionMode::Tap && mode != mask::rules::KeyActionMode::HoldWhileHeld) return false;
-    if (outputHub_.PendingEdges(act.vkCode, act.send) + 2ULL > mask::hid::kHubPacedBacklog) return false;
+    const bool instant = (mode == mask::rules::KeyActionMode::Tap) && IsInstantTap(act);
+    const bool paced = (mode == mask::rules::KeyActionMode::Tap) && !instant;
+    const uint64_t pending = outputHub_.PendingEdges(act.vkCode, act.send);
+    // Only paced taps wait for kHubPacedBacklog on the worker; HoldWhileHeld and instant taps send straight away
+    // (deferring HoldWhileHeld lets a quick release cancel the worker before it ever presses).
+    if (paced ? (pending + 2ULL > mask::hid::kHubPacedBacklog)
+              : (pending + 2ULL > mask::hid::kHubLaneFifoCapacity / 2U)) return false;
     // A key press needs room in both keyboard lanes and would wait for it. The engine serves every rule: leave
     // that wait to the worker.
     if (!mask::input::InputDispatcher::IsMouseVirtualKey(act.vkCode) && !outputHub_.HasSlack()) return false;
     const auto tier = static_cast<uint8_t>(rule.priority);
     const auto ruleIdx = static_cast<int32_t>(rule.ruleIndex);
-    return (mode == mask::rules::KeyActionMode::Tap && IsInstantTap(act)
+    return (instant
         ? outputHub_.TryTapInstant(workerId, tier, act.vkCode, ruleIdx, act.send)
         : outputHub_.TryKeyDown(workerId, tier, act.vkCode, ruleIdx, 0ULL, act.send)) == mask::hid::HubSubmit::Ok;
 }

@@ -89,7 +89,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
                 slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_seq_cst); // before looking for a queued run
                 if (!cancelled &&
                     ruleIdx < kMaxCompiledTrackedRules &&
-                    (rulePendingBits_[ruleIdx >> 6U].load(std::memory_order_acquire) & pendingBit) != 0ULL &&
+                    (rulePendingBits_[ruleIdx >> 6U].load(std::memory_order_seq_cst) & pendingBit) != 0ULL &&
                     (rulePendingBits_[ruleIdx >> 6U].fetch_and(~pendingBit, std::memory_order_acq_rel) & pendingBit) != 0ULL) {
                     if (!sharedState_.automationPaused.load(std::memory_order_acquire) &&
                         !TriggersSuppressed() &&
@@ -1048,7 +1048,7 @@ void ParallelRuleScheduler::CancelWorkersForChord(uint8_t chordIdx) noexcept {
 uint32_t ParallelRuleScheduler::CountActiveWorkersForRule(uint32_t ruleIndex) const noexcept {
     uint32_t cnt = 0U;
     ForEachBusyWorker([&](size_t, const WorkerSlot& w) noexcept {
-        if (w.assignedRuleIndex.load(std::memory_order_acquire) == ruleIndex) {
+        if (w.assignedRuleIndex.load(std::memory_order_seq_cst) == ruleIndex) {
             ++cnt;
         }
     });
