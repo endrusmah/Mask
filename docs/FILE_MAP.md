@@ -153,6 +153,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `remap_internal.hpp` -- Private helpers and legacy `remaps.bin` payload shared across `remap_*.cpp`.
 - `remap_devices.cpp` -- Raw Input device identity/registry, physical-device transitions, suppression masks, and hook/Raw Input message thread.
 - `remap_dispatch.cpp` -- Low-level hook hot path: rule and compiled-rule matching, device correlation, hold tracking, and action dispatch (protects Pause/Stop-All).
+- `input_pipeline_selftest.cpp` -- Offline self-test for GameInput readings: made-up mice whose every button edge must be queued exactly once.
 - `remap_selftest.cpp` -- Offline self-tests for layer suppression/transitions and `remaps.bin` migration.
 - `gamepad_engine.cpp` -- GameInput gamepad polling, stick/trigger/gyro-to-KBM mapping, and virtual gamepad 64-byte HID frame compositor.
 - `gamepad_selftest.cpp` -- Offline self-test for deadzones, stick-to-WASD, gyro, dual-stage triggers, and virtual gamepad report packing.

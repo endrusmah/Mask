@@ -44,6 +44,9 @@ void CleanupTempFileTriplet(const wchar_t* path) noexcept {
 } // namespace
 
 bool RemapEngine::RunRemapSelfTest() noexcept {
+    if (!mask::input::RunReadingSelfTest()) {
+        return false;
+    }
     std::unique_ptr<mask::core::EngineSharedState> state(new (std::nothrow) mask::core::EngineSharedState{});
     if (!state) {
         return false;
@@ -457,6 +460,7 @@ bool RemapEngine::RunRemapSelfTest() noexcept {
 
         // Layer 0 hook should want keyboard & mouse (VK_XBUTTON1 is a mouse rule)
         if (!engine->ShouldInstallKeyboardHook() || !engine->ShouldInstallMouseHook()) return false;
+        if (engine->MouseMovesAreUntouched()) return false; // layer 15 has a mouse curve
 
         // Safety keys must never have suppression bits or be intercepted
         auto isSuppressed = [&](uint16_t vk) noexcept -> bool {
@@ -583,7 +587,9 @@ bool RemapEngine::RunRemapSelfTest() noexcept {
         }
         auto kbSnap = mask::runtime::RuleCompiler::Compile(kbOnly, 2ULL);
         holder.PublishSnapshot(kbSnap, state.get());
+        if (engine->MouseMovesAreUntouched()) return false; // not before this snapshot has been taken in
         engine->SyncSnapshotIfChanged();
+        if (!engine->MouseMovesAreUntouched()) return false;
         if (!engine->ShouldInstallKeyboardHook() || engine->ShouldInstallMouseHook()) return false;
 
         // Identity mouse curve + non-suppressing macro only -> neither hook needed
