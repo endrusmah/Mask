@@ -1,0 +1,320 @@
+diff --git a/driver/driver.c b/driver/driver.c
+index 0adf326..9084593 100644
+--- a/driver/driver.c
++++ b/driver/driver.c
+@@ -144,6 +144,12 @@ InitInstancePaths(
+         RtlCopyMemory(ctx->SignalMappingName, prefix, sizeof(prefix));
+         AppendUlongDecimal(ctx->SignalMappingName, index, cap);
+     }
++    {
++        static const WCHAR prefix[] = HM_RING_SECTION_NAME;
++        SIZE_T cap = sizeof(ctx->RingMappingName) / sizeof(WCHAR);
++        RtlCopyMemory(ctx->RingMappingName, prefix, sizeof(prefix));
++        AppendUlongDecimal(ctx->RingMappingName, index, cap);
++    }
+ 
+     /* Per-instance serial number. Format: "HM-CTL-<index>" zero-padded to
+      * at least 4 digits so it sorts naturally. SDL3 / HIDAPI use this string
+@@ -819,6 +825,8 @@ static VOID ForgetSeen(_In_ PDEVICE_CONTEXT ctx);
+ static HANDLE CreateHostEvent(_In_ BOOL manualReset, _In_ BOOL takeOverNullDacl, _In_ LPCWSTR name);
+ static VOID TryCreateDoorbell(_In_ PDEVICE_CONTEXT ctx);
+ static VOID TryOpenSignal(_In_ PDEVICE_CONTEXT ctx);
++static VOID PumpRing(_In_ PDEVICE_CONTEXT ctx);
++static BOOLEAN OwnerEnded(_In_ PDEVICE_CONTEXT ctx);
+ static void ProcessSharedInput(_In_ PDEVICE_CONTEXT ctx);
+ 
+ /* Create the output doorbell if there is none yet, and publish it for
+@@ -968,6 +976,7 @@ TryOpenSharedMapping(_In_ PDEVICE_CONTEXT ctx)
+     TryOpenOwnerWatch(ctx);
+     AnnounceVersion(ctx);
+     TryCreateDoorbell(ctx);
++    PumpRing(ctx);
+     return TRUE;
+ }
+ 
+@@ -1066,11 +1075,48 @@ NoteFrameCompletedLocked(_In_ PDEVICE_CONTEXT ctx, _In_ ULONG seqNo)
+ 
+ /* 2.1.0: a read parked now would get a report: a release frame queued, or
+  * a frame the worker cached that no read has carried. Caller holds
+- * InputLock. */
++ * InputLock. With the ring: or a frame in it. When there is none, this has
++ * told the program to signal its next one (HmRingArm), so a read may stay
++ * parked after a FALSE from here and after nothing else. */
+ static BOOLEAN
+ ReportWaitingLocked(_In_ PDEVICE_CONTEXT ctx)
+ {
+-    return ctx->ReleaseNext < ctx->ReleaseCount || ctx->InputReportPending;
++    return ctx->ReleaseNext < ctx->ReleaseCount || ctx->InputReportPending || HmRingArm(&ctx->Ring);
++}
++
++/* The next frame of the ring that is a report of this device, into report.
++ * One frame, one read; the frame's SeqNo goes on to the acknowledgement as
++ * a frame of the one-frame section does. A frame of a length the descriptor
++ * does not declare is not sent, as ProcessSharedInput does not send it, and
++ * the program is told. GET_INPUT_REPORT answers with the last frame taken.
++ * Caller holds InputLock. */
++static BOOLEAN
++TakeRingLocked(_In_ PDEVICE_CONTEXT ctx,
++               _Out_writes_bytes_to_(HIDMAESTRO_MAX_REPORT_SIZE, *size) UCHAR *report,
++               _Out_ ULONG *size)
++{
++    uint32_t bytes = 0, seqNo = 0;
++    *size = 0;
++    while (HmRingTake(&ctx->Ring, report, &bytes, &seqNo)) {
++        if (!ExtendedFrameDeclared(ctx, report, bytes)) {
++            HmRingReject(&ctx->Ring);
++            continue;
++        }
++        RtlCopyMemory(ctx->InputReport, report, bytes);
++        ctx->InputReportSize = bytes;
++        ctx->InputReportReady = TRUE;
++        if (ctx->CachedInputIdCount > 0
++            && InputIdCached(ctx, ctx->UsesReportIds ? report[0] : (UCHAR)0)) {
++            RtlCopyMemory(ctx->PolledReport, report, bytes);
++            ctx->PolledReportSize = bytes;
++            ctx->PolledReportReady = TRUE;
++        }
++        ctx->LastDeliveredInputSeqNo = seqNo;
++        NoteFrameCompletedLocked(ctx, seqNo);
++        *size = bytes;
++        return TRUE;
++    }
++    return FALSE;
+ }
+ 
+ /* 2.1.0: the pending frame comes after the last one delivered, so a
+@@ -1119,8 +1165,7 @@ TakeReportLocked(_In_ PDEVICE_CONTEXT ctx,
+         NoteFrameCompletedLocked(ctx, ctx->SharedMemSeqNo);
+         return TRUE;
+     }
+-    *size = 0;
+-    return FALSE;
++    return TakeRingLocked(ctx, report, size);
+ }
+ 
+ /* 2.1.0: hand the reads parked in the manual queue what waits for them, one
+@@ -1179,9 +1224,55 @@ DeliverParked(_In_ PDEVICE_CONTEXT ctx, _In_ BOOLEAN waiting)
+         WdfRequestRequeue(read);
+         AcquireSRWLockExclusive(&ctx->InputLock);
+         waiting = ctx->ReleaseNext < ctx->ReleaseCount
+-            || (ctx->InputReportPending && ctx->InputPublishCount != published);
++            || (ctx->InputReportPending && ctx->InputPublishCount != published)
++            || HmRingArm(&ctx->Ring);
++        ReleaseSRWLockExclusive(&ctx->InputLock);
++    }
++}
++
++/* The ring's part of a wakeup: map it once a program has made one, join the
++ * session of a program that started, and give parked reads what waits. A
++ * section that is not a ring this driver reads is let go of again, and that
++ * program keeps to the one-frame section. Nothing is joined between the end
++ * of the watched program and OwnerGone: the next program's frames must not go
++ * ahead of the release frames OwnerGone queues. Worker thread only. */
++static VOID
++PumpRing(_In_ PDEVICE_CONTEXT ctx)
++{
++    BOOLEAN waiting;
++    if (ctx->TearingDown) return;
++    if (ctx->RingMemPtr == NULL) {
++        HmRingReader ring;
++        PVOID view;
++        HANDLE h = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, ctx->RingMappingName);
++        if (h == NULL) return;
++        view = MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(HmRingShared));
++        if (view == NULL || !HmRingAttach(&ring, view, sizeof(HmRingShared))) {
++            if (view != NULL) UnmapViewOfFile(view);
++            CloseHandle(h);
++            return;
++        }
++        ctx->RingMemHandle = h;
++        ctx->RingMemPtr = view;
++        AcquireSRWLockExclusive(&ctx->InputLock);
++        ctx->Ring = ring;
+         ReleaseSRWLockExclusive(&ctx->InputLock);
+     }
++    AcquireSRWLockExclusive(&ctx->InputLock);
++    if (!OwnerEnded(ctx)) (void)HmRingAdopt(&ctx->Ring);
++    waiting = HmRingActive(&ctx->Ring) && ReportWaitingLocked(ctx);
++    ReleaseSRWLockExclusive(&ctx->InputLock);
++    DeliverParked(ctx, waiting);
++}
++
++static BOOLEAN
++RingActive(_In_ PDEVICE_CONTEXT ctx)
++{
++    BOOLEAN active;
++    AcquireSRWLockExclusive(&ctx->InputLock);
++    active = HmRingActive(&ctx->Ring) != 0;
++    ReleaseSRWLockExclusive(&ctx->InputLock);
++    return active;
+ }
+ 
+ /* v2.0.0: the owner watch's state, for the SDK's census of who owns each
+@@ -1431,6 +1522,9 @@ OwnerGone(_In_ PDEVICE_CONTEXT ctx)
+     }
+     ctx->ReleaseCount = count;
+     ctx->ReleaseNext = 0;
++    /* What the program left in the ring goes with it. Its release frames let
++     * go of whatever it held. */
++    HmRingForget(&ctx->Ring);
+     /* The delivered gate goes with the SeqNo: kept, it parked a read the
+      * next program's first frame in the cache could serve, until that
+      * program's SeqNo passed this one's last. 2.1.0: the frame no read has
+@@ -1945,6 +2039,13 @@ ProcessSharedInput(_In_ PDEVICE_CONTEXT ctx)
+      * way to it. The next wakeup that finds the other data reads a frame
+      * skipped. */
+     if (SameAsSeen(ctx, frame)) return; /* No new data */
++    /* A program that uses the ring has zeroed this section, so that a device
++     * which starts later finds no old frame in it. That is no restart, and
++     * the caches hold the ring's last frame. */
++    if (seqNo == 0 && frame->DataSize == 0 && frame->ExtendedReportSize == 0 && RingActive(ctx)) {
++        KeepSeen(ctx, frame);
++        return;
++    }
+     /* 2.1.0: a device context's first read takes a frame on SeqNo 0, which
+      * a program before 2.1.0 stores at its wrap, for no news, as v2.0.3's
+      * SeenSeqNo, 0 from the add, took it: the context before this one may
+@@ -2393,8 +2494,10 @@ SharedInputWorkerProc(_In_ LPVOID Parameter)
+             if (rc == WAIT_OBJECT_0 + 1) {
+                 idleTimeouts = 0;
+                 ULONG prevSeq = ctx->SeenSeqNo;
++                PumpRing(ctx);
+                 ProcessSharedInput(ctx);
+-                if (ctx->SeenSeqNo == prevSeq) {
++                /* A signal for the ring leaves the section's SeqNo alone. */
++                if (ctx->SeenSeqNo == prevSeq && !RingActive(ctx)) {
+                     if (++staleWakeups > 250) { recycle = TRUE; break; }
+                 } else {
+                     staleWakeups = 0;
+@@ -2461,6 +2564,7 @@ SharedInputWorkerProc(_In_ LPVOID Parameter)
+                  * go behind them, where v2.0.3 never read it. */
+                 BOOLEAN skipped = ctx->SkippedAtEnd;
+                 OwnerGone(ctx);
++                PumpRing(ctx); /* the next program may be here already */
+                 if (skipped) ProcessSharedInput(ctx);
+                 continue;
+             }
+@@ -2475,6 +2579,9 @@ SharedInputWorkerProc(_In_ LPVOID Parameter)
+              * keeps its own 250-wakeup counter above. */
+             if (ctx->OutputSignalEvent == NULL)
+                 TryCreateDoorbell(ctx);
++            /* A program made its ring, or started again on one, or died between
++             * taking the waiting flag and signaling. */
++            PumpRing(ctx);
+             if (rc == WAIT_TIMEOUT && ++idleTimeouts < 8)
+                 continue;
+ 
+@@ -2579,6 +2686,17 @@ static VOID ReleaseIndexObjects(_In_ PDEVICE_CONTEXT ctx)
+      * read path can be touching the acknowledgement any more. */
+     CloseInputAckLocked(ctx);
+     CloseOwnerWatch(ctx);
++    /* The ring, under the lock because a worker the join did not see end may
++     * still look at it. That one's view stays mapped, as the signal
++     * section's below. */
++    AcquireSRWLockExclusive(&ctx->InputLock);
++    HmRingDetach(&ctx->Ring);
++    ReleaseSRWLockExclusive(&ctx->InputLock);
++    if (ctx->RingMemPtr) {
++        if (workerEnded) UnmapViewOfFile(ctx->RingMemPtr);
++        ctx->RingMemPtr = NULL;
++    }
++    if (ctx->RingMemHandle) { CloseHandle(ctx->RingMemHandle); ctx->RingMemHandle = NULL; }
+     /* 2.1.0: a worker the join did not see end can still be at its count
+      * and its take, which run at every turn of its loop, so its view of the
+      * signal section stays mapped for the driver host's life. The worker
+@@ -3138,6 +3256,7 @@ EvtIoDeviceControl(
+         if (ctx->AckPending) {
+             ctx->AckPending = FALSE;
+             AckInputDeliveredLocked(ctx, ctx->AckPendingSeqNo);
++            HmRingDelivered(&ctx->Ring);
+         }
+ 
+         /* Release frames the consumer's exit left queued (issue #67) go
+@@ -3146,7 +3265,7 @@ EvtIoDeviceControl(
+          * carried, when it comes after the last one delivered, the frame
+          * past the SeqNo wrap included (CachedAfterDeliveredLocked). */
+         if (ctx->ReleaseNext < ctx->ReleaseCount
+-            || (ctx->InputReportPending && CachedAfterDeliveredLocked(ctx)))
++            || (ctx->InputReportPending ? CachedAfterDeliveredLocked(ctx) : HmRingReady(&ctx->Ring)))
+             serve = TakeReportLocked(ctx, served, &servedSize);
+         if (serve) {
+             status = RequestCopyFromBuffer(Request, served, servedSize);
+@@ -3171,7 +3290,8 @@ EvtIoDeviceControl(
+                  * meanwhile. */
+                 AcquireSRWLockExclusive(&ctx->InputLock);
+                 waiting = ctx->ReleaseNext < ctx->ReleaseCount
+-                    || (ctx->InputReportPending && ctx->InputPublishCount != published);
++                    || (ctx->InputReportPending && ctx->InputPublishCount != published)
++                    || HmRingArm(&ctx->Ring);
+                 ReleaseSRWLockExclusive(&ctx->InputLock);
+                 DeliverParked(ctx, waiting);
+             }
+diff --git a/driver/driver.h b/driver/driver.h
+index 94757f0..e4df256 100644
+--- a/driver/driver.h
++++ b/driver/driver.h
+@@ -21,6 +21,7 @@
+ #include <wdf.h>
+ #include <hidport.h>
+ #include <devpropdef.h>
++#include "hm_ring_reader.h"
+ 
+ /* Hard caps on the descriptor and report buffers the driver allocates.
+  * Previously lived in include/hidmaestro.h alongside an old IOCTL-based
+@@ -444,6 +445,14 @@ typedef struct _DEVICE_CONTEXT {
+     struct _HIDMAESTRO_SIGNAL *SignalPtr;  /* hm_contract.h, included below */
+     BOOLEAN SignalBroken;                  /* the count was found below zero: never announce again */
+ 
++    /* The frame ring (hid_ring_contract.hpp). Mapped by the worker once a
++     * program has made one, and kept until the device goes. Ring is used
++     * under InputLock only. */
++    WCHAR   RingMappingName[64];           /* e.g. L"Global\\HIDMaestroRing0" */
++    HANDLE  RingMemHandle;
++    PVOID   RingMemPtr;
++    HmRingReader Ring;
++
+     /* 2.1.0: AckSignal under the contract. FALSE when the controller's SDK
+      * said no thread waits on the acknowledgement's event: DeliveredSeqNo
+      * is still stored on every delivery, and only the SetEvent is skipped.
+diff --git a/driver/hm_contract.h b/driver/hm_contract.h
+index a6e2173..bd20887 100644
+--- a/driver/hm_contract.h
++++ b/driver/hm_contract.h
+@@ -208,6 +208,15 @@ HmReadIdentityIndex(_In_ const WCHAR *token, _Out_ ULONG *index)
+     return ok;
+ }
+ 
++/* The frame ring: Global\HIDMaestroRing<N>, made by a program that has one.
++ * hid_ring_contract.hpp holds the layout and its ordering rules, and
++ * hm_ring_reader.c the driver's half. Its capability is in the ring itself
++ * (readerSession and readerCaps), stored only once this device reads from
++ * it, so a program never writes a frame there that no driver would take.
++ * The one-frame input section stays as it is for every other program. No
++ * version changes: a program looks at the ring alone. The companion has no
++ * part in it, and a gamepad's program makes no ring. */
++
+ /* 2.1.0: Controller<N>\AckSignal (REG_DWORD), read under the contract. 0
+  * when no thread of the controller's SDK waits on the delivery
+  * acknowledgement's event, so the driver stores DeliveredSeqNo and skips
+diff --git a/scripts/build.cmd b/scripts/build.cmd
+index 5951ea7..4a9517e 100644
+--- a/scripts/build.cmd
++++ b/scripts/build.cmd
+@@ -64,7 +64,7 @@ cl.exe /nologo /W4 /GS /Gz /Ox /Os ^
+     "/I%INC_DIR%" ^
+     "/I%OUT_DIR%" ^
+     "/Fo%OUT_DIR%\\" ^
+-    /c "%DRIVER_DIR%\driver.c"
++    /c "%DRIVER_DIR%\driver.c" "%DRIVER_DIR%\hm_ring_reader.c"
+ 
+ if errorlevel 1 (
+     echo COMPILE FAILED
+@@ -88,7 +88,7 @@ link.exe /nologo /DLL /MACHINE:%HM_ARCH% ^
+     "/OUT:%OUT_DIR%\%DRIVER_NAME%.dll" ^
+     "/LIBPATH:%UM_LIB%" ^
+     "/LIBPATH:%WDF_LIB%" ^
+-    "%OUT_DIR%\driver.obj" ^
++    "%OUT_DIR%\driver.obj" "%OUT_DIR%\hm_ring_reader.obj" ^
+     "%OUT_DIR%\res_hidmaestro.res" ^
+     WdfDriverStubUm.lib ^
+     ntdll.lib ^
