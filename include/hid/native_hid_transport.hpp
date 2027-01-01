@@ -498,6 +498,7 @@ public:
 private:
     friend struct mask::core::HandoffProbe;
     friend class RegistrationRig; // simulated driver + Windows input queue (registration_rig.cpp)
+    friend class DeliveryProbe;   // --probe-delivery reads the driver's counters (app_delivery_probe.cpp)
 
     struct alignas(64) SlotChannel {
         std::atomic_flag          spinGuard = ATOMIC_FLAG_INIT;

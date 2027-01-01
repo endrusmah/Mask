@@ -123,23 +123,23 @@ void NativeHidTransport::SettleRingLocked(SlotChannel& slot, bool closing) noexc
 // The ring's part of WaitForRoomLocked: whether the next frame may be written now.
 bool NativeHidTransport::RingHasRoomLocked(SlotChannel& slot, uint64_t nowTsc) noexcept {
     HidRingWriter& ring = slot.ring;
-    const uint64_t us = tscTicksPerUs_.load(std::memory_order_relaxed);
+    const uint64_t staleTsc = UsToTsc(ringStaleUs_);
     if (!ring.ReaderHere()) {
         // The device restarts, or is gone. Its replacement goes on with what waits here, unless that has
         // become too old to be wanted.
         SettleRingLocked(slot);
-        if (ring.Pending() == 0U || ring.Superseded() || nowTsc - ring.Oldest().tsc > ringStaleUs_ * us) LeaveRingLocked(slot);
+        if (ring.Pending() == 0U || ring.Superseded() || nowTsc - ring.Oldest().tsc > staleTsc) LeaveRingLocked(slot);
         return false;
     }
     if (ring.Pending() == 0U) return true;
     const auto age = [&]() noexcept { return nowTsc > ring.Oldest().tsc ? nowTsc - ring.Oldest().tsc : 0ULL; };
     // Otherwise the books can wait until after the frame: reading them costs a cache miss per old frame.
-    if (ring.Pending() >= HidRingWriter::kRoom || slot.ringDropping || age() > ringStaleUs_ * us) {
+    if (ring.Pending() >= HidRingWriter::kRoom || slot.ringDropping || age() > staleTsc) {
         SettleRingLocked(slot);
         if (ring.Pending() == 0U) return true;
     }
     if (slot.ringDropping) return false;
-    if (age() > ringStaleUs_ * us) {
+    if (age() > staleTsc) {
         // Clicks that arrive seconds late are worse than lost ones: drop them, count them, and write
         // nothing more until the driver is back, so the next frame starts from the state it is in.
         slot.ringDropping = true;
@@ -225,7 +225,7 @@ bool NativeHidTransport::WriteRingFrameLocked(
     std::atomic_ref<uint32_t>(slot.localSeqNo).store(seq, std::memory_order_release);
     if (ring.Publish(ext, static_cast<uint32_t>(extLen)) && slot.inputEvent != nullptr) (void)SetEvent(slot.inputEvent);
 
-    if (now - ring.Oldest().tsc > kSettleAfterUs * tscTicksPerUs_.load(std::memory_order_relaxed)) SettleRingLocked(slot);
+    if (now - ring.Oldest().tsc > UsToTsc(kSettleAfterUs)) SettleRingLocked(slot);
 
     submittedPackets_.fetch_add(1ULL, std::memory_order_release);
     result = SubmitResult::Written;

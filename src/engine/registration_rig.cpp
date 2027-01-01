@@ -5,6 +5,7 @@
 
 #include "engine/parallel_rule_scheduler.hpp"
 #include "engine/rule_compiler.hpp"
+#include "engine/simulated_driver_gate.hpp"
 
 #include "parallel_output_internal.hpp"
 #include "../hid/ring_sim_driver.hpp"
@@ -36,6 +37,7 @@ struct RigConfig {
     bool     ack{true};
     bool     confirm{true};
     bool     oldPolicy{false};
+    bool     gate{false};           // the driver sleeps until signalled, as the real one; otherwise it polls
     bool     typematic{false};      // Windows repeats the last key pressed after 250 ms, then every 33 ms
     uint32_t driverUs{2};           // per frame
     uint32_t readerUs{2};           // per queue entry
@@ -84,6 +86,14 @@ public:
         t.silentAfterUs_ = cfg_.silentAfterMs * 1'000ULL;
         slot_ = &t.slots_[cfg_.keyboard ? 1U : 0U];
         slot_->paceLikeLive = !cfg_.oldPolicy;
+        if (cfg_.gate) {
+            HANDLE mapping = nullptr;
+            HIDMaestroSharedSignal* const view = SimulatedDriverGate::MapSection(mapping);
+            if (view == nullptr) return false;
+            gate_ = std::make_unique<SimulatedDriverGate>(slot_->inputEvent, *view);
+            slot_->signalMapping = mapping;
+            slot_->signalView = view;
+        }
         before_ = Lane();
         state = std::make_unique<mask::core::EngineSharedState>();
         hub = std::make_unique<ParallelOutputHub>(*state, SharedTiming());
@@ -109,6 +119,7 @@ public:
         if (!hub) return;
         hub->Shutdown();
         stop_.store(true);
+        if (gate_) gate_->Stop();
         if (driver_.joinable()) driver_.join();
         if (ringDriver_) ringDriver_->Stop(true);
         if (reader_.joinable()) reader_.join();
@@ -170,6 +181,7 @@ public:
     [[nodiscard]] double NowMs() const { return std::chrono::duration<double, std::milli>(Clock::now() - start_).count(); }
     [[nodiscard]] uint64_t DroppedByReader() const noexcept { return droppedByReader_.load(); }
     [[nodiscard]] uint32_t Repeats() const noexcept { return repeats_.load(); }
+    [[nodiscard]] uint64_t HandedOver() const noexcept { return gate_ ? gate_->HandedOver() : 0ULL; }
     [[nodiscard]] uint32_t Seen() const noexcept { return seen_.load(); }
 
     [[nodiscard]] mask::core::LaneDelivery Lane() const {
@@ -247,10 +259,16 @@ private:
         (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         uint32_t frames = 0;
         std::array<uint8_t, 8> last{};
+        bool look = !gate_; // with the gate, one look at the section per wakeup and no more
         while (!stop_.load(std::memory_order_acquire)) {
+            if (!look) {
+                if (!gate_->Wait()) return;
+                look = true;
+            }
             auto& in = *slot_->inputView;
             const uint32_t seq = std::atomic_ref<uint32_t>(in.seqNo).load(std::memory_order_acquire);
             if (seq == seen_.load(std::memory_order_relaxed) || (seq & 1U) != 0U) {
+                look = !gate_ || (seq & 1U) != 0U; // half written: read again, as the real driver does
                 _mm_pause();
                 continue;
             }
@@ -273,6 +291,7 @@ private:
                 auto& ack = *const_cast<HIDMaestroSharedAck*>(slot_->ackView);
                 std::atomic_ref<uint32_t>(ack.deliveredSeq).store(seq, std::memory_order_release);
             }
+            look = !gate_;
         }
     }
 
@@ -387,6 +406,7 @@ private:
     ParallelOutputHub* previousHub_{nullptr};
     mask::core::LaneDelivery before_{};
     Clock::time_point start_{};
+    std::unique_ptr<SimulatedDriverGate> gate_{};
     std::thread driver_{};
     std::unique_ptr<RingSimDriver> ringDriver_{};
     std::array<uint8_t, 8> ringLast_{};
@@ -592,6 +612,35 @@ namespace {
         return Fail("a full lane must refuse whole presses", keyboard);
     }
     return true;
+}
+
+// The driver sleeps between frames and wakes only when Mask signals or hands a frame over. Taps go out back to
+// back and with pauses around the time it needs to fall asleep, where a wakeup would be missed.
+[[nodiscard]] bool SleepingDriver(bool keyboard) {
+    uint64_t handedOver = 0;
+    for (const uint32_t driverUs : {0U, 3U, 20U}) {
+        RigConfig cfg{};
+        cfg.keyboard = keyboard;
+        cfg.gate = true;
+        cfg.driverUs = driverUs;
+        RegistrationRig rig(cfg);
+        if (!rig.Start()) return Fail("sleeping driver: start", keyboard);
+        constexpr uint32_t kTaps = 3'000U;
+        bool ok = true;
+        for (uint32_t i = 0; i < kTaps && ok; ++i) {
+            ok = rig.Tap(i);
+            if (i % 2U == 1U) BusyWaitUs(i % 41U);
+        }
+        ok = ok && rig.Drain(4000U);
+        if (!ok || !rig.ReceivedExactly(kTaps) || rig.LostDelta() != 0U) {
+            std::printf("    driver %u us: received %zu of %u, lost %llu\n", driverUs, rig.Received().size(), 2U * kTaps,
+                static_cast<unsigned long long>(rig.LostDelta()));
+            return Fail("a sleeping driver missed a frame", keyboard);
+        }
+        handedOver += rig.HandedOver();
+    }
+    // Otherwise the path without a signal was never tried.
+    return handedOver != 0U ? true : Fail("sleeping driver: nothing was handed over", keyboard);
 }
 
 // Seven keys: the seventh is refused and counted, and none of the six is disturbed.
@@ -1164,7 +1213,7 @@ bool RunRegistrationSelfTest() noexcept {
                 !PacedBlind("no ACK, no confirmation", noAck, 60U) ||
                 !NothingLost("full lane", full, 2'500U) ||
                 !StopDuringStall(keyboard) || !SilentDropIsCounted(keyboard) ||
-                !SentByTheCaller(keyboard) || !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
+                !SentByTheCaller(keyboard) || !HoldTimes(keyboard) || !RefusedWhole(keyboard) || !SleepingDriver(keyboard)) return false;
         }
         for (const uint32_t delayUs : {50U, 3'000U, 8'000U}) {
             if (!RateFromFirstPress(5.0, 0.0, delayUs, 0U) || !RateFromFirstPress(3.0, 2.0, delayUs, 0U)) return false;

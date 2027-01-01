@@ -204,6 +204,9 @@ void StopRawInputListener() noexcept;
 void NotifyRawInputOwnerReleased() noexcept;
 void ProcessRawInputData(const RAWINPUT& raw) noexcept;
 
+/// True for Mask's own virtual keyboard or mouse, and not for a real device of the same model.
+[[nodiscard]] bool IsOwnVirtualDevice(HANDLE hDevice) noexcept;
+
 void CALLBACK OnGameInputReadingCallback(
     _In_ GameInputCallbackToken callbackToken,
     _In_ void* context,

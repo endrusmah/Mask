@@ -258,7 +258,7 @@ bool NativeHidTransport::RunRingStress(uint64_t frames, bool verbose) noexcept {
             // Counts by two: wraps in the middle as well.
             slot.localSeqNo = 0U - 2U * static_cast<uint32_t>(total / 2ULL);
             t.SetAckWaitEnabled(true);
-            const uint64_t us = t.tscTicksPerUs_.load();
+            const uint64_t us = t.UsToTsc(1U);
 
             uint64_t received = 0U, next = 1U, neutrals = 0U, wrong = 0U, floor = 0U, peak = 0U; // under the driver's lock
             std::atomic<uint64_t> lastSeen{0};
@@ -460,7 +460,7 @@ bool NativeHidTransport::RunRingBenchmark() noexcept {
             slot.signalView->driverCaps = kSignalCapInputWaiters;
             t.SetAckWaitEnabled(true);
             t.SetAckTimeoutUs(50'000U);
-            const uint64_t us = t.tscTicksPerUs_.load();
+            const uint64_t us = t.UsToTsc(1U);
             BenchReader b{};
             b.in = slot.inputView;
             b.signal = slot.signalView;
@@ -554,7 +554,7 @@ bool NativeHidTransport::RunRingBenchmark() noexcept {
                     (void)t.SubmitRawPacket(HidDeviceRole::Mouse, nullptr, 0, nullptr, p, 8);
                 }
                 (offer ? offered : plain).push_back(static_cast<double>(__rdtsc() - t0) * 1'000.0 /
-                    static_cast<double>(t.tscTicksPerUs_.load()) / 20'000.0);
+                    static_cast<double>(t.UsToTsc(1U)) / 20'000.0);
             }
         }
         std::printf("  Without a ring driver: %.1f ns per frame, %.1f with the ring offered\n", Median(plain), Median(offered));
