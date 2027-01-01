@@ -3,6 +3,7 @@
 // Split from pixel_trigger_engine.cpp: the real-time loop and its action helpers.
 
 #include "pixel_trigger_internal.hpp"
+#include "core/timing_engine.hpp"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -31,8 +32,7 @@ void ReleaseHeldKeySlot(mask::core::EngineSharedState& sharedState, TriggerRunti
     }
     if (rt.heldVk != 0U) {
         mask::core::AuxOutputCommand cmd{};
-        unsigned int aux = 0;
-        cmd.timestampTsc = __rdtscp(&aux);
+        cmd.timestampTsc = mask::timing::TimingEngine::ReadTsc();
         cmd.kind         = static_cast<uint8_t>(mask::core::AuxActionKind::KeyUp);
         cmd.vk           = rt.heldVk;
         PushAuxCommandToShared(sharedState, cmd);
@@ -59,8 +59,7 @@ void ReleaseAllHeldKeySlots(
     TriggerRuntime& rt
 ) noexcept {
     mask::core::AuxOutputCommand cmd{};
-    unsigned int aux = 0;
-    cmd.timestampTsc = __rdtscp(&aux);
+    cmd.timestampTsc = mask::timing::TimingEngine::ReadTsc();
 
     const auto kind = static_cast<mask::core::ColorTriggerActionKind>(cfg.actionKind);
     switch (kind) {
@@ -230,6 +229,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
     // Only touch the active prefix. Each entry is initialized below.
     std::array<CompiledRoiDispatchInfo, mask::runtime::kMaxScreenRoiSensors> roiDispatch{};
 
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
     DWORD mmcssTask     = 0U;
     HANDLE mmcssHandle  = nullptr;
     bool threadElevated = false;

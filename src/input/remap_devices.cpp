@@ -3,6 +3,7 @@
 // Split from remap_engine.cpp; the per-event hook matching lives in remap_dispatch.cpp.
 
 #include "remap_internal.hpp"
+#include "core/timing_engine.hpp"
 
 namespace mask::remap {
 
@@ -600,8 +601,7 @@ void RemapEngine::ResetStateAndSuppression() noexcept {
     ReleaseSRWLockExclusive(&holdLock_);
 
     if (releaseCount > 0U && sharedState_.engineRunning.load(std::memory_order_acquire)) {
-        unsigned int aux      = 0;
-        const uint64_t nowTsc = __rdtscp(&aux);
+        const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
         bool pushed           = false;
         for (size_t i = 0; i < releaseCount; ++i) {
             mask::core::AuxOutputCommand cmd{};
@@ -917,6 +917,7 @@ void RemapEngine::SyncInstalledHooks(HHOOK& kbHook, HHOOK& mouseHook) noexcept {
 
 void RemapEngine::HookThreadLoop() noexcept {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
 
     MSG msg{};
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
@@ -1065,8 +1066,7 @@ void RemapEngine::HandleRawInputMessage(HRAWINPUT hRawInput) noexcept {
         return;
     }
 
-    unsigned int aux      = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
 
     AcquireSRWLockExclusive(&corrLock_);
     if (devKind == 1U && raw.header.dwType == RIM_TYPEKEYBOARD) {

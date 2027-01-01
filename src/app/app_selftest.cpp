@@ -440,8 +440,8 @@ bool RunTriggerBenchmarks() {
     te.ComputeJitterPercentiles(p50, p99, maxNs);
 
     char buf[128]{};
-    snprintf(buf, sizeof(buf), "freq=%.2fGHz p50=%.2fus p99=%.2fus max=%.2fus",
-             static_cast<double>(freq) / 1e9,
+    snprintf(buf, sizeof(buf), "freq=%.2fGHz%s p50=%.2fus p99=%.2fus max=%.2fus",
+             static_cast<double>(freq) / 1e9, te.HasInvariantTsc() ? "" : " (varies)",
              static_cast<double>(p50) / 1e3,
              static_cast<double>(p99) / 1e3,
              static_cast<double>(maxNs) / 1e3);

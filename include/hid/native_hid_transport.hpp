@@ -388,7 +388,6 @@ public:
         SetAckWaitEnabled(enabled);
     }
 
-    void SetTscFrequencyHz(uint64_t hz) noexcept;
     void SetAckTimeoutUs(uint32_t us) noexcept;
     [[nodiscard]] bool WaitAckPending(HidDeviceRole role) const noexcept;
 
@@ -566,7 +565,8 @@ private:
     bool ReadProvisionerJsonLine(wchar_t* outStatus, size_t outStatusChars, uint32_t timeoutMs) noexcept;
     bool ApplyProvisionedJson(const char* jsonUtf8) noexcept;
 
-    void CalibrateTscFallback() noexcept;
+    // Good for spans up to an hour; the fraction matters because whole ticks were off by up to 170 ppm.
+    [[nodiscard]] uint64_t UsToTsc(uint64_t us) const noexcept { return (us * tscPerUsQ20_) >> 20; }
 
     void OpenSlotCountersLocked(SlotChannel& slot, size_t roleIdx) noexcept;
     [[nodiscard]] static EdgeSet DiffEdges(
@@ -629,14 +629,13 @@ private:
     std::atomic<bool>     keysViaWindows_{false};  // a key action sent through Windows by its own choice
     WindowsInput          windowsInput_{};
     std::atomic<bool>     ackWaitEnabled_{false};
-    std::atomic<uint64_t> tscTicksPerUs_{3000ULL};
+    uint64_t              tscPerUsQ20_{3000ULL << 20};   // CPU clock ticks per microsecond, times 2^20; set once, at construction
     std::atomic<uint32_t> ackTimeoutUs_{8000U};
     uint64_t              silentAfterUs_{250'000ULL};     // no report from Windows this long = not reporting (shorter in tests)
     uint64_t              edgeLostAfterUs_{1'000'000ULL}; // unreported this long = lost (shorter in tests)
     uint64_t              ringStaleUs_{2'000'000ULL};     // frames the driver leaves lying this long are dropped (shorter in tests)
     std::atomic<uint32_t> releasePending_{0}; // stop/panic wants a slot: waiters give way
     bool                  legacyOverwrite_{false}; // tests only: the old "time out, then overwrite"
-    std::atomic<bool>     tscFreqExplicitlySet_{false};
     mutable std::atomic<bool> driverInstalledCached_{false};
 
     std::atomic<int32_t>  profileCount_{0};

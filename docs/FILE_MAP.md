@@ -130,7 +130,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `hid_ring_writer.hpp` -- Mask's writer for that queue and what it remembers about each frame on its way.
 
 ### `src/hid/`
-- `native_hid_transport.cpp` -- Lifecycle: singleton, TSC calibration, spin locks, elevation/driver checks, shared-memory slot attach, cold-path provisioner handshake, and teardown.
+- `native_hid_transport.cpp` -- Lifecycle: singleton, spin locks, elevation/driver checks, shared-memory slot attach, cold-path provisioner handshake, and teardown.
 - `native_hid_internal.hpp` -- Private lock guards and delivery-tag helpers shared across `native_hid_*.cpp`.
 - `native_hid_delivery.cpp` -- When the next frame may be written: driver ACK, Windows confirmation, pacing, edge counting, `QueryDeliveryStats`.
 - `windows_input.cpp` -- `WindowsInput` implementation, scan-code table and self-test.

@@ -38,8 +38,16 @@ public:
     }
 
     /**
-     * @brief Calibrates the hardware TSC frequency against QueryPerformanceCounter over a 50ms window.
-     * Computes 128-bit Q32.32 fixed-point multipliers for zero-overhead integer conversions.
+     * @brief The TSC frequency, measured against QueryPerformanceCounter over 5 ms by the first caller and then
+     * shared, so every part of the engine converts time the same way. The first call spins: never make it
+     * from a real-time thread (constructing any TimingEngine does it).
+     */
+    [[nodiscard]] static uint64_t SharedTscFrequencyHz() noexcept;
+    /// False only on very old CPUs, whose TSC changes speed with the core; timing is then approximate.
+    [[nodiscard]] static bool HasInvariantTsc() noexcept;
+
+    /**
+     * @brief Computes the Q32.32 multipliers for integer conversions from the shared frequency.
      */
     void CalibrateTscFrequency() noexcept;
 
@@ -61,6 +69,12 @@ public:
      */
     [[nodiscard]] static HANDLE BoostThreadToProAudio() noexcept;
     static void RevertThreadProAudio(HANDLE mmcssHandle) noexcept;
+
+    /**
+     * @brief Opts the calling thread out of Windows' power saving (EcoQoS), which may otherwise slow the threads
+     * of an app whose window is minimized or covered, as Mask's is during a game. Costs nothing while idle.
+     */
+    static void KeepCurrentThreadFullSpeed() noexcept;
 
     bool BoostCurrentThreadRealtimePriority() noexcept;
     void RevertThreadRealtimePriority() noexcept;
@@ -144,6 +158,14 @@ private:
         return (high << 32) | (low >> 32);
     }
 
+    // Eases off the core between looks at the clock, except in the last stretch, where a pause (about 20 ns)
+    // would be most of the error.
+    __forceinline void RelaxUntil(uint64_t targetTsc, uint64_t nowTsc) const noexcept {
+        if (targetTsc - nowTsc > finalStretchTsc_) {
+            _mm_pause();
+        }
+    }
+
     [[nodiscard]] static uint64_t ComputeFixedQ32Ratio(uint64_t numerator, uint64_t denominator, uint64_t fallback) noexcept;
     void UpdateSpinLead(uint64_t lateTsc) noexcept;
 
@@ -154,6 +176,8 @@ private:
     uint64_t minSpinLeadTsc_{450'000ULL};
     uint64_t maxSpinLeadTsc_{6'000'000ULL};
     uint64_t leadMarginTsc_{300'000ULL};
+    uint64_t finalStretchTsc_{600ULL};
+    uint64_t quietStretchTsc_{9'000ULL};
     uint64_t minSleepTsc_{300'000ULL};
     uint64_t lateEmaTsc_{1'200'000ULL};
     HANDLE   mmcssHandle_{nullptr};

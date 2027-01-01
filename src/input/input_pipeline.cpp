@@ -3,6 +3,7 @@
 // The output side (InputDispatcher) lives in input_dispatcher.cpp.
 
 #include "input_pipeline_internal.hpp"
+#include "core/timing_engine.hpp"
 
 #include "core/handoff_test_hook.hpp"
 
@@ -341,8 +342,7 @@ void OnPhysicalInputForInspector(
     const uint8_t boundedSlot = static_cast<uint8_t>(deviceSlot & 0x0FU);
     uint64_t ts = nowTsc;
     if (ts == 0ULL) {
-        unsigned int aux = 0;
-        ts = __rdtscp(&aux);
+        ts = mask::timing::TimingEngine::ReadTsc();
     }
 
     mask::core::InspectorEvent ev{};
@@ -601,8 +601,7 @@ void ProcessGameInputReading(IGameInputReading* reading) noexcept {
         devSlotIdx = static_cast<uint8_t>(slot - GameInputGlobalContext::deviceStates.data());
         const uint64_t readingTs = reading->GetTimestamp();
 
-        unsigned int aux = 0;
-        nowTsc = __rdtscp(&aux);
+        nowTsc = mask::timing::TimingEngine::ReadTsc();
         if (!slot->hasMetadata) {
             PopulatePhysicalDeviceMetadata(
                 *slot,
@@ -1097,6 +1096,7 @@ LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 DWORD WINAPI RawInputListenerThread(LPVOID) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask raw input");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    mask::timing::TimingEngine::KeepCurrentThreadFullSpeed();
 
     MSG msg{};
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // create this thread's message queue
@@ -1168,8 +1168,7 @@ void ProcessRawInputData(const RAWINPUT& raw) noexcept {
         return;
     }
 
-    unsigned int aux = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
 
     if (raw.header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD& kb = raw.data.keyboard;

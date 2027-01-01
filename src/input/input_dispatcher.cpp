@@ -2,6 +2,7 @@
 // native HID output queue, with virtual-echo tokens and inspector events.
 // Split from input_pipeline.cpp (input sources stay there).
 
+#include "core/timing_engine.hpp"
 #include "input_pipeline_internal.hpp"
 
 #include <algorithm>
@@ -38,8 +39,7 @@ void InputDispatcher::StampVirtualEchoToken(
     if (normVk == 0U || normVk >= 256U) {
         return;
     }
-    unsigned int aux = 0;
-    const uint64_t nowTsc = __rdtscp(&aux);
+    const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
     if (isDown) {
         state.virtualEchoDownTsc[normVk].store(nowTsc, std::memory_order_release);
         state.virtualEchoDownCount[normVk].fetch_add(1U, std::memory_order_acq_rel);
@@ -68,7 +68,6 @@ bool InputDispatcher::EnqueueMouseItem(
     int32_t ruleIndex,
     uint8_t deviceSlot
 ) noexcept {
-    unsigned int aux = 0;
     const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
     const mask::core::OutputBatchItem item = mask::core::OutputBatchItem::MakeMouse(
         buttons,
@@ -76,7 +75,7 @@ bool InputDispatcher::EnqueueMouseItem(
         dy,
         wheel,
         pan,
-        __rdtscp(&aux),
+        mask::timing::TimingEngine::ReadTsc(),
         benchToken,
         ruleIndex,
         deviceSlot,
@@ -92,7 +91,6 @@ bool InputDispatcher::EnqueueKeyboardItem(
     int32_t ruleIndex,
     uint8_t deviceSlot
 ) noexcept {
-    unsigned int aux = 0;
     const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
     const uint8_t clamped = (keys != nullptr && keyCount > 0)
         ? static_cast<uint8_t>((std::min<int32_t>)(keyCount, 6))
@@ -101,7 +99,7 @@ bool InputDispatcher::EnqueueKeyboardItem(
         mods,
         keys,
         clamped,
-        __rdtscp(&aux),
+        mask::timing::TimingEngine::ReadTsc(),
         benchToken,
         ruleIndex,
         deviceSlot,
@@ -121,7 +119,6 @@ bool InputDispatcher::EnqueueGamepadItem(
     int32_t ruleIndex,
     uint8_t deviceSlot
 ) noexcept {
-    unsigned int aux = 0;
     const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire);
     const mask::core::OutputBatchItem item = mask::core::OutputBatchItem::MakeGamepad(
         buttons,
@@ -131,7 +128,7 @@ bool InputDispatcher::EnqueueGamepadItem(
         ly,
         rx,
         ry,
-        __rdtscp(&aux),
+        mask::timing::TimingEngine::ReadTsc(),
         benchToken,
         ruleIndex,
         deviceSlot,
@@ -144,8 +141,7 @@ bool InputDispatcher::DispatchOutputBatchItem(const mask::core::OutputBatchItem&
     const bool isSim = sharedState_.simulateOnly.load(std::memory_order_acquire) || item.IsSimulated();
     item.SetSimulated(isSim);
     if (item.enqueueTsc == 0ULL) {
-        unsigned int aux = 0;
-        item.enqueueTsc = __rdtscp(&aux);
+        item.enqueueTsc = mask::timing::TimingEngine::ReadTsc();
     }
 
     bool ok = false;
@@ -408,8 +404,7 @@ bool InputDispatcher::DispatchGamepadState(
 }
 
 void InputDispatcher::StampSyntheticWrite() noexcept {
-    unsigned int aux = 0;
-    sharedState_.lastSyntheticHardwareWriteTsc.store(__rdtscp(&aux), std::memory_order_release);
+    sharedState_.lastSyntheticHardwareWriteTsc.store(mask::timing::TimingEngine::ReadTsc(), std::memory_order_release);
 }
 
 void InputDispatcher::PushOutputInspectorEvent(const mask::core::OutputBatchItem& item) const noexcept {
