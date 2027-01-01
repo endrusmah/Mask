@@ -38,6 +38,7 @@ struct RigConfig {
     bool     confirm{true};
     bool     oldPolicy{false};
     bool     gate{false};           // the driver sleeps until signalled, as the real one; otherwise it polls
+    bool     signalAck{false};      // signal ackEvent after deliveredSeq, as HIDMaestro 2.1.0 does by default
     bool     typematic{false};      // Windows repeats the last key pressed after 250 ms, then every 33 ms
     uint32_t driverUs{2};           // per frame
     uint32_t readerUs{2};           // per queue entry
@@ -290,6 +291,7 @@ private:
             if (cfg_.ack) {
                 auto& ack = *const_cast<HIDMaestroSharedAck*>(slot_->ackView);
                 std::atomic_ref<uint32_t>(ack.deliveredSeq).store(seq, std::memory_order_release);
+                if (cfg_.signalAck && slot_->ackEvent != nullptr) (void)SetEvent(slot_->ackEvent);
             }
             look = !gate_;
         }
@@ -618,11 +620,17 @@ namespace {
 // back and with pauses around the time it needs to fall asleep, where a wakeup would be missed.
 [[nodiscard]] bool SleepingDriver(bool keyboard) {
     uint64_t handedOver = 0;
-    for (const uint32_t driverUs : {0U, 3U, 20U}) {
+    // The first three loop straight back to the wait after writing deliveredSeq (tightest wakeup race).
+    // The fourth also signals ackEvent as HIDMaestro 2.1.0 does by default, giving the awake handoff window.
+    constexpr struct { uint32_t driverUs; bool signalAck; } kCases[]{
+        {0U, false}, {3U, false}, {20U, false}, {3U, true}
+    };
+    for (const auto& tc : kCases) {
         RigConfig cfg{};
         cfg.keyboard = keyboard;
         cfg.gate = true;
-        cfg.driverUs = driverUs;
+        cfg.signalAck = tc.signalAck;
+        cfg.driverUs = tc.driverUs;
         RegistrationRig rig(cfg);
         if (!rig.Start()) return Fail("sleeping driver: start", keyboard);
         constexpr uint32_t kTaps = 3'000U;
@@ -633,7 +641,8 @@ namespace {
         }
         ok = ok && rig.Drain(4000U);
         if (!ok || !rig.ReceivedExactly(kTaps) || rig.LostDelta() != 0U) {
-            std::printf("    driver %u us: received %zu of %u, lost %llu\n", driverUs, rig.Received().size(), 2U * kTaps,
+            std::printf("    driver %u us (signalAck %d): received %zu of %u, lost %llu\n", tc.driverUs,
+                tc.signalAck ? 1 : 0, rig.Received().size(), 2U * kTaps,
                 static_cast<unsigned long long>(rig.LostDelta()));
             return Fail("a sleeping driver missed a frame", keyboard);
         }
