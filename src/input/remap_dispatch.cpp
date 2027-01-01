@@ -331,10 +331,11 @@ bool RemapEngine::EvaluateCompiledRuleConditions(
             break;
 
         case mask::rules::ConditionKind::ScreenRoi:
-            if (evaluateDynamic && snapshotHolder_ != nullptr &&
+            if (const auto* const holder = snapshotHolder_.load(std::memory_order_acquire);
+                evaluateDynamic && holder != nullptr &&
                 cond.screenRoiIndex != mask::runtime::kInvalidIndex) {
                 evaluated = true;
-                matched   = snapshotHolder_->IsScreenRoiMatched(snap.generation, cond.screenRoiIndex);
+                matched   = holder->IsScreenRoiMatched(snap.generation, cond.screenRoiIndex);
             }
             break;
 
@@ -380,13 +381,6 @@ bool RemapEngine::MatchesCompiledDevice(
     if (devStr.empty() || EqualsIgnoreCaseAscii(devStr, "any")) {
         return true;
     }
-    if (corr.hasRawId && EqualsIgnoreCaseAscii(devStr, corr.rawIdHex)) {
-        return true;
-    }
-    if (corr.hasGiId && EqualsIgnoreCaseAscii(devStr, corr.giIdHex)) {
-        return true;
-    }
-
     if (devStr.size() == 64U) {
         char tmpHex[65]{};
         std::memcpy(tmpHex, devStr.data(), 64U);
@@ -476,29 +470,31 @@ const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
     uint8_t bestPriority  = 0U;
     bool    bestExecutes  = false;
 
-    for (const auto& r : snap.rules) {
+    // A rule for the exact key beats one for either-side Shift, Ctrl or Alt whatever the order, so the two
+    // lists can be looked at one after the other.
+    const auto consider = [&](const mask::runtime::CompiledRule& r) noexcept {
         if (!r.enabled) {
-            continue;
+            return;
         }
         if ((r.layerGateMask & activeLayerMask) == 0U) {
-            continue;
+            return;
         }
         if (r.triggerType != mask::rules::TriggerType::Key &&
             r.triggerType != mask::rules::TriggerType::MouseButton) {
-            continue;
+            return;
         }
         const bool isMouseTrig = IsMouseButtonVk(r.triggerVk) ||
                                  (r.triggerType == mask::rules::TriggerType::MouseButton);
         if (deviceKind == 1U && isMouseTrig) {
-            continue;
+            return;
         }
         if (deviceKind == 2U && !isMouseTrig) {
-            continue;
+            return;
         }
 
         const bool exactVk = (r.triggerVk == boundedVk);
         if (!exactVk && (fallbackVk == 0U || r.triggerVk != fallbackVk)) {
-            continue;
+            return;
         }
 
         bool executesAction = r.isPureKeyRemap || r.isPureBlockKey;
@@ -513,14 +509,14 @@ const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
             }
         }
         if (!executesAction && !r.suppressTrigger) {
-            continue;
+            return;
         }
 
         if (!EvaluateCompiledRuleConditions(snap, r, activeLayerMask, unlocked, true)) {
-            continue;
+            return;
         }
         if (!MatchesCompiledDevice(snap, r, corr)) {
-            continue;
+            return;
         }
 
         const uint8_t rank    = r.EffectiveLayerRank(activeLayerMask);
@@ -541,6 +537,10 @@ const mask::runtime::CompiledRule* RemapEngine::FindMatchingCompiledRule(
             bestPriority  = prio;
             bestExecutes  = executesAction;
         }
+    };
+    for (const uint32_t idx : snap.RulesForKey(boundedVk)) consider(snap.rules[idx]);
+    if (fallbackVk != 0U) {
+        for (const uint32_t idx : snap.RulesForKey(fallbackVk)) consider(snap.rules[idx]);
     }
 
     outRemapExecutesAction = bestExecutes;
@@ -717,7 +717,7 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
     const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
     if (wParam == WM_MOUSEMOVE) {
         RemapEngine* self = activeInstance_.load(std::memory_order_acquire);
-        if (self == nullptr) {
+        if (self == nullptr || self->MouseMovesAreUntouched()) {
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         }
         if ((ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0U) {
@@ -750,7 +750,12 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
         }
         ReleaseSRWLockExclusive(&self->mouseCurveLock_);
 
-        if (hasDelta && self->ProcessHookMouseMoveDelta(dx, dy, ms->flags, nowTsc)) {
+        bool curved = false;
+        if (hasDelta) {
+            const mask::input::EngineBorrow borrow;
+            curved = self->ProcessHookMouseMoveDelta(dx, dy, ms->flags, nowTsc);
+        }
+        if (curved) {
             if (mask::hid::NativeHidTransport::Instance().CanReachApps()) {
                 return 1;
             }
@@ -788,10 +793,12 @@ LRESULT CALLBACK RemapEngine::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
     const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
-    if (self->ProcessHookMouseButtonEvent(vk, isDown, ms->flags, nowTsc)) {
-        return 1;
+    bool swallow = false;
+    {
+        const mask::input::EngineBorrow borrow;
+        swallow = self->ProcessHookMouseButtonEvent(vk, isDown, ms->flags, nowTsc);
     }
-    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    return swallow ? 1 : CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
 
@@ -845,10 +852,11 @@ bool RemapEngine::ProcessHookKeyEvent(
     const uint32_t activeLayerMask = GetActiveLayerMask();
     const uint8_t  highestLayer    = GetHighestActiveLayer();
     const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const CorrelatedDevice corr    = GetCorrelatedDevice(1U, vk, nowTsc, winTsc);
+    const auto     snap            = GetSnapshotCopy();
+    const CorrelatedDevice corr    = GetCorrelatedDevice(1U, vk, nowTsc, winTsc, !snap || snap->namesDevices);
     const uint8_t* devBytes        = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
 
-    if (const auto snap = GetSnapshotCopy()) {
+    if (snap) {
         bool remapExecutesAction = false;
         const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
             *snap, vk, 1U, activeLayerMask, unlocked, corr, remapExecutesAction);
@@ -927,10 +935,11 @@ bool RemapEngine::ProcessHookMouseButtonEvent(
     const uint32_t activeLayerMask = GetActiveLayerMask();
     const uint8_t  highestLayer    = GetHighestActiveLayer();
     const bool     unlocked        = sharedState_.remapUnlocked.load(std::memory_order_acquire);
-    const CorrelatedDevice corr    = GetCorrelatedDevice(2U, vk, nowTsc, winTsc);
+    const auto     snap            = GetSnapshotCopy();
+    const CorrelatedDevice corr    = GetCorrelatedDevice(2U, vk, nowTsc, winTsc, !snap || snap->namesDevices);
     const uint8_t* devBytes        = corr.hasRawId ? corr.rawIdBytes : (corr.hasGiId ? corr.giIdBytes : nullptr);
 
-    if (const auto snap = GetSnapshotCopy()) {
+    if (snap) {
         bool remapExecutesAction = false;
         const mask::runtime::CompiledRule* compWinner = FindMatchingCompiledRule(
             *snap, vk, 2U, activeLayerMask, unlocked, corr, remapExecutesAction);
@@ -1005,7 +1014,8 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
     uint8_t deviceKind,
     uint16_t vk,
     uint64_t nowTsc,
-    uint64_t windowTsc
+    uint64_t windowTsc,
+    bool wantVidPid // only a rule for one device needs it, and it can take a walk through every device
 ) const noexcept {
     CorrelatedDevice out{};
     auto isFresh = [nowTsc, windowTsc](uint64_t ts) noexcept -> bool {
@@ -1034,7 +1044,7 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
             std::memcpy(out.giIdBytes, mostRecentGiKb_.deviceIdBytes, 32U);
         }
     } else if (deviceKind == 2U) {
-        if (mostRecentMouseRaw_.valid && isFresh(mostRecentMouseRaw_.timestampTsc)) {
+        if (mostRecentMouseRaw_.valid && isFresh(mostRecentMouseTsc_.load(std::memory_order_acquire))) {
             out.hasRawId  = true;
             out.vendorId  = mostRecentMouseRaw_.vendorId;
             out.productId = mostRecentMouseRaw_.productId;
@@ -1047,14 +1057,8 @@ RemapEngine::CorrelatedDevice RemapEngine::GetCorrelatedDevice(
     }
     ReleaseSRWLockShared(&corrLock_);
 
-    if (out.hasGiId && out.vendorId == 0U && out.productId == 0U) {
+    if (wantVidPid && out.hasGiId && out.vendorId == 0U && out.productId == 0U) {
         ResolveAliasVidPidFromGi(out.giIdBytes, out.vendorId, out.productId);
-    }
-    if (out.hasRawId) {
-        mask::input::FormatDeviceIdHex(out.rawIdBytes, out.rawIdHex);
-    }
-    if (out.hasGiId) {
-        mask::input::FormatDeviceIdHex(out.giIdBytes, out.giIdHex);
     }
     return out;
 }

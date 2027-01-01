@@ -790,6 +790,11 @@ bool ParallelRuleScheduler::RunParallelSchedulerSelfTest() noexcept {
         }
     }
 
+    // ---- 8. The rule lookup tables, against the plain scan they replaced --------------
+    if (const char* const what = sched->RunRuleLookupSelfTest()) {
+        return fail(what);
+    }
+
     sched->Shutdown();
     hub->Shutdown();
     transport.Shutdown(false);

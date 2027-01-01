@@ -144,12 +144,14 @@ void ParallelRuleScheduler::EvaluateDynamicAndTimers(uint64_t currentTsc) noexce
         return;
     }
 
-    char fgExeBuf[64]{};
-    sharedState_.ReadForegroundExeLower(fgExeBuf);
+    char fgExeBuf[64];
+    fgExeBuf[0] = '\0';
+    if (activeSnap_->readsForegroundApp) sharedState_.ReadForegroundExeLower(fgExeBuf);
     const std::string_view fgExeLower(fgExeBuf);
 
-    ExpirePendingChordKeys(currentTsc, fgExeLower);
-    ExpireTapDanceStates(currentTsc, fgExeLower);
+    // These hold state only for the snapshot they came from: a new snapshot clears them all.
+    if (!activeSnap_->chords.empty()) ExpirePendingChordKeys(currentTsc, fgExeLower);
+    if (activeSnap_->hasTapDance) ExpireTapDanceStates(currentTsc, fgExeLower);
     SyncCompiledSocdStates();
     EvaluateCompositeAndAlwaysActive(currentTsc, fgExeLower);
 }
@@ -203,17 +205,15 @@ uint64_t ParallelRuleScheduler::GetNextCoordinatorDeadlineTsc() const noexcept {
         ((holdArmedBits_[0] | holdArmedBits_[1] | holdArmedBits_[2] | holdArmedBits_[3]) != 0ULL);
     const uint64_t nowTsc = mask::timing::TimingEngine::ReadTsc();
     if (activeSnap_ != nullptr) {
-        const size_t limit = (std::min)(activeSnap_->rules.size(), kMaxCompiledTrackedRules);
-        for (size_t i = 0U; i < limit; ++i) {
+        // Only these can be armed: a hold is armed for its live condition, which puts it on this list.
+        for (const uint32_t i : activeSnap_->polledRules) {
+            if (i >= kMaxCompiledTrackedRules) break;
             const auto& r = activeSnap_->rules[i];
-            if (!r.enabled) {
-                continue;
-            }
             const size_t w     = i >> 6U;
             const uint64_t bit = 1ULL << (i & 63U);
             const bool isAlwaysActive = (r.triggerMode == mask::rules::TriggerMode::AlwaysActive);
             const bool holdArmed      = (holdArmedBits_[w] & bit) != 0ULL;
-            const bool toggleArmed    = (ruleToggleBits_[w] & bit) != 0ULL && RuleHasDynamicConditions(*activeSnap_, r);
+            const bool toggleArmed    = (ruleToggleBits_[w] & bit) != 0ULL && r.hasLiveCondition;
             if (isAlwaysActive || toggleArmed) {
                 needsDynamicPoll = true;
             }
@@ -255,8 +255,9 @@ void ParallelRuleScheduler::HandleCompiledInputEvent(const mask::core::InputTrig
         ? ev.timestampTsc
         : currentTsc;
 
-    char fgExeBuf[64]{};
-    sharedState_.ReadForegroundExeLower(fgExeBuf);
+    char fgExeBuf[64];
+    fgExeBuf[0] = '\0';
+    if (activeSnap_->readsForegroundApp) sharedState_.ReadForegroundExeLower(fgExeBuf);
     const std::string_view fgExeLower(fgExeBuf);
 
     const uint32_t preEventOneShot = oneShotLayerMask_;
@@ -583,7 +584,9 @@ void ParallelRuleScheduler::ProcessKeyAfterChordCheck(
     bool fromChordFallback,
     std::string_view fgExeLower
 ) noexcept {
-    NotifyTapHoldOtherKey(vk, isDown, eventTsc, currentTsc, fgExeLower);
+    if (activeSnap_ != nullptr && activeSnap_->hasTapDance) {
+        NotifyTapHoldOtherKey(vk, isDown, eventTsc, currentTsc, fgExeLower);
+    }
 
     if (HasTapDanceOrTapHoldForVk(vk)) {
         ProcessTapDanceTransition(vk, isDown, eventTsc, currentTsc, fgExeLower);
@@ -593,7 +596,8 @@ void ParallelRuleScheduler::ProcessKeyAfterChordCheck(
 }
 
 bool ParallelRuleScheduler::HasTapDanceOrTapHoldForVk(uint16_t vk) const noexcept {
-    if (activeSnap_ == nullptr || vk == 0U) {
+    if (activeSnap_ == nullptr || vk == 0U ||
+        ((activeSnap_->tapDanceVkMask[(vk & 0xFFU) >> 6U] >> (vk & 63U)) & 1ULL) == 0ULL) {
         return false;
     }
     const uint32_t layerMask = layerStackMask_.load(std::memory_order_acquire);
@@ -673,7 +677,8 @@ void ParallelRuleScheduler::ProcessTapDanceTransition(
         const CompiledRule* best = nullptr;
         uint8_t bestRank = 0U;
         uint8_t bestPrio = 0U;
-        for (const auto& r : activeSnap_->rules) {
+        for (const uint32_t ruleIdx : activeSnap_->RulesForKey(vk)) {
+            const auto& r = activeSnap_->rules[ruleIdx];
             if (!r.enabled || r.triggerVk != vk || r.triggerMode != mode) {
                 continue;
             }
@@ -899,7 +904,8 @@ void ParallelRuleScheduler::ResolveTapCountDispatch(
         const CompiledRule* best = nullptr;
         uint8_t bestRank = 0U;
         uint8_t bestPrio = 0U;
-        for (const auto& r : activeSnap_->rules) {
+        for (const uint32_t ruleIdx : activeSnap_->RulesForKey(vk)) {
+            const auto& r = activeSnap_->rules[ruleIdx];
             if (!r.enabled || r.triggerVk != vk || r.triggerMode != mode) {
                 continue;
             }

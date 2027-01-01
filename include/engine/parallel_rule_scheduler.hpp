@@ -114,6 +114,7 @@ public:
 
 private:
     friend struct mask::core::HandoffProbe;
+    [[nodiscard]] const char* RunRuleLookupSelfTest(); // what failed, or null
 
     static constexpr uint64_t kNoDeadline               = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
     static constexpr size_t   kMaxAuxTimedReleases      = 16U;
@@ -306,10 +307,6 @@ private:
         const CompiledRule& rule,
         std::string_view fgExeLower
     ) const noexcept;
-    [[nodiscard]] static bool RuleHasDynamicConditions(
-        const CompiledRuleSnapshot& snap,
-        const CompiledRule& rule
-    ) noexcept;
 
     [[nodiscard]] bool EvaluateCompiledCondition(
         const CompiledRuleSnapshot& snap,

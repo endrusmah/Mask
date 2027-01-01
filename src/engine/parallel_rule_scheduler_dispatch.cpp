@@ -17,12 +17,14 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
         return;
     }
     const uint32_t layerMask = layerStackMask_.load(std::memory_order_acquire);
+    const auto keyRules = activeSnap_->RulesForKey(vk);
 
     if (isDown) {
         bool anyRuleMatched = false;
 
         // Fire ALL distinct matching rules on this trigger VK in parallel!
-        for (const auto& rule : activeSnap_->rules) {
+        for (const uint32_t ruleIdx : keyRules) {
+            const auto& rule = activeSnap_->rules[ruleIdx];
             if (!rule.enabled || rule.triggerVk != vk) {
                 continue;
             }
@@ -38,8 +40,6 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
                 continue;
             }
 
-            const uint32_t ruleIdx = rule.ruleIndex;
-
             // On-release rules fire from the key-up branch below; the press only claims the key.
             if (rule.triggerMode == mask::rules::TriggerMode::Release) {
                 anyRuleMatched = true;
@@ -48,7 +48,7 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
 
             // Composite Hold + dynamic condition (ScreenRoi / AudioPeak / StateCheck)
             if (rule.triggerMode == mask::rules::TriggerMode::Hold &&
-                RuleHasDynamicConditions(*activeSnap_, rule)) {
+                rule.hasLiveCondition) {
                 anyRuleMatched = true;
                 if (ruleIdx < kMaxCompiledTrackedRules) {
                     holdArmedBits_[ruleIdx >> 6U] |= (1ULL << (ruleIdx & 63U));
@@ -68,7 +68,7 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
 
             // Composite Toggle + dynamic condition (ScreenRoi / AudioPeak / StateCheck)
             if (rule.triggerMode == mask::rules::TriggerMode::Toggle &&
-                RuleHasDynamicConditions(*activeSnap_, rule)) {
+                rule.hasLiveCondition) {
                 anyRuleMatched = true;
                 const size_t w = (ruleIdx < kMaxCompiledTrackedRules) ? (ruleIdx >> 6U) : 0U;
                 const uint64_t bit = (ruleIdx < kMaxCompiledTrackedRules) ? (1ULL << (ruleIdx & 63U)) : 0ULL;
@@ -131,9 +131,9 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
         }
     } else {
         // Clear Hold+ROI armed & composite active bits for rules on this VK
-        for (const auto& rule : activeSnap_->rules) {
+        for (const uint32_t ruleIdx : keyRules) {
+            const auto& rule = activeSnap_->rules[ruleIdx];
             if (rule.triggerVk == vk && rule.triggerMode == mask::rules::TriggerMode::Hold) {
-                const uint32_t ruleIdx = rule.ruleIndex;
                 if (ruleIdx < kMaxCompiledTrackedRules) {
                     const size_t w = ruleIdx >> 6U;
                     const uint64_t bit = 1ULL << (ruleIdx & 63U);
@@ -162,7 +162,8 @@ void ParallelRuleScheduler::ProcessStandardRuleTrigger(
         }
 
         // On-release rules (graph "On release" triggers) fire after release handling.
-        for (const auto& rule : activeSnap_->rules) {
+        for (const uint32_t ruleIdx : keyRules) {
+            const auto& rule = activeSnap_->rules[ruleIdx];
             if (!rule.enabled || rule.triggerVk != vk ||
                 rule.triggerMode != mask::rules::TriggerMode::Release) {
                 continue;
@@ -190,21 +191,13 @@ void ParallelRuleScheduler::EvaluateCompositeAndAlwaysActive(
         return;
     }
     const uint32_t layerMask = layerStackMask_.load(std::memory_order_acquire);
-    const size_t limit = (std::min)(activeSnap_->rules.size(), kMaxCompiledTrackedRules);
 
-    for (size_t i = 0U; i < limit; ++i) {
+    for (const uint32_t i : activeSnap_->polledRules) {
+        if (i >= kMaxCompiledTrackedRules) break; // in rule order, so the rest are past the limit too
         const auto& r = activeSnap_->rules[i];
-        if (!r.enabled) {
-            continue;
-        }
         const bool isAlwaysActive  = (r.triggerMode == mask::rules::TriggerMode::AlwaysActive);
-        const bool isHoldDynamic   = (r.triggerMode == mask::rules::TriggerMode::Hold) &&
-                                     RuleHasDynamicConditions(*activeSnap_, r);
-        const bool isToggleDynamic = (r.triggerMode == mask::rules::TriggerMode::Toggle) &&
-                                     RuleHasDynamicConditions(*activeSnap_, r);
-        if (!isAlwaysActive && !isHoldDynamic && !isToggleDynamic) {
-            continue;
-        }
+        const bool isHoldDynamic   = (r.triggerMode == mask::rules::TriggerMode::Hold) && r.hasLiveCondition;
+        const bool isToggleDynamic = (r.triggerMode == mask::rules::TriggerMode::Toggle) && r.hasLiveCondition;
 
         const size_t w     = i >> 6U;
         const uint64_t bit = 1ULL << (i & 63U);

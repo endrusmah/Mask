@@ -169,8 +169,6 @@ private:
         bool     hasGiId{false};
         uint8_t  rawIdBytes[32]{};
         uint8_t  giIdBytes[32]{};
-        char     rawIdHex[65]{};
-        char     giIdHex[65]{};
         uint16_t vendorId{0};
         uint16_t productId{0};
     };
@@ -212,6 +210,8 @@ private:
     [[nodiscard]] std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> GetSnapshotCopy() const noexcept;
     [[nodiscard]] static bool IsMouseCurveNonIdentity(const mask::runtime::LayerMouseCurve& curve) noexcept;
     void ResetMouseCurveTracking() noexcept;
+    void NoteSnapshotCurves() noexcept; // snapLock_ held
+    [[nodiscard]] bool MouseMovesAreUntouched() const noexcept;
     void StampVirtualMouseMoveEcho(uint64_t nowTsc) noexcept;
     [[nodiscard]] bool ConsumeVirtualMouseMoveEcho(uint64_t nowTsc) noexcept;
     void ApplyNicknamesLocked() noexcept;
@@ -262,6 +262,7 @@ private:
     void SyncInstalledHooks(HHOOK& kbHook, HHOOK& mouseHook) noexcept;
     void HookThreadLoop() noexcept;
     void HandleRawInputMessage(HRAWINPUT hRawInput) noexcept;
+    void HandleRawInput(const RAWINPUT& raw) noexcept;
 
     [[nodiscard]] bool ProcessHookKeyEvent(
         uint16_t rawVk,
@@ -289,7 +290,8 @@ private:
         uint8_t deviceKind,
         uint16_t vk,
         uint64_t nowTsc,
-        uint64_t windowTsc
+        uint64_t windowTsc,
+        bool wantVidPid
     ) const noexcept;
     [[nodiscard]] bool MatchesCorrelatedDevice(
         const mask::core::RemapRuleConfig& rule,
@@ -343,10 +345,11 @@ private:
     std::array<mask::core::RemapRuleConfig, mask::core::kMaxRemapRules> rules_{};
 
     mutable SRWLOCK snapLock_{};
-    mask::runtime::CompiledSnapshotHolder* snapshotHolder_{nullptr};
+    std::atomic<mask::runtime::CompiledSnapshotHolder*> snapshotHolder_{nullptr}; // written with snapLock_ held
     std::shared_ptr<const mask::runtime::CompiledRuleSnapshot> activeSnapshot_{};
     std::atomic<uint64_t> cachedSnapshotGen_{0ULL};
 
+    std::atomic<bool>     snapshotHasCurves_{false}; // some layer changes mouse movement
     mutable SRWLOCK mouseCurveLock_{};
     uint8_t               lastCurveLayer_{0xFFU};
     bool                  lastCurveEnabled_{false};
@@ -376,7 +379,9 @@ private:
 
     mutable SRWLOCK corrLock_{};
     RawTransitionRecord                  mostRecentKbRaw_{};
-    RawTransitionRecord                  mostRecentMouseRaw_{};
+    RawTransitionRecord                  mostRecentMouseRaw_{}; // its time is in mostRecentMouseTsc_
+    std::atomic<uint64_t>                mostRecentMouseTsc_{0ULL};
+    std::atomic<HANDLE>                  mostRecentMouseHandle_{nullptr}; // the device that record is about; null = look it up
     std::array<RawTransitionRecord, 256> perVkRaw_{};
     GiTransitionRecord                   mostRecentGiKb_{};
     GiTransitionRecord                   mostRecentGiMouse_{};

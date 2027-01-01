@@ -187,6 +187,7 @@ void PopulatePhysicalDeviceMetadata(
 ) noexcept;
 
 void ProcessGameInputReading(IGameInputReading* reading) noexcept;
+[[nodiscard]] bool RunReadingSelfTest() noexcept;
 
 /**
  * @brief Second physical input source that keeps working while Mask is not the foreground window:
