@@ -46,6 +46,12 @@ target_compile_definitions(MaskEngine PRIVATE
     _WIN32_WINNT=0x0A00
 )
 
+# Lets the handoff self-test delay threads at the points where they hand work over (core/handoff_test_hook.hpp).
+option(MASK_HANDOFF_HOOKS "Test build: delay threads at handoff points" OFF)
+if(MASK_HANDOFF_HOOKS)
+    target_compile_definitions(MaskEngine PRIVATE MASK_HANDOFF_HOOKS)
+endif()
+
 target_compile_options(MaskEngine PRIVATE
     /utf-8       # source and execution character sets are UTF-8, whatever the PC's code page
     /MP          # compile this target's sources in parallel

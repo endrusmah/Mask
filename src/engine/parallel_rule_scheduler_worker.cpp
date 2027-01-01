@@ -87,6 +87,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
             ReleaseMomentaryLayers(slot.momentaryLayerMask);
         }
 
+        mask::core::AtHandoff(mask::core::HandoffPoint::WorkerLeaving);
         slot.assignedRuleIndex.store(kInvalidIndex, std::memory_order_release);
         slot.assignedSourceRuleIndex.store(kInvalidIndex, std::memory_order_release);
         slot.assignedTriggerVk.store(0U, std::memory_order_release);
@@ -758,6 +759,7 @@ void ParallelRuleScheduler::ExecuteRuleOnWorker(
         !isCancelled() &&
         triggeredByHold &&
         (heldAnyKey || heldAnyGamepad || slot.momentaryLayerMask != 0U || slot.exclusiveMouseLockHeld)) {
+        mask::core::AtHandoff(mask::core::HandoffPoint::WorkerHolding);
         slot.holding.store(true, std::memory_order_seq_cst);
         while (!isCancelled()) {
             if (slot.wakeEvent != nullptr) {
@@ -883,6 +885,7 @@ void ParallelRuleScheduler::CancelWorkerSlot(size_t slotIdx, bool letGoHere) noe
     }
     auto& w = workers_[slotIdx];
     w.cancelGen.fetch_add(1U, std::memory_order_seq_cst);
+    mask::core::AtHandoff(mask::core::HandoffPoint::SlotCancelled);
     // A worker that only keeps something down has nothing more to add: let go from here, without waiting for
     // it to wake. It then finds nothing left to release.
     if (letGoHere && w.holding.load(std::memory_order_seq_cst) && outputHub_.HasSlack()) {

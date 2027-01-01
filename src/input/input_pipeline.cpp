@@ -4,6 +4,8 @@
 
 #include "input_pipeline_internal.hpp"
 
+#include "core/handoff_test_hook.hpp"
+
 #include <cfgmgr32.h>
 
 #include <algorithm>
@@ -125,6 +127,7 @@ void WakeEngine() noexcept {
     if (auto* state = GameInputGlobalContext::sharedState) {
         state->engineWakeSeq.fetch_add(1U, std::memory_order_seq_cst);
     }
+    mask::core::AtHandoff(mask::core::HandoffPoint::WakeCounted);
     if (t_borrowOpen) {
         t_wakePending = true;
         return;
@@ -141,6 +144,7 @@ EngineBorrow::~EngineBorrow() noexcept {
     t_wakePending = false;
     uint32_t expected = kEngineParked;
     if (g_engineOwner.compare_exchange_strong(expected, kEngineBorrowed, std::memory_order_acquire, std::memory_order_relaxed)) {
+        mask::core::AtHandoff(mask::core::HandoffPoint::BorrowTaken);
         if (g_borrowPass != nullptr) (void)g_borrowPass(g_borrowContext);
         g_engineOwner.store(kEngineParked, std::memory_order_release);
     }
@@ -153,7 +157,10 @@ void EngineBorrow::SetPass(Pass pass, void* context) noexcept {
     g_borrowContext = context;
 }
 
-void EngineBorrow::Park() noexcept { g_engineOwner.store(kEngineParked, std::memory_order_seq_cst); }
+void EngineBorrow::Park() noexcept {
+    g_engineOwner.store(kEngineParked, std::memory_order_seq_cst);
+    mask::core::AtHandoff(mask::core::HandoffPoint::EngineParked);
+}
 
 void EngineBorrow::Unpark() noexcept {
     for (unsigned spins = 0U;; ++spins) {

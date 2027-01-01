@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/core_contracts.hpp"
+#include "core/handoff_test_hook.hpp"
 #include "core/timing_engine.hpp"
 #include "engine/rule_compiler.hpp"
 #include "engine/macro_runtime.hpp"
@@ -107,6 +108,8 @@ public:
     [[nodiscard]] static bool RunParallelSchedulerSelfTest() noexcept;
 
 private:
+    friend struct mask::core::HandoffProbe;
+
     static constexpr uint64_t kNoDeadline               = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
     static constexpr size_t   kMaxAuxTimedReleases      = 16U;
     static constexpr size_t   kMaxAuxBatchPerPass       = 64U;

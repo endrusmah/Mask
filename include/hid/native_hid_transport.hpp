@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/core_contracts.hpp"
+#include "core/handoff_test_hook.hpp"
 #include "core/delivery_stats.hpp"
 #include "hid/edge_ledger.hpp"
 #include "hid/windows_input.hpp"
@@ -484,6 +485,7 @@ public:
     [[nodiscard]] static bool RunTransportSelfTest() noexcept;
 
 private:
+    friend struct mask::core::HandoffProbe;
     friend class RegistrationRig; // simulated driver + Windows input queue (registration_rig.cpp)
 
     struct alignas(64) SlotChannel {

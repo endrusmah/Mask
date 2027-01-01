@@ -1,5 +1,6 @@
 #include "app/app.hpp"
 
+#include "engine/handoff_probe.hpp"
 #include "engine/registration_rig.hpp"
 #include "persist/profile_json.hpp"
 #include "persist/profile_json_v3.hpp"
@@ -616,6 +617,11 @@ int App::RunSelfTest() noexcept {
 
     RunCheck("Canvas (Pan/Zoom, Ports, Ortho Wires, Hit Corridors)",
              []() noexcept { return mask::ui::RunCanvasSelfTest(); },
+             passed, total, logOut);
+
+    RunCheck("Handoff (Borrowed Engine Pass, First Press, Inline Send: Nothing Lost, Doubled, Stuck or Late)",
+             [this]() noexcept { const bool parts = mask::runtime::RunHandoffSelfTest();
+                 return RunHandoffSelfTest() && parts; },
              passed, total, logOut);
 
     std::printf("--------------------------------\n");

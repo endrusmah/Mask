@@ -523,8 +523,10 @@ void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexc
         if (lane.resyncPending) RetryResync(lane);
         const DWORD parkMs = lane.resyncPending ? 5U : INFINITE;
         ReleaseSpin(lane.draining);
+        mask::core::AtHandoff(mask::core::HandoffPoint::LaneReleased);
         lane.laneWaiting.store(true, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        mask::core::AtHandoff(mask::core::HandoffPoint::LaneParked);
 
         if (!lane.fifo.empty()) {
             lane.laneWaiting.store(false, std::memory_order_release);
@@ -542,6 +544,7 @@ void ParallelOutputHub::LaneThreadMain(DeviceLane& lane, HANDLE wakeEvent) noexc
         } else {
             Sleep(1U);
         }
+        mask::core::AtHandoff(mask::core::HandoffPoint::LaneWoke);
         lane.laneWaiting.store(false, std::memory_order_release);
         AcquireSpin(lane.draining);
     }

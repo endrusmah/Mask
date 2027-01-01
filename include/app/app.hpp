@@ -403,6 +403,7 @@ private:
     // ---- Self-test & Benchmark (`src/app/app_selftest.cpp`) -----------------------
     [[nodiscard]] int RunSelfTest() noexcept;
     [[nodiscard]] int RunBenchmark() noexcept;
+    [[nodiscard]] bool RunHandoffSelfTest() noexcept; // app_handoff_selftest.cpp
     [[nodiscard]] int RunLatencyBenchmark() noexcept;
     void RunSelfTestInUi(HWND hwnd) noexcept;
     void RunBenchmarkInUi(HWND hwnd) noexcept;

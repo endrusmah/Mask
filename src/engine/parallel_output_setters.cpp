@@ -28,8 +28,10 @@ void ParallelOutputHub::NotifyLaneLocked(DeviceLane& lane, HANDLE wakeEvent, uin
     if (!lane.laneWaiting.load(std::memory_order_acquire)) return;
     // The lane thread is parked. Sending from here saves waking it, which costs far more than the send.
     if (!lane.draining.test_and_set(std::memory_order_acquire)) {
+        mask::core::AtHandoff(mask::core::HandoffPoint::InlineTaken);
         while (TrySendInline(lane)) {}
         const bool done = lane.fifo.empty();
+        mask::core::AtHandoff(mask::core::HandoffPoint::InlineDone);
         ReleaseSpin(lane.draining);
         if (done) return;
     }

@@ -20,6 +20,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `app_engine_threads.cpp` -- Engine coordinator thread (`Pro Audio` MMCSS), `ParallelOutputHub`/`ParallelRuleScheduler` wiring, monitor bounds refresh, and startup pacing self-test.
 - `app_settings_io.cpp` -- Persistent settings synchronization, startup/elevation helpers, and data-folder/profile I/O orchestration.
 - `app_tray.cpp` -- System tray icon registration, context menu, balloon notifications, and show/hide-to-tray transitions.
+- `app_handoff_selftest.cpp` -- Real engine thread against input threads that borrow its pass: nothing waits for the idle timeout, sticks, or is lost.
 - `app_selftest.cpp` -- Offline `--self-test` suite runner and `--bench` CLI harness covering all subsystems, graph modules, inspector, and canvas.
 
 ---
@@ -31,6 +32,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `delivery_stats.hpp` -- `DeliveryStats` (sent / confirmed / lost / rejected per lane) and `RegistrationMode` (every click counts / frame-safe).
 - `graph_telemetry.hpp` -- Lock-free per-node execution telemetry counters and timestamps written by engine threads and read by the UI for flashes and wire pulses.
 - `timing_engine.hpp` -- High-precision TSC calibration, `Pro Audio` MMCSS boost, EcoQoS disable, hybrid wait-then-spin scheduler, and jitter statistics.
+- `handoff_test_hook.hpp` -- Named points where threads hand work over; a test build (`-DMASK_HANDOFF_HOOKS=ON`) can delay them, others compile them away.
 - `watchdog.hpp` -- Safety watchdog interface: heartbeat stall detection, panic chord (`L-Ctrl + R-Ctrl + Esc`) handling, SEH/console fail-safe recovery, and self-test.
 
 ### `src/core/`
@@ -48,6 +50,7 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `macro_recorder.hpp` -- Thread-safe live keyboard/mouse transition recorder and post-capture `ActionNode` quantization/trimming tools.
 - `parallel_rule_scheduler.hpp` -- Multi-worker parallel rule scheduler executing compiled chains, composite triggers, dynamic timers, and Bezier paths with no hot-path allocations.
 - `parallel_output_hub.hpp` -- 3-lane output hub (Mouse / Keyboard / Gamepad) with dedicated output threads, 64-worker priority-tiered ownership bitmask compositor, and preemption.
+- `handoff_probe.hpp` -- Tools for the handoff self-tests: a device that records every edge, a way to freeze one thread, and random pauses.
 - `registration_rig.hpp` -- Entry points of the simulated slow-device tests and the registration benchmark.
 - `complex_sequence_engine.hpp` -- Multi-step sequence runner (up to 16 concurrent x 128 steps) and off-hot-path bridge executor (`LaunchProgram`, `RunCommand`, approval gate).
 
@@ -67,6 +70,8 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `parallel_output_internal.hpp` -- Private FIFO pair marker and bit helpers shared across `parallel_output_*.cpp`.
 - `parallel_output_setters.cpp` -- Hot-path lane push/notify, keyboard/gamepad batch builders, and per-device setters (keys, mouse delta/lock/absolute, swap, gamepad mixing).
 - `parallel_output_selftest.cpp` -- Offline self-test for the 3 lanes, compositor ownership, preemption, and mouse lock.
+- `handoff_probe.cpp` -- The recording device and thread-pausing tools behind the handoff self-tests.
+- `handoff_selftest.cpp` -- First press sent before the worker wakes, early release, and reports sent by the queueing thread: each reaches the device exactly once.
 - `registration_rig.cpp` -- Simulated driver + 100-entry Windows input queue with slow, stalled and deaf variants; proves every edge arrives or is counted, and that the old policy lost some.
 - `parallel_rule_scheduler.cpp` -- Scheduler lifecycle, snapshot binding, live state queries, PRNG/jitter math, shared layer/var/cooldown state, and condition evaluation.
 - `parallel_rule_scheduler_internal.hpp` -- Private helpers shared across `parallel_rule_scheduler*.cpp`.

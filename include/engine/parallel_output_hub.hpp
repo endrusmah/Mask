@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/core_contracts.hpp"
+#include "core/handoff_test_hook.hpp"
 #include "hid/hidmaestro_bridge.hpp"
 #include "input/input_pipeline.hpp"
 #include "hid/native_hid_transport.hpp"
@@ -180,6 +181,7 @@ public:
     [[nodiscard]] static bool RunParallelOutputSelfTest() noexcept;
 
 private:
+    friend struct mask::core::HandoffProbe;
     friend class RegistrationRig; // simulated slow device tests (registration_rig.cpp)
 
     struct GamepadContribution {

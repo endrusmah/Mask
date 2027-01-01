@@ -491,6 +491,7 @@ void ParallelRuleScheduler::LaunchOnFreeWorker(
     w.jobSkipFirstAction          = skipFirstAction;
     w.jobFirstPressDone           = SendFirstPress(
         rule, rule.firstActionIdx + (skipFirstAction ? 1U : 0U), static_cast<uint8_t>(freeIdx));
+    mask::core::AtHandoff(mask::core::HandoffPoint::FirstPressSent);
 
     w.commandGen.fetch_add(1U, std::memory_order_acq_rel);
     if (w.wakeEvent != nullptr) {
