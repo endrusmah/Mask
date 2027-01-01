@@ -140,10 +140,13 @@ LRESULT CALLBACK RemapEngine::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
     const auto* kb        = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
     unsigned int aux      = 0;
     const uint64_t nowTsc = __rdtscp(&aux);
-    const mask::input::EngineBorrow borrow;
-    if (self->ProcessHookKeyEvent(static_cast<uint16_t>(kb->vkCode), kb->scanCode, kb->flags, isDown, nowTsc)) {
-        return 1;
+    bool suppress = false;
+    {
+        // Ends before the next hook runs: other programs' hooks can take milliseconds, and the engine waits for this.
+        const mask::input::EngineBorrow borrow;
+        suppress = self->ProcessHookKeyEvent(static_cast<uint16_t>(kb->vkCode), kb->scanCode, kb->flags, isDown, nowTsc);
     }
+    if (suppress) return 1;
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
