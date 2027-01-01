@@ -31,6 +31,8 @@ namespace {
             opts.bench = true;
         } else if (EqualsIgnoreCase(argv[i], L"--bench-latency")) {
             opts.bench = opts.benchLatency = true;
+        } else if (EqualsIgnoreCase(argv[i], L"--bench-ring")) {
+            opts.bench = opts.benchRing = true;
         } else if (EqualsIgnoreCase(argv[i], L"--relaunched") || EqualsIgnoreCase(argv[i], L"--relaunch")) {
             opts.relaunched = true;
         } else if (EqualsIgnoreCase(argv[i], L"--minimized") || EqualsIgnoreCase(argv[i], L"--tray")) {

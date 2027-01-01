@@ -483,6 +483,10 @@ public:
     // ---- Self-Test ------------------------------------------------------------------
     [[nodiscard]] static bool RunDeliveryProbe(uint32_t count, double& rate) noexcept;
     [[nodiscard]] static bool RunTransportSelfTest() noexcept;
+    // hid_ring_selftest.cpp: the frame queue against the driver's own reader code, simulated around it.
+    [[nodiscard]] static bool RunRingSelfTest() noexcept;
+    [[nodiscard]] static bool RunRingStress(uint64_t frames, bool verbose) noexcept;
+    [[nodiscard]] static bool RunRingBenchmark() noexcept;
 
 private:
     friend class RegistrationRig; // simulated driver + Windows input queue (registration_rig.cpp)

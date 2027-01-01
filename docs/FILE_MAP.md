@@ -121,6 +121,8 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `windows_input.hpp` -- `WindowsInput`: the "send through Windows" path (a setting, or one key node's choice), the only user of `SendInput`.
 - `edge_ledger.hpp` -- `EdgeLedger`: matches edges sent with edges Windows reports back.
 - `hidmaestro_bridge.hpp` -- Native host facade (`HIDMaestroHost`), VK-to-HIDMaestro keycode mapping, and mouse/keyboard/gamepad constants (zero `.NET` on hot path).
+- `hid_ring_contract.hpp` -- Shared-memory layout and ordering rules of the multi-frame queue; plain C, compiled by Mask and the driver.
+- `hid_ring_writer.hpp` -- Mask's writer for that queue and what it remembers about each frame on its way.
 
 ### `src/hid/`
 - `native_hid_transport.cpp` -- Lifecycle: singleton, TSC calibration, spin locks, elevation/driver checks, shared-memory slot attach, cold-path provisioner handshake, and teardown.
@@ -135,6 +137,16 @@ One-line ownership map for every source and header file under `include/` and `sr
 - `provisioner/Program.cs` -- Elevated cold-path UMDF2 virtual device provisioner speaking a JSON handshake with `NativeHidTransport` only during hardware setup/teardown.
 
 ---
+- `hid_ring_writer.cpp` -- Makes the queue's section, publishes frames, starts and ends sessions.
+- `native_hid_ring.cpp` -- The transport over the queue: moving in and out of it, room, stops, and the books for every frame.
+- `hid_ring_reader_build.cpp` -- Compiles the driver's reader from `third_party/hidmaestro_ring/` for the tests.
+- `hid_ring_selftest.cpp` -- Tests, stress run and benchmark (`--bench-ring`) of the queue.
+- `ring_sim_driver.hpp` -- Simulated driver and HID class around the real reader code. Tests only.
+
+### `third_party/hidmaestro_ring/`
+- `hm_ring_reader.h`, `hm_ring_reader.c` -- The driver's half of the multi-frame queue, portable C.
+- `hidmaestro-2.1.0-frame-ring.patch` -- The change to HIDMaestro 2.1.0 that uses it. Not built or installed.
+- `README.md` -- What it changes, building, signing, risks.
 
 ## `input/` -- Physical Input Pipeline, Remapping, Gamepad, Per-App Auto-Switch
 
