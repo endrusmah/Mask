@@ -152,6 +152,20 @@ constexpr uint16_t kF = 'F';
     return best < 22'000.0 || Fail("a late worker stretched a 20 ms hold, us", best);
 }
 
+// A backed-up lane for one kind of key must not hold up the engine, which serves every rule.
+[[nodiscard]] bool FullOtherLaneDoesNotBlockTheEngine(Rig& rig) {
+    const auto tap = KeyStep(KeyActionMode::Tap, kF, 1.0, 1.0);
+    rig.Use({Rule('Q', TriggerMode::Press, {tap, tap})});
+    if (!HandoffProbe::BlockWindowsLane(*rig.hub)) return Fail("could not fill the lane");
+    const uint64_t t0 = __rdtsc();
+    rig.Key('Q', true);
+    const double us = HandoffUsSince(t0);
+    HandoffProbe::UnblockWindowsLane(*rig.hub);
+    rig.Key('Q', false);
+    if (!rig.Quiet(3'000U) || !Tapped(rig.device, kF, 2U)) return Fail("full lane: taps", static_cast<double>(rig.device.Count()));
+    return us < 10'000.0 || Fail("a full lane held up the engine, us", us);
+}
+
 [[nodiscard]] bool FirstStepsOfEveryKind(Rig& rig) {
     const auto wheel = KeyStep(KeyActionMode::Tap, mask::core::kVkWheelUp, 1.0, 1.0);
     rig.Use({Rule('Q', TriggerMode::Press, {wheel, wheel, wheel})});
@@ -320,6 +334,7 @@ bool RunHandoffSelfTest() {
         {"cancelled before the worker wakes", &CancelledBeforeTheWorkerWakes},
         {"release does not wait for the worker", &ReleaseDoesNotWaitForTheWorker},
         {"hold length", &HoldLengthIgnoresALateWorker},
+        {"full lane", &FullOtherLaneDoesNotBlockTheEngine},
         {"first steps", &FirstStepsOfEveryKind},
         {"seven keys", &SevenKeysDown},
         {"concurrency policies", &EveryPolicyKeepsItsPresses},

@@ -426,6 +426,9 @@ bool ParallelRuleScheduler::SendFirstPress(const CompiledRule& rule, uint32_t ac
     const auto mode = static_cast<mask::rules::KeyActionMode>(act.subMode);
     if (mode != mask::rules::KeyActionMode::Tap && mode != mask::rules::KeyActionMode::HoldWhileHeld) return false;
     if (outputHub_.PendingEdges(act.vkCode, act.send) + 2ULL > mask::hid::kHubPacedBacklog) return false;
+    // A key press needs room in both keyboard lanes and would wait for it. The engine serves every rule: leave
+    // that wait to the worker.
+    if (!mask::input::InputDispatcher::IsMouseVirtualKey(act.vkCode) && !outputHub_.HasSlack()) return false;
     const auto tier = static_cast<uint8_t>(rule.priority);
     const auto ruleIdx = static_cast<int32_t>(rule.ruleIndex);
     return (mode == mask::rules::KeyActionMode::Tap && IsInstantTap(act)
