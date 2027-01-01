@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace mask::ui {
 
@@ -196,19 +197,33 @@ void DrawIcon(GpuCanvas& canvas, Icon icon, const D2D1_RECT_F& r, uint32_t rgb, 
     }
 
     case Icon::MaskGlyph: {
-        // Swiss instrument angular mask emblem: symmetrical hexagonal visor
-        const float pts[14] = {
-            L, T + s * 0.30f,
-            cx, T + s * 0.08f,
-            R, T + s * 0.30f,
-            R - s * 0.14f, B - s * 0.22f,
-            cx, B,
-            L + s * 0.14f, B - s * 0.22f,
-            L, T + s * 0.30f
+        // The Mask logo on a 64-unit grid: horns, face, two eye holes. Same shape as assets/mask.ico.
+        static constexpr float kLogo[] = {
+            0.0f, 32.0f, 27.0f,
+            2.0f, 30.0f, 22.0f, 26.0f, 21.0f, 20.0f, 18.0f,
+            2.0f, 14.0f, 15.0f, 13.0f, 9.0f, 16.0f, 2.0f,
+            2.0f, 5.0f, 8.0f, 4.0f, 20.0f, 13.0f, 25.0f,
+            2.0f, 20.0f, 29.0f, 28.0f, 28.0f, 32.0f, 36.0f,
+            2.0f, 36.0f, 28.0f, 44.0f, 29.0f, 51.0f, 25.0f,
+            2.0f, 60.0f, 20.0f, 59.0f, 8.0f, 48.0f, 2.0f,
+            2.0f, 51.0f, 9.0f, 50.0f, 15.0f, 44.0f, 18.0f,
+            2.0f, 38.0f, 21.0f, 34.0f, 22.0f, 32.0f, 27.0f,
+            0.0f, 32.0f, 41.0f,
+            2.0f, 28.0f, 34.0f, 21.0f, 34.0f, 13.0f, 30.5f,
+            1.0f, 13.0f, 41.0f,
+            2.0f, 13.0f, 53.0f, 23.0f, 62.0f, 32.0f, 62.0f,
+            2.0f, 41.0f, 62.0f, 51.0f, 53.0f, 51.0f, 41.0f,
+            1.0f, 51.0f, 30.5f,
+            2.0f, 43.0f, 34.0f, 36.0f, 34.0f, 32.0f, 41.0f,
+            0.0f, 17.0f, 41.0f,
+            2.0f, 20.0f, 38.3f, 26.0f, 39.2f, 28.5f, 43.5f,
+            2.0f, 24.0f, 46.0f, 18.5f, 45.0f, 17.0f, 41.0f,
+            0.0f, 47.0f, 41.0f,
+            2.0f, 44.0f, 38.3f, 38.0f, 39.2f, 35.5f, 43.5f,
+            2.0f, 40.0f, 46.0f, 45.5f, 45.0f, 47.0f, 41.0f
         };
-        canvas.StrokeOrthoPath(pts, 7, 0.0f, rgb, sw, alpha);
-        lnS(cx - s * 0.46f, cy - s * 0.06f, cx - s * 0.14f, cy - s * 0.06f);
-        lnS(cx + s * 0.14f, cy - s * 0.06f, cx + s * 0.46f, cy - s * 0.06f);
+        const float unit = side / 64.0f;
+        canvas.FillFigures(kLogo, static_cast<int>(std::size(kLogo)), cx - side * 0.5f, cy - side * 0.5f, unit, rgb, alpha);
         break;
     }
     }

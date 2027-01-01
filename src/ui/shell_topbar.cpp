@@ -186,7 +186,7 @@ void RenderTopBar(ViewCtx& ctx, ShellState& state, const ShellLayout& layout) no
     const shell::TopBarLayout l = shell::ComputeTopBar(canvas, f, bar);
 
     const float cy = (bar.top + bar.bottom) * 0.5f;
-    DrawIcon(canvas, Icon::MaskGlyph, D2D1::RectF(l.brand.left, cy - 10.0f, l.brand.left + 20.0f, cy + 10.0f), pal.inkPrimary);
+    DrawIcon(canvas, Icon::MaskGlyph, D2D1::RectF(l.brand.left, cy - 12.0f, l.brand.left + 24.0f, cy + 12.0f), pal.inkPrimary);
     if (l.showWordmark) {
         canvas.TextEx(L"Mask", GpuCanvas::UiFont::Brand,
                       D2D1::RectF(l.brand.left + 28.0f, bar.top, l.brand.right, bar.bottom - 1.0f), pal.inkPrimary);

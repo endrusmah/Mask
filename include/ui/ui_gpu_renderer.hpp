@@ -317,6 +317,11 @@ public:
     /// Dashed 1px rect stroke (marquee selection, bypassed nodes).
     void StrokeDashedRect(const D2D1_RECT_F& r, float radius, UINT32 rgb, float width = 1.0f,
                           float alpha = 1.0f) noexcept;
+    /// Fills closed figures (even-odd, so inner figures are holes). ops is a flat list of commands:
+    /// 0,x,y starts a figure; 1,x,y adds a line; 2,x1,y1,x2,y2,x,y adds a cubic curve.
+    /// Each point is drawn at (ox + x * scale, oy + y * scale).
+    void FillFigures(const float* ops, int opCount, float ox, float oy, float scale,
+                     UINT32 rgb, float alpha = 1.0f) noexcept;
     /// Orthogonal polyline with rounded elbows (wires). pts are interleaved x,y DIPs.
     void StrokeOrthoPath(const float* pts, int pointCount, float elbowRadius, UINT32 rgb, float width,
                          float alpha = 1.0f, bool dashed = false, float dashOffset = 0.0f) noexcept;

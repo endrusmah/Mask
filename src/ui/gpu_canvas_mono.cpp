@@ -340,6 +340,50 @@ void GpuCanvas::StrokeDashedRect(const D2D1_RECT_F& r, float radius, UINT32 rgb,
     }
 }
 
+void GpuCanvas::FillFigures(const float* ops, int opCount, float ox, float oy, float scale,
+                            UINT32 rgb, float alpha) noexcept {
+    const float a = std::clamp(alpha, 0.0f, 1.0f);
+    if (!d2dContext_ || !d2dFactory_ || !solidBrush_ || ops == nullptr || scale <= 0.0f || a <= 0.002f) {
+        return;
+    }
+    detail::ComPtr<ID2D1PathGeometry> path;
+    detail::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(d2dFactory_->CreatePathGeometry(path.Put())) || !path ||
+        FAILED(path->Open(sink.Put())) || !sink) {
+        return;
+    }
+    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    const auto pt = [&](int i) noexcept { return D2D1::Point2F(ox + ops[i] * scale, oy + ops[i + 1] * scale); };
+    bool open = false;
+    for (int i = 0; i < opCount;) {
+        const int op = static_cast<int>(ops[i]);
+        const int len = op == 2 ? 7 : 3;
+        if (i + len > opCount || (op != 0 && !open)) {
+            break;
+        }
+        if (op == 0) {
+            if (open) {
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink->BeginFigure(pt(i + 1), D2D1_FIGURE_BEGIN_FILLED);
+            open = true;
+        } else if (op == 2) {
+            sink->AddBezier(D2D1::BezierSegment(pt(i + 1), pt(i + 3), pt(i + 5)));
+        } else {
+            sink->AddLine(pt(i + 1));
+        }
+        i += len;
+    }
+    if (open) {
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+    if (FAILED(sink->Close())) {
+        return;
+    }
+    solidBrush_->SetColor(D2D1::ColorF(rgb, a));
+    d2dContext_->FillGeometry(path.Get(), solidBrush_.Get());
+}
+
 void GpuCanvas::StrokeOrthoPath(const float* pts, int pointCount, float elbowRadius,
                                 UINT32 rgb, float width, float alpha,
                                 bool dashed, float dashOffset) noexcept {
