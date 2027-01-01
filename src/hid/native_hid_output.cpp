@@ -155,7 +155,13 @@ SubmitResult NativeHidTransport::WriteSlotFrameLocked(
 
     const auto previous = slot.localSeqNo;
     const size_t roleIdx = static_cast<size_t>(&slot - slots_.data());
-    const EdgeSet edges = DiffEdges(slot, roleIdx, extData, clampedExt, data, clampedData);
+    EdgeSet edges = DiffEdges(slot, roleIdx, extData, clampedExt, data, clampedData);
+    if (slot.ring.Offered()) {
+        SubmitResult viaRing = SubmitResult::Busy;
+        if (WriteRingFrameLocked(slot, edges, clampedData == 0 && gipData == nullptr ? extData : nullptr, clampedExt, wait, viaRing)) {
+            return viaRing;
+        }
+    }
 
     // The section holds one frame. On live hardware every write waits for the one before it; a
     // loopback with no reader waits only when asked to.
@@ -1008,10 +1014,10 @@ void NativeHidTransport::QueryTelemetry(NativeHidTelemetry& out) const noexcept 
     out.gamepadPid = gLive ? gSlot.info.pid : 0U;
 
     if (mLive && mSlot.inputView != nullptr) {
-        out.mouseSeqNo = std::atomic_ref<uint32_t>(mSlot.inputView->seqNo).load(std::memory_order_acquire);
+        out.mouseSeqNo = mSlot.ring.InUse() ? mSlot.localSeqNo : std::atomic_ref<uint32_t>(mSlot.inputView->seqNo).load(std::memory_order_acquire);
     }
     if (kLive && kSlot.inputView != nullptr) {
-        out.kbSeqNo = std::atomic_ref<uint32_t>(kSlot.inputView->seqNo).load(std::memory_order_acquire);
+        out.kbSeqNo = kSlot.ring.InUse() ? kSlot.localSeqNo : std::atomic_ref<uint32_t>(kSlot.inputView->seqNo).load(std::memory_order_acquire);
         out.keyboardLeds = RefreshKeyboardLeds(const_cast<SlotChannel&>(kSlot));
     }
     if (gLive && gSlot.inputView != nullptr) {

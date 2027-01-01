@@ -65,6 +65,7 @@ struct LaunchOptions {
     bool selfTest{false};
     bool bench{false};
     bool benchLatency{false};
+    bool benchRing{false};
     bool relaunched{false};
     bool startMinimized{false};
     std::wstring dataDir{};  // --data-dir <path>: isolated settings and profiles (development)

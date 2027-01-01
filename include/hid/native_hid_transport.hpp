@@ -4,6 +4,7 @@
 #include "core/handoff_test_hook.hpp"
 #include "core/delivery_stats.hpp"
 #include "hid/edge_ledger.hpp"
+#include "hid/hid_ring_writer.hpp"
 #include "hid/windows_input.hpp"
 
 #include <windows.h>
@@ -483,6 +484,10 @@ public:
     // ---- Self-Test ------------------------------------------------------------------
     [[nodiscard]] static bool RunDeliveryProbe(uint32_t count, double& rate) noexcept;
     [[nodiscard]] static bool RunTransportSelfTest() noexcept;
+    // hid_ring_selftest.cpp: the frame queue against the driver's own reader code, simulated around it.
+    [[nodiscard]] static bool RunRingSelfTest() noexcept;
+    [[nodiscard]] static bool RunRingStress(uint64_t frames, bool verbose) noexcept;
+    [[nodiscard]] static bool RunRingBenchmark() noexcept;
 
 private:
     friend struct mask::core::HandoffProbe;
@@ -525,6 +530,11 @@ private:
         std::atomic<uint64_t>     rejectedPresses{0};
         EdgeLedger                ledger{};
         ProvisionedDeviceInfo     info{};
+        HidRingWriter             ring{};                  // multi-frame queue, when the driver has one
+        std::array<uint8_t, 8>    deviceState{};           // ring: as of the last frame the driver delivered
+        bool                      ringRewound{false};      // ring: frames since then were dropped
+        bool                      ringDropping{false};     // ring: waiting for the driver to pass over old frames
+        std::atomic<bool>         ringCutOpen{false};      // ring: a stop overtook frames not yet booked
     };
 
     // Button/key changes one frame makes relative to the frame before it.
@@ -556,6 +566,18 @@ private:
     [[nodiscard]] SubmitResult WaitForRoomLocked(SlotChannel& slot, const EdgeSet& edges, const SubmitWait& wait) noexcept;
     [[nodiscard]] SubmitResult SubmitItemLocked(
         SlotChannel& slot, mask::core::OutputBatchItem& item, bool waitForAck, const SubmitWait& wait) noexcept;
+
+    // native_hid_ring.cpp
+    void OpenRingLocked(SlotChannel& slot, size_t roleIdx) noexcept;
+    [[nodiscard]] bool EnterRingLocked(SlotChannel& slot) noexcept;
+    void LeaveRingLocked(SlotChannel& slot) noexcept;
+    void LoseRingFrameLocked(SlotChannel& slot, const HidRingWriter::Sent& f) noexcept;
+    void SettleRingLocked(SlotChannel& slot, bool closing = false) noexcept;
+    void TrySettleRing(SlotChannel& slot) noexcept;
+    [[nodiscard]] bool RingHasRoomLocked(SlotChannel& slot, uint64_t nowTsc) noexcept;
+    [[nodiscard]] bool WriteRingFrameLocked(SlotChannel& slot, EdgeSet& edges, const uint8_t* ext, int32_t extLen,
+        const SubmitWait& wait, SubmitResult& result) noexcept;
+    [[nodiscard]] static bool HoldsControl(size_t roleIdx, const std::array<uint8_t, 8>& state, uint8_t code) noexcept;
 
     SubmitResult WriteSlotFrameLocked(
         SlotChannel& slot,
@@ -600,6 +622,7 @@ private:
     std::atomic<uint32_t> ackTimeoutUs_{8000U};
     uint64_t              silentAfterUs_{250'000ULL};     // no report from Windows this long = not reporting (shorter in tests)
     uint64_t              edgeLostAfterUs_{1'000'000ULL}; // unreported this long = lost (shorter in tests)
+    uint64_t              ringStaleUs_{2'000'000ULL};     // frames the driver leaves lying this long are dropped (shorter in tests)
     std::atomic<uint32_t> releasePending_{0}; // stop/panic wants a slot: waiters give way
     bool                  legacyOverwrite_{false}; // tests only: the old "time out, then overwrite"
     std::atomic<bool>     tscFreqExplicitlySet_{false};

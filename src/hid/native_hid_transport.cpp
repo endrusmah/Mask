@@ -430,6 +430,7 @@ void NativeHidTransport::CloseSlotLocked(SlotChannel& slot) noexcept {
     if (slot.inputMapping != nullptr) { CloseHandle(slot.inputMapping); slot.inputMapping = nullptr; }
 
     if (slot.waitTimer != nullptr) { CloseHandle(slot.waitTimer); slot.waitTimer = nullptr; }
+    slot.ring.Close();
 
     slot.isLoopback    = false;
     slot.localSeqNo    = 0U;
@@ -555,6 +556,7 @@ bool NativeHidTransport::AttachSharedSlot(HidDeviceRole role, const ProvisionedD
     }
 
     OpenSlotCountersLocked(slot, roleIdx);
+    OpenRingLocked(slot, roleIdx);
     slot.attached.store(true, std::memory_order_release);
     ReleaseSpin(slot.spinGuard);
     return true;

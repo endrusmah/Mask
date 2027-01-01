@@ -52,7 +52,8 @@ int App::Run(const LaunchOptions& opts) noexcept {
     if (opts.selfTest) {
         rc = RunSelfTest();
     } else if (opts.bench) {
-        rc = opts.benchLatency ? RunLatencyBenchmark() : RunBenchmark();
+        rc = opts.benchRing ? (mask::hid::NativeHidTransport::RunRingBenchmark() ? 0 : 1)
+            : opts.benchLatency ? RunLatencyBenchmark() : RunBenchmark();
     } else {
         rc = RunGuiLoop(opts);
     }

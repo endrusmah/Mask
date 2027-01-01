@@ -272,7 +272,8 @@ bool NativeHidTransport::RunTransportSelfTest() noexcept {
     (void)IsUmdf2DriverInstalled();
     (void)IsProcessElevated();
 
-    return true;
+    // 7. The multi-frame queue, for a driver that has one.
+    return RunRingSelfTest();
 }
 
 } // namespace mask::hid

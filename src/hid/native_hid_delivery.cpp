@@ -141,6 +141,12 @@ SubmitResult NativeHidTransport::WaitForRoomLocked(
     bool delivered = false;
 
     const auto ready = [&]() noexcept -> bool {
+        if (slot.ring.InUse()) {
+            const uint64_t t = __rdtsc();
+            acked = true;
+            delivered = RingHasRoomLocked(slot, t);
+            return delivered && PaceAllows(slot, edges, t);
+        }
         acked = slot.ackView != nullptr &&
             (std::atomic_ref<const uint32_t>(slot.ackView->caps).load(std::memory_order_acquire) & kInputAckCapDelivered) != 0U;
         const uint64_t now = __rdtsc();
@@ -337,6 +343,7 @@ void NativeHidTransport::CountRejected(HidDeviceRole role) noexcept {
 void NativeHidTransport::OnWindowsReportedEdge(HidDeviceRole role, uint8_t code, bool down) noexcept {
     if (role == HidDeviceRole::Gamepad) return;
     SlotChannel& slot = slots_[static_cast<size_t>(role)];
+    if (slot.ringCutOpen.load(std::memory_order_relaxed)) TrySettleRing(slot);
     if (slot.attached.load(std::memory_order_acquire)) {
         (void)slot.ledger.OnObserved(code, down, __rdtsc());
     }
@@ -350,6 +357,7 @@ mask::core::DeliveryStats NativeHidTransport::QueryDeliveryStats() noexcept {
     const auto fill = [&](HidDeviceRole role, mask::core::LaneDelivery& d) noexcept {
         SlotChannel& slot = slots_[static_cast<size_t>(role)];
         const uint64_t now = __rdtsc();
+        if (slot.ring.InUse()) TrySettleRing(slot);
         slot.ledger.Expire(now, edgeLostAfterUs_ * us);
         d.confirmed   = slot.ledger.Confirmed();
         d.confirmable = slot.ledger.Confirmable();

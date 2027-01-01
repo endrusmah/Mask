@@ -1,0 +1,2 @@
+# Applied to files with LF line ends: Git must not rewrite it.
+*.patch -text

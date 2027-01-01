@@ -7,6 +7,7 @@
 #include "engine/rule_compiler.hpp"
 
 #include "parallel_output_internal.hpp"
+#include "../hid/ring_sim_driver.hpp"
 
 #include <timeapi.h>
 
@@ -25,7 +26,11 @@ struct RigEdge {
     double  atMs{0.0};
 };
 
+// The same scenarios run a second time with a driver that takes frames from the multi-frame ring.
+bool g_ringDriver = false;
+
 struct RigConfig {
+    bool     ring{g_ringDriver};
     bool     keyboard{false};
     bool     ack{true};
     bool     confirm{true};
@@ -82,7 +87,15 @@ public:
         hub->stallGiveUpUs_ = cfg_.giveUpMs * 1'000ULL;
         hub->Start();
         start_ = Clock::now();
-        driver_ = std::thread([this] { DriverMain(); });
+        t.ringStaleUs_ = cfg_.giveUpMs * 1'000ULL;
+        if (UsesRing()) {
+            // Both 32-bit counters wrap within the first few dozen frames of every scenario.
+            if (!slot_->ring.Open(nullptr, 0U - 25U)) return false;
+            slot_->localSeqNo = 0U - 30U;
+            StartRingDriver();
+        } else {
+            driver_ = std::thread([this] { DriverMain(); });
+        }
         reader_ = std::thread([this] { ReaderMain(); });
         if (DelaysReports()) reporter_ = std::thread([this] { ReporterMain(); });
         return true;
@@ -93,12 +106,14 @@ public:
         hub->Shutdown();
         stop_.store(true);
         if (driver_.joinable()) driver_.join();
+        if (ringDriver_) ringDriver_->Stop(true);
         if (reader_.joinable()) reader_.join();
         if (reporter_.joinable()) reporter_.join();
         ParallelOutputHub::s_activeHub_.store(previousHub_);
         NativeHidTransport::Instance().legacyOverwrite_ = false;
         NativeHidTransport::Instance().edgeLostAfterUs_ = 1'000'000ULL;
         NativeHidTransport::Instance().silentAfterUs_ = 250'000ULL;
+        NativeHidTransport::Instance().ringStaleUs_ = 2'000'000ULL;
         NativeHidTransport::Instance().Shutdown(false);
         hub.reset();
     }
@@ -159,6 +174,16 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool UsesRing() const noexcept { return cfg_.ring && cfg_.ack && !cfg_.oldPolicy; }
+    [[nodiscard]] bool RingInUse() const noexcept { return slot_->ring.InUse(); }
+    [[nodiscard]] int32_t RingPeak() const noexcept { return ringPeak_.load(); }
+    // The device goes away and a new one takes its place. Not `clean`: its host process died.
+    void RestartRingDriver(bool clean, uint32_t awayMs) {
+        ringDriver_->Stop(clean);
+        Sleep(awayMs);
+        ringDriver_->Start();
+    }
+
     // Stands in for Windows, so nothing is typed into real apps.
     static void SetSender(WindowsInput::SendFn send) { NativeHidTransport::Instance().windowsInput_.SetSender(send); }
     static void SetBlocked(bool on) { NativeHidTransport::Instance().windowsBlocked_.store(on); }
@@ -168,6 +193,35 @@ public:
     std::unique_ptr<ParallelOutputHub> hub{};
 
 private:
+    // As the patched driver would: the C reader from third_party/hidmaestro_ring on Mask's own ring.
+    void StartRingDriver() {
+        RingSimDriver::Hooks h{};
+        h.report = [this](const uint8_t* payload, uint32_t size, uint32_t seq) {
+            std::array<uint8_t, 8> now{};
+            std::memcpy(now.data(), payload, (std::min<size_t>)(size, now.size()));
+            BusyWaitUs(cfg_.driverUs);
+            Enqueue(ringLast_, now);
+            ringLast_ = now;
+            const auto behind = static_cast<int32_t>(std::atomic_ref<uint32_t>(slot_->ring.View()->tail).load() -
+                static_cast<uint32_t>(std::atomic_ref<uint64_t>(slot_->ring.View()->claim).load())); // tail is stored last
+            if (behind > ringPeak_.load()) ringPeak_.store(behind);
+            seen_.store(seq, std::memory_order_release);
+        };
+        h.acknowledge = [this](uint32_t seq) {
+            auto& ack = *const_cast<HIDMaestroSharedAck*>(slot_->ackView);
+            std::atomic_ref<uint32_t>(ack.deliveredSeq).store(seq, std::memory_order_release);
+        };
+        h.beforeRead = [this](uint64_t n) {
+            if (n != cfg_.stallAtFrame) return;
+            const auto until = Clock::now() + std::chrono::milliseconds(cfg_.stallMs);
+            while (Clock::now() < until && !stop_.load()) Sleep(1);
+        };
+        ringDriver_ = std::make_unique<RingSimDriver>(slot_->ring.View(), slot_->inputEvent, std::move(h), 1U);
+        ringDriver_->Start();
+        // The driver joins within half a second of the start; a scenario begins once it has.
+        while (!slot_->ring.ReaderHere()) SwitchToThread();
+    }
+
     // As the real driver: reads whatever the section holds now, then tells HID class.
     void DriverMain() {
         // The real driver host and Windows' input thread both outrank ordinary threads.
@@ -310,6 +364,9 @@ private:
     mask::core::LaneDelivery before_{};
     Clock::time_point start_{};
     std::thread driver_{};
+    std::unique_ptr<RingSimDriver> ringDriver_{};
+    std::array<uint8_t, 8> ringLast_{};
+    std::atomic<int32_t> ringPeak_{0}; // most frames seen waiting
     std::thread reader_{};
     std::thread reporter_{};
     std::vector<std::pair<RigEdge, Clock::time_point>> reports_{};
@@ -330,11 +387,13 @@ namespace {
 // one the same scenario must lose edges, or it proves nothing.
 [[nodiscard]] bool NothingLost(const char* name, RigConfig cfg, uint32_t taps) {
     for (const bool oldPolicy : {false, true}) {
+        if (oldPolicy && cfg.ring) break; // shown in the first round
         cfg.oldPolicy = oldPolicy;
         RegistrationRig rig(cfg);
         bool ok = rig.Start();
         for (uint32_t i = 0; ok && i < taps; ++i) ok = rig.Tap(i);
         ok = ok && rig.Drain(4000U);
+        ok = ok && (!rig.UsesRing() || rig.RingInUse());
         const bool exact = ok && rig.ReceivedExactly(taps);
         const auto got = rig.Received().size();
         const bool good = oldPolicy
@@ -375,6 +434,26 @@ namespace {
 [[nodiscard]] bool Fail(const char* what, bool keyboard) {
     std::printf("    [%s] %s\n", keyboard ? "keys" : "mouse", what);
     return false;
+}
+
+// The virtual device restarts five times under steady traffic: what waited in the ring goes to the new
+// device, nothing twice, nothing out of order.
+[[nodiscard]] bool RestartsLoseNothing(bool keyboard, bool clean) {
+    RigConfig cfg{};
+    cfg.keyboard = keyboard;
+    cfg.driverUs = 20U;
+    RegistrationRig rig(cfg);
+    if (!rig.Start()) return Fail("restart: start", keyboard);
+    bool ok = true;
+    for (uint32_t i = 0; i < 600U && ok; ++i) {
+        ok = rig.Tap(i);
+        if (i % 100U == 99U) rig.RestartRingDriver(clean, i % 200U == 99U ? 0U : 30U);
+    }
+    ok = ok && rig.Drain(4000U);
+    if (ok && rig.ReceivedExactly(600U) && rig.LostDelta() == 0U && rig.ConfirmedDelta() == 1'200U && rig.RingPeak() > 1) return true;
+    std::printf("    ok %d, received %zu of 1200, lost %llu, confirmed %llu, most waiting %d\n", ok ? 1 : 0, rig.Received().size(),
+        static_cast<unsigned long long>(rig.LostDelta()), static_cast<unsigned long long>(rig.ConfirmedDelta()), rig.RingPeak());
+    return Fail("device restarts", keyboard);
 }
 
 // A stop during a dead driver returns at once, drops the queue, and ends with everything up.
@@ -930,8 +1009,38 @@ bool RunRegistrationSelfTest() noexcept {
         }
         // Report 7 is a press, report 8 a release.
         if (!RateFromFirstPress(5.0, 0.0, 50U, 7U) || !RateFromFirstPress(5.0, 0.0, 1'000U, 8U)) return false;
-        return KeysChooseTheirWay() && ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey() && LongOutage() &&
-               LostSwapsCountBothKeys();
+        if (!KeysChooseTheirWay() || !ToggleBesideWatcher() || !LongHoldRepeats() || !SeventhKey() || !LongOutage() ||
+            !LostSwapsCountBothKeys()) return false;
+
+        // Again with a driver that takes frames from the ring.
+        struct RingRound {
+            RingRound() noexcept { g_ringDriver = true; }
+            ~RingRound() { g_ringDriver = false; }
+        } const ringRound;
+        std::printf("    ring round\n");
+        for (const bool keyboard : {false, true}) {
+            RigConfig base{};
+            base.keyboard = keyboard;
+            base.typematic = keyboard;
+            RigConfig stall = base;
+            stall.driverUs = 20U;
+            stall.stallAtFrame = 50U;
+            stall.stallMs = 40U;
+            RigConfig slowWindows = base;
+            slowWindows.readerUs = 100U;
+            RigConfig full = base;
+            full.stallAtFrame = 500U;
+            full.stallMs = 60U;
+            if (!NothingLost("ring, driver stall", stall, 200U) ||
+                !NothingLost("ring, slow Windows queue", slowWindows, 400U) ||
+                !PacedBlind("ring, no confirmation", slowWindows, 200U) ||
+                !NothingLost("ring, full lane", full, 2'500U) ||
+                !RestartsLoseNothing(keyboard, true) || !RestartsLoseNothing(keyboard, false) ||
+                !StopDuringStall(keyboard) || !SilentDropIsCounted(keyboard) ||
+                !HoldTimes(keyboard) || !RefusedWhole(keyboard)) return false;
+        }
+        return RateFromFirstPress(5.0, 0.0, 1'000U, 0U) && RateFromFirstPress(5.0, 0.0, 50U, 7U) &&
+               ToggleBesideWatcher() && LongHoldRepeats() && SeventhKey();
     } catch (...) {
         return false;
     }
