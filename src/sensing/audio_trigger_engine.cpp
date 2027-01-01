@@ -127,8 +127,33 @@ public:
     }
 
 private:
+    friend class BiquadPair;
     double b0_{1.0}, b1_{0.0}, b2_{0.0}, a1_{0.0}, a2_{0.0};
     double z1_{0.0}, z2_{0.0};
+};
+
+// Two different filters fed with the same samples, for the price of one.
+class BiquadPair {
+public:
+    void Configure(const BiquadFilter& a, const BiquadFilter& b) noexcept {
+        b0_ = _mm_setr_pd(a.b0_, b.b0_);
+        b1_ = _mm_setr_pd(a.b1_, b.b1_);
+        b2_ = _mm_setr_pd(a.b2_, b.b2_);
+        a1_ = _mm_setr_pd(a.a1_, b.a1_);
+        a2_ = _mm_setr_pd(a.a2_, b.a2_);
+    }
+
+    void Reset() noexcept { z1_ = z2_ = _mm_setzero_pd(); }
+
+    [[nodiscard]] __m128d Process(__m128d x) noexcept {
+        const __m128d y = _mm_add_pd(_mm_mul_pd(b0_, x), z1_);
+        z1_ = _mm_add_pd(_mm_sub_pd(_mm_mul_pd(b1_, x), _mm_mul_pd(a1_, y)), z2_);
+        z2_ = _mm_sub_pd(_mm_mul_pd(b2_, x), _mm_mul_pd(a2_, y));
+        return y;
+    }
+
+private:
+    __m128d b0_{}, b1_{}, b2_{}, a1_{}, a2_{}, z1_{}, z2_{};
 };
 
 // =====================================================================================
@@ -149,29 +174,27 @@ public:
         configuredSampleRate_ = sr;
         const double fs = static_cast<double>(sr);
 
-        lowStage1_.ConfigureLowPass(fs, kLowCutoffHz);
-        lowStage2_.ConfigureLowPass(fs, kLowCutoffHz);
+        BiquadFilter low{}, high{};
+        low.ConfigureLowPass(fs, kLowCutoffHz);
+        high.ConfigureHighPass(fs, kHighCutoffHz);
+        lowHigh1_.Configure(low, high);
+        lowHigh2_.Configure(low, high);
 
-        midHpStage1_.ConfigureHighPass(fs, kLowCutoffHz);
-        midHpStage2_.ConfigureHighPass(fs, kLowCutoffHz);
-        midLpStage1_.ConfigureLowPass(fs, kHighCutoffHz);
-        midLpStage2_.ConfigureLowPass(fs, kHighCutoffHz);
-
-        highStage1_.ConfigureHighPass(fs, kHighCutoffHz);
-        highStage2_.ConfigureHighPass(fs, kHighCutoffHz);
+        midHp1_.ConfigureHighPass(fs, kLowCutoffHz);
+        midHp2_.ConfigureHighPass(fs, kLowCutoffHz);
+        midLp1_.ConfigureLowPass(fs, kHighCutoffHz);
+        midLp2_.ConfigureLowPass(fs, kHighCutoffHz);
 
         ResetFilters();
     }
 
     void ResetFilters() noexcept {
-        lowStage1_.Reset();
-        lowStage2_.Reset();
-        midHpStage1_.Reset();
-        midHpStage2_.Reset();
-        midLpStage1_.Reset();
-        midLpStage2_.Reset();
-        highStage1_.Reset();
-        highStage2_.Reset();
+        lowHigh1_.Reset();
+        lowHigh2_.Reset();
+        midHp1_.Reset();
+        midHp2_.Reset();
+        midLp1_.Reset();
+        midLp2_.Reset();
     }
 
     void ResetPersistence() noexcept {
@@ -179,43 +202,31 @@ public:
         matchedFlags_.fill(0U);
     }
 
+    static constexpr uint32_t kFull = 1U, kLow = 2U, kMid = 4U, kHigh = 8U, kAllBands = 15U;
+
+    // Bands nobody listens to are not computed and read as silence. Returns the bands whose filters had to
+    // start afresh: they ring for a moment, so their next block must not trigger anything.
+    [[nodiscard]] uint32_t SetBands(uint32_t bands) noexcept {
+        const uint32_t added = bands & ~bands_ & ~kFull;
+        const bool pairRunning = (bands_ & (kLow | kHigh)) != 0U;
+        bands_ = bands;
+        // The pair always runs together, so it is up to date unless neither was wanted before.
+        if ((added & (kLow | kHigh)) != 0U && !pairRunning) { lowHigh1_.Reset(); lowHigh2_.Reset(); }
+        if ((added & kMid) != 0U) { midHp1_.Reset(); midHp2_.Reset(); midLp1_.Reset(); midLp2_.Reset(); }
+        return added;
+    }
+
     [[nodiscard]] BandLevelsDbX100 ProcessMonoBlock(const float* monoSamples, size_t frameCount) noexcept {
-        BandLevelsDbX100 out{};
-        if (monoSamples == nullptr || frameCount == 0U) {
-            return out;
-        }
-        if (configuredSampleRate_ == 0U) {
-            ConfigureSampleRate(48000U);
-        }
-
-        double sumSqFull = 0.0;
-        double sumSqLow  = 0.0;
-        double sumSqMid  = 0.0;
-        double sumSqHigh = 0.0;
-
-        for (size_t i = 0U; i < frameCount; ++i) {
-            const double x = static_cast<double>(monoSamples[i]);
-
-            const double low  = lowStage2_.Process(lowStage1_.Process(x));
-            const double midH = midHpStage2_.Process(midHpStage1_.Process(x));
-            const double mid  = midLpStage2_.Process(midLpStage1_.Process(midH));
-            const double high = highStage2_.Process(highStage1_.Process(x));
-
-            sumSqFull += x * x;
-            sumSqLow  += low * low;
-            sumSqMid  += mid * mid;
-            sumSqHigh += high * high;
-        }
-
-        const double invN = 1.0 / static_cast<double>(frameCount);
-        out.dbX100[0] = RmsSqToDbX100(sumSqFull * invN);
-        out.dbX100[1] = RmsSqToDbX100(sumSqLow  * invN);
-        out.dbX100[2] = RmsSqToDbX100(sumSqMid  * invN);
-        out.dbX100[3] = RmsSqToDbX100(sumSqHigh * invN);
-        return out;
+        return Process([monoSamples](size_t i) { return static_cast<double>(monoSamples[i]); },
+                       monoSamples != nullptr ? frameCount : 0U);
     }
 
     [[nodiscard]] BandLevelsDbX100 ProcessSilenceBlock(size_t frameCount) noexcept {
+        return Process([](size_t) { return 0.0; }, frameCount);
+    }
+
+    template <typename Source>
+    [[nodiscard]] BandLevelsDbX100 Process(const Source& sample, size_t frameCount) noexcept {
         BandLevelsDbX100 out{};
         if (frameCount == 0U) {
             return out;
@@ -223,28 +234,35 @@ public:
         if (configuredSampleRate_ == 0U) {
             ConfigureSampleRate(48000U);
         }
-
-        double sumSqFull = 0.0;
-        double sumSqLow  = 0.0;
-        double sumSqMid  = 0.0;
-        double sumSqHigh = 0.0;
-
-        for (size_t i = 0U; i < frameCount; ++i) {
-            const double low  = lowStage2_.Process(lowStage1_.Process(0.0));
-            const double midH = midHpStage2_.Process(midHpStage1_.Process(0.0));
-            const double mid  = midLpStage2_.Process(midLpStage1_.Process(midH));
-            const double high = highStage2_.Process(highStage1_.Process(0.0));
-
-            sumSqLow  += low * low;
-            sumSqMid  += mid * mid;
-            sumSqHigh += high * high;
-        }
-
         const double invN = 1.0 / static_cast<double>(frameCount);
-        out.dbX100[0] = RmsSqToDbX100(sumSqFull * invN);
-        out.dbX100[1] = RmsSqToDbX100(sumSqLow  * invN);
-        out.dbX100[2] = RmsSqToDbX100(sumSqMid  * invN);
-        out.dbX100[3] = RmsSqToDbX100(sumSqHigh * invN);
+
+        if ((bands_ & kFull) != 0U) {
+            double sum = 0.0;
+            for (size_t i = 0U; i < frameCount; ++i) {
+                const double x = sample(i);
+                sum += x * x;
+            }
+            out.dbX100[0] = RmsSqToDbX100(sum * invN);
+        }
+        if ((bands_ & (kLow | kHigh)) != 0U) {
+            __m128d sum = _mm_setzero_pd();
+            for (size_t i = 0U; i < frameCount; ++i) {
+                const __m128d y = lowHigh2_.Process(lowHigh1_.Process(_mm_set1_pd(sample(i))));
+                sum = _mm_add_pd(sum, _mm_mul_pd(y, y));
+            }
+            alignas(16) double both[2];
+            _mm_store_pd(both, sum);
+            if ((bands_ & kLow) != 0U) out.dbX100[1] = RmsSqToDbX100(both[0] * invN);
+            if ((bands_ & kHigh) != 0U) out.dbX100[3] = RmsSqToDbX100(both[1] * invN);
+        }
+        if ((bands_ & kMid) != 0U) {
+            double sum = 0.0;
+            for (size_t i = 0U; i < frameCount; ++i) {
+                const double y = midLp2_.Process(midLp1_.Process(midHp2_.Process(midHp1_.Process(sample(i)))));
+                sum += y * y;
+            }
+            out.dbX100[2] = RmsSqToDbX100(sum * invN);
+        }
         return out;
     }
 
@@ -256,6 +274,7 @@ public:
         std::array<uint64_t, 4>& outMatchedBits
     ) noexcept {
         outMatchedBits.fill(0ULL);
+        aboveBits_.fill(0ULL);
         if (snap == nullptr || pausedOrSuppressed) {
             ResetPersistence();
             return;
@@ -282,6 +301,7 @@ public:
                 matchedFlags_[slot]    = 0U;
                 continue;
             }
+            aboveBits_[slot >> 6U] |= (1ULL << (slot & 63U));
 
             if (cond.audioPersistenceMs == 0U) {
                 matchedFlags_[slot] = 1U;
@@ -298,6 +318,9 @@ public:
             }
         }
     }
+
+    // Conditions whose band was loud enough in the last block, whether or not it lasted long enough yet.
+    [[nodiscard]] const std::array<uint64_t, 4>& AboveBits() const noexcept { return aboveBits_; }
 
 private:
     [[nodiscard]] static int32_t RmsSqToDbX100(double meanSq) noexcept {
@@ -316,17 +339,12 @@ private:
 
     uint32_t configuredSampleRate_{0U};
 
-    BiquadFilter lowStage1_{};
-    BiquadFilter lowStage2_{};
+    uint32_t bands_{kAllBands};
 
-    BiquadFilter midHpStage1_{};
-    BiquadFilter midHpStage2_{};
-    BiquadFilter midLpStage1_{};
-    BiquadFilter midLpStage2_{};
+    BiquadPair lowHigh1_{}, lowHigh2_{};
+    BiquadFilter midHp1_{}, midHp2_{}, midLp1_{}, midLp2_{};
 
-    BiquadFilter highStage1_{};
-    BiquadFilter highStage2_{};
-
+    std::array<uint64_t, 4> aboveBits_{};
     std::array<uint64_t, kMaxAudioConditionSlots> aboveDurationUs_{};
     std::array<uint8_t,  kMaxAudioConditionSlots> matchedFlags_{};
 };
@@ -389,6 +407,26 @@ void DownmixFramesToMonoFloat(
     switch (fmt) {
         case PcmSampleFormat::Float32: {
             const auto* src = reinterpret_cast<const float*>(rawData);
+            if (channels == 2U) { // what nearly every device uses
+                const __m128 half = _mm_set1_ps(0.5f);
+                const __m128 inf  = _mm_castsi128_ps(_mm_set1_epi32(0x7F800000));
+                const auto finite = [&](__m128 v) { // infinities and NaNs count as silence
+                    return _mm_and_ps(v, _mm_cmplt_ps(_mm_and_ps(v, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))), inf));
+                };
+                uint32_t f = 0U;
+                for (; f + 4U <= frames; f += 4U) {
+                    const __m128 a = finite(_mm_loadu_ps(src + static_cast<size_t>(f) * 2U));
+                    const __m128 b = finite(_mm_loadu_ps(src + static_cast<size_t>(f) * 2U + 4U));
+                    const __m128 left = _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+                    const __m128 right = _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1));
+                    _mm_storeu_ps(outMono.data() + f, _mm_mul_ps(_mm_add_ps(left, right), half));
+                }
+                for (; f < frames; ++f) {
+                    const float l = src[static_cast<size_t>(f) * 2U], r = src[static_cast<size_t>(f) * 2U + 1U];
+                    outMono[f] = ((std::isfinite(l) ? l : 0.0f) + (std::isfinite(r) ? r : 0.0f)) * 0.5f;
+                }
+                break;
+            }
             for (uint32_t f = 0U; f < frames; ++f) {
                 double sum = 0.0;
                 const size_t base = static_cast<size_t>(f) * channels;
@@ -840,7 +878,8 @@ bool AudioTriggerEngine::IsAudioConditionMatched(
         return false;
     }
     const uint64_t bits = matchedBits_[audioSensorSlot >> 6U].load(std::memory_order_acquire);
-    return ((bits >> (audioSensorSlot & 63U)) & 1ULL) != 0ULL;
+    return ((bits >> (audioSensorSlot & 63U)) & 1ULL) != 0ULL &&
+           matchedGen_.load(std::memory_order_relaxed) == snapshotGen;
 }
 
 void AudioTriggerEngine::SignalWake() noexcept {
@@ -862,6 +901,12 @@ void AudioTriggerEngine::PublishMatchedBits(
     uint64_t snapshotGen,
     const std::array<uint64_t, 4>& bits
 ) noexcept {
+    // The bits only mean something for one workspace. While they are swapped for another one's, no generation
+    // is valid. Each bit is stored with release, so a reader that sees a new bit also sees the generation
+    // taken away when it looks again, and answers no.
+    if (matchedGen_.load(std::memory_order_relaxed) != snapshotGen) {
+        matchedGen_.store(0ULL, std::memory_order_relaxed);
+    }
     for (size_t w = 0U; w < 4U; ++w) {
         matchedBits_[w].store(bits[w], std::memory_order_release);
     }
@@ -872,10 +917,7 @@ void AudioTriggerEngine::ClearPublishedAudioState() noexcept {
     for (auto& peak : sharedState_.audioPeakDbX100) {
         peak.store(kSilenceFloorDbX100, std::memory_order_release);
     }
-    for (auto& w : matchedBits_) {
-        w.store(0ULL, std::memory_order_release);
-    }
-    matchedGen_.store(0ULL, std::memory_order_release);
+    PublishMatchedBits(0ULL, {});
     PublishMeterSnapshot(AudioMeterSnapshot{});
 }
 
@@ -917,7 +959,9 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
         uint64_t observedSnapshotGen = 0ULL;
 
         std::array<uint64_t, 4> prevPublishedMatched{};
+        std::array<uint64_t, 4> prevAbove{};
         bool hasPublishedMatched = false;
+        uint32_t freshBands      = 0U;
         uint64_t lastPacketUs    = 0ULL;
         uint64_t deviceCheckedUs = 0ULL;
         AudioDspPipeline::BandLevelsDbX100 latestLevels{};
@@ -929,10 +973,10 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
             if (active == threadElevated) {
                 return;
             }
-            if (active) {
+            if (active) { // high, because this thread runs the engine's reaction itself (EngineBorrow)
                 (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 mmcssTask   = 0U;
-                mmcssHandle = AvSetMmThreadCharacteristicsW(L"Audio", &mmcssTask);
+                mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTask);
                 threadElevated = true;
             } else {
                 if (mmcssHandle != nullptr) {
@@ -980,15 +1024,16 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
                                     !sharedState_.engineRunning.load(std::memory_order_acquire);
             const bool suppressed = sharedState_.suppressTriggers.load(std::memory_order_acquire);
 
-            bool anyAudioPeakEnabled = false;
+            uint32_t bands = 0U; // the ones some condition listens to
             if (localSnapshot != nullptr) {
                 for (const auto& cond : localSnapshot->conditions) {
                     if (cond.kind == mask::rules::ConditionKind::AudioPeak) {
-                        anyAudioPeakEnabled = true;
-                        break;
+                        const size_t b = static_cast<size_t>(cond.audioBand);
+                        bands |= 1U << (b < 4U ? b : 0U);
                     }
                 }
             }
+            const bool anyAudioPeakEnabled = bands != 0U;
 
             // Completely park at 0% CPU whenever zero AudioPeak conditions exist AND preview is off
             if ((!anyAudioPeakEnabled && !previewOn) || (paused && !previewOn)) {
@@ -1022,9 +1067,31 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
 
             setAudioThreadPriority(true);
             dsp.ConfigureSampleRate(loopback.SampleRateHz());
+            freshBands |= dsp.SetBands(previewOn ? AudioDspPipeline::kAllBands : bands);
             const uint64_t tStartUs = QueryMonotonicUs();
             bool processedBlock = false;
             std::array<uint64_t, 4> matchedBits{};
+            const uint64_t gen = (localSnapshot != nullptr) ? localSnapshot->generation : 0ULL;
+
+            // Every block is told to the engine on its own, before the next one is looked at: a short sound in
+            // the first of two blocks is neither late nor lost. The engine only needs waking when a condition
+            // starts or stops being loud enough, or has lasted; it times the rest itself.
+            const auto publishBlock = [&](uint64_t durationUs) noexcept {
+                const mask::input::EngineBorrow borrow; // the reaction runs right here if the engine is parked
+                for (size_t b = 0U; b < 4U; ++b) {
+                    if ((freshBands & (1U << b)) != 0U) latestLevels.dbX100[b] = kSilenceFloorDbX100;
+                    sharedState_.audioPeakDbX100[b].store(latestLevels.dbX100[b], std::memory_order_release);
+                }
+                freshBands = 0U;
+                dsp.EvaluateConditions(localSnapshot.get(), latestLevels, durationUs, paused || suppressed, matchedBits);
+                if (!hasPublishedMatched || matchedBits != prevPublishedMatched || dsp.AboveBits() != prevAbove) {
+                    PublishMatchedBits(gen, matchedBits);
+                    prevPublishedMatched = matchedBits;
+                    prevAbove            = dsp.AboveBits();
+                    hasPublishedMatched  = true;
+                    mask::input::WakeEngine();
+                }
+            };
 
             const auto status = loopback.DrainPackets(
                 scratchMono,
@@ -1036,19 +1103,8 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
                         ? dsp.ProcessSilenceBlock(frames)
                         : dsp.ProcessMonoBlock(monoData, frames);
 
-                    for (size_t b = 0U; b < 4U; ++b) {
-                        sharedState_.audioPeakDbX100[b].store(latestLevels.dbX100[b], std::memory_order_release);
-                    }
-
-                    const uint64_t durUs = (static_cast<uint64_t>(frames) * 1'000'000ULL) /
-                                           (std::max<uint32_t>)(1U, loopback.SampleRateHz());
-                    dsp.EvaluateConditions(
-                        localSnapshot.get(),
-                        latestLevels,
-                        durUs,
-                        paused || suppressed,
-                        matchedBits
-                    );
+                    publishBlock((static_cast<uint64_t>(frames) * 1'000'000ULL) /
+                                 (std::max<uint32_t>)(1U, loopback.SampleRateHz()));
                 }
             );
 
@@ -1068,44 +1124,13 @@ void AudioTriggerEngine::WorkerLoop() noexcept {
                     const uint64_t silentUs   = (std::min)(nowUs - lastPacketUs, kMaxSilentStepUs);
                     const size_t silentFrames = static_cast<size_t>(sr * silentUs / 1'000'000ULL);
                     latestLevels              = dsp.ProcessSilenceBlock(silentFrames);
-                    for (size_t b = 0U; b < 4U; ++b) {
-                        sharedState_.audioPeakDbX100[b].store(latestLevels.dbX100[b], std::memory_order_release);
-                    }
-                    dsp.EvaluateConditions(
-                        localSnapshot.get(),
-                        latestLevels,
-                        silentUs,
-                        paused || suppressed,
-                        matchedBits
-                    );
+                    publishBlock(silentUs);
                     processedBlock = true;
                     lastPacketUs   = nowUs;
                 }
             }
 
             if (processedBlock) {
-                const uint64_t gen = (localSnapshot != nullptr) ? localSnapshot->generation : 0ULL;
-                const bool changed = !hasPublishedMatched || (matchedBits != prevPublishedMatched);
-                PublishMatchedBits(gen, matchedBits);
-                if (changed) {
-                    prevPublishedMatched = matchedBits;
-                    hasPublishedMatched  = true;
-                    mask::input::WakeEngine();
-                } else if (anyAudioPeakEnabled && !paused && !suppressed) {
-                    // Wake engine if any band crosses a rule's threshold even before persistence finishes
-                    for (const auto& cond : localSnapshot->conditions) {
-                        if (cond.kind != mask::rules::ConditionKind::AudioPeak) continue;
-                        const size_t b = (static_cast<size_t>(cond.audioBand) < 4U)
-                            ? static_cast<size_t>(cond.audioBand) : 0U;
-                        const int32_t thX100 = static_cast<int32_t>(
-                            std::llround(static_cast<double>(cond.audioThresholdDb) * 100.0));
-                        if (latestLevels.dbX100[b] >= thX100) {
-                            mask::input::WakeEngine();
-                            break;
-                        }
-                    }
-                }
-
                 if (previewOn) {
                     const uint64_t elapsedUs = QueryMonotonicUs() - tStartUs;
                     AudioMeterSnapshot meter{};

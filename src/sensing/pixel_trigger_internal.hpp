@@ -43,6 +43,7 @@
 #include <iterator>
 #include <memory>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace mask::triggers::pixel_internal {
@@ -67,19 +68,22 @@ inline void SafeRelease(T*& ptr) noexcept {
     return raw != 0;
 }
 
-[[nodiscard]] inline uint64_t QueryMonotonicUs() noexcept {
+[[nodiscard]] inline uint64_t QpcToUs(uint64_t ticks) noexcept {
     static const int64_t kQpf = []() noexcept {
         LARGE_INTEGER f{};
         QueryPerformanceFrequency(&f);
         return (f.QuadPart > 0) ? f.QuadPart : 10'000'000LL;
     }();
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const uint64_t ticks = static_cast<uint64_t>(now.QuadPart);
     const uint64_t freq  = static_cast<uint64_t>(kQpf);
     const uint64_t sec   = ticks / freq;
     const uint64_t rem   = ticks % freq;
     return sec * 1'000'000ULL + (rem * 1'000'000ULL) / freq;
+}
+
+[[nodiscard]] inline uint64_t QueryMonotonicUs() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return QpcToUs(static_cast<uint64_t>(now.QuadPart));
 }
 
 // =====================================================================================
@@ -238,8 +242,27 @@ public:
         return IsReady() && (slotIdx < outputCount_) && outputs_[slotIdx].valid && (outputs_[slotIdx].dup != nullptr);
     }
 
+    // When the frame being held was shown, on the QueryMonotonicUs clock; 0 if Windows did not say.
+    [[nodiscard]] uint64_t FrameShownUs(size_t slotIdx) const noexcept {
+        return slotIdx < outputCount_ && outputs_[slotIdx].presentQpc > 0
+            ? QpcToUs(static_cast<uint64_t>(outputs_[slotIdx].presentQpc)) : 0ULL;
+    }
+
     [[nodiscard]] bool LastFrameHadPixelChange(size_t slotIdx) const noexcept {
         return (slotIdx < outputCount_) && outputs_[slotIdx].lastFrameHadPixelChange;
+    }
+
+    // Reading the list of changed areas takes time. If a watched area changed in one frame it most likely changes in
+    // the next too: that frame is copied at once, and the list, which then only decides this again, is read
+    // while the graphics card works. Call with the frame still held.
+    void ExpectChange(size_t slotIdx, const RoiCopyRequest* areas, size_t count) noexcept {
+        if (slotIdx >= outputCount_ || !outputs_[slotIdx].lastFrameHadPixelChange) return;
+        auto& slot = outputs_[slotIdx];
+        if (slot.pendingListBytes != 0U) ReadChangedAreas(slotIdx, std::exchange(slot.pendingListBytes, 0U));
+        slot.changeExpected = false;
+        for (size_t i = 0U; i < count && !slot.changeExpected; ++i)
+            slot.changeExpected = DoesRectIntersectDirty(slotIdx, areas[i].screenLeft, areas[i].screenTop,
+                                                         areas[i].reqWidth, areas[i].reqHeight);
     }
 
     [[nodiscard]] bool DoesRectIntersectDirty(
@@ -284,6 +307,7 @@ public:
 
 private:
     static constexpr uint64_t kRetryBackoffUs = 1'000'000ULL;
+    static constexpr uint64_t kReadbackSpinUs = 1'500ULL;
 
     struct OutputSlot {
         IDXGIOutputDuplication* dup{nullptr};
@@ -298,9 +322,15 @@ private:
         bool                    lastFrameHadPixelChange{false};
         bool                    inSystemMemory{false};
         bool                    hasValidDirtyRects{false};
+        bool                    changeExpected{false}; // the last frame changed a watched area
+        UINT                    pendingListBytes{0};   // size of a list of changed areas not read yet
+        int64_t                 presentQpc{0};
     };
 
+    void ReadChangedAreas(size_t slotIdx, UINT listBytes) noexcept;
+
     [[nodiscard]] HRESULT MapStagingWithSpin(
+        size_t slotIdx,
         ID3D11Texture2D* tex,
         uint64_t spinBudgetUs,
         D3D11_MAPPED_SUBRESOURCE& outMapped
@@ -331,7 +361,6 @@ private:
     ID3D11DeviceContext*                context_{nullptr};
     ID3D11Texture2D*                    stagingTex_{nullptr};
     ID3D11Texture2D*                    atomicStagingTex_{nullptr};
-    ID3D11Query*                        readbackFence_{nullptr};
     DXGI_FORMAT                         stagingFormat_{DXGI_FORMAT_B8G8R8A8_UNORM};
     std::array<OutputSlot, kMaxMonitors> outputs_{};
     size_t                              outputCount_{0};
@@ -511,6 +540,24 @@ struct TriggerRuntime {
     uint8_t  lastLoupeMask[VisionAnalyzer::kGridCount]{};
 };
 
+// Tables behind RgbToLab, for the AVX2 version of it.
+struct LabTables {
+    const float* x[3];
+    const float* y[3];
+    const float* z[3];
+    const float* f;
+};
+[[nodiscard]] LabTables GetLabTables() noexcept;
+
+// AVX2 checks (pixel_trigger_avx2.cpp). TryMatchAvx2 is false when it cannot decide: ask AnalyzeCompiledRoi then.
+[[nodiscard]] bool HasAvx2Checks() noexcept;
+[[nodiscard]] bool TryMatchAvx2(const mask::runtime::CompiledScreenRoi& roi,
+                                const mask::runtime::CompiledRuleSnapshot* snap, const uint8_t* explicitTemplate,
+                                const PixelPatch& patch, int32_t centerX, int32_t centerY,
+                                VisionAnalyzer::VisionState& vs, bool& matched) noexcept;
+[[nodiscard]] bool AnyInRgbWindowAvx2(const uint32_t* first, int width, int height, uint32_t lower, uint32_t upper) noexcept;
+[[nodiscard]] bool RunAvx2ChecksSelfTest() noexcept;
+
 // Compiled headless rules only need the match bit. Keep the diagnostic
 // analyzer for preview, averages, baselines, and perceptual color spaces.
 struct RgbWindow {
@@ -548,6 +595,8 @@ struct RgbWindow {
         const int x1 = std::clamp(cx+radius, 0, patch.width-1);
         const int y0 = std::clamp(cy-radius, 0, patch.height-1);
         const int y1 = std::clamp(cy+radius, 0, patch.height-1);
+        if (radius >= 7 && HasAvx2Checks()) // no quicker for the small areas most flows use
+            return AnyInRgbWindowAvx2(patch.pixels + y0*kPatchSize + x0, x1-x0+1, y1-y0+1, lower, upper);
         for (int row = y0; row <= y1; ++row) {
             const auto* pixels = patch.pixels + row*kPatchSize;
             int col = x0;
@@ -576,6 +625,7 @@ struct CompiledRoiRuntime {
     bool     reactionPending{false};
     uint64_t reanchorAtUs{0};
     uint64_t reactionFireAtUs{0};
+    uint64_t frameUs{0}; // when the frame being checked was shown; 0 if unknown
     uint64_t prngState{0xD1B54A32D192ED03ULL};
     uint64_t triggersFired{0};
     uint32_t lastPipelineUs{0};

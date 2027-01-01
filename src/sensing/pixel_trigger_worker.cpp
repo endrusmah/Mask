@@ -14,6 +14,8 @@ using namespace pixel_internal;
 
 namespace {
 
+constexpr uint64_t kDueSpinUs = 700ULL;
+
 void PushAuxCommandToShared(
     mask::core::EngineSharedState& sharedState,
     const mask::core::AuxOutputCommand& cmd
@@ -212,6 +214,8 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
     monJobs.reserve(mask::runtime::kMaxScreenRoiSensors + mask::core::kMaxColorTriggers + 1);
     std::vector<DxgiDesktopCapture::RoiCopyRequest> batchReqs;
     batchReqs.reserve(monJobs.capacity());
+    std::array<std::vector<DxgiDesktopCapture::RoiCopyRequest>, kMaxMonitors> watched; // every area looked at
+    for (auto& areas : watched) areas.reserve(monJobs.capacity());
 
     struct CompiledRoiDispatchInfo {
         bool    armed{false};
@@ -671,8 +675,34 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             }
         }
 
+        // Tells the engine which conditions match, if that changed. Runs as soon as one monitor's conditions are
+        // decided: the press goes out before the next monitor, the preview and giving the frame back.
+        const auto publishRois = [&]() noexcept {
+            if (holder == nullptr || localSnapshot == nullptr || roiRuntimes.empty()) return;
+            std::array<uint64_t, 4> matchedBits{};
+            if (!paused && !suppressed) {
+                for (size_t r = 0U; r < nRois; ++r) {
+                    if (roiRuntimes[r].publishedMatched) {
+                        const uint32_t roiIdx = localSnapshot->screenRois[r].roiIndex;
+                        if (roiIdx < mask::runtime::kMaxScreenRoiSensors) {
+                            matchedBits[roiIdx >> 6U] |= (1ULL << (roiIdx & 63U));
+                        }
+                    }
+                }
+            }
+            if (!hasPublishedRoiBits || matchedBits != prevPublishedRoiBits) {
+                const mask::input::EngineBorrow borrow;
+                holder->PublishScreenRoiStates(localSnapshot->generation, matchedBits.data(), matchedBits.size());
+                prevPublishedRoiBits = matchedBits;
+                hasPublishedRoiBits  = true;
+                mask::input::WakeEngine();
+            }
+        };
+
         const bool useBlockingDxgi = (anyArmed && !paused && neededMonitorCount == 1 && !anyDelaySoon);
         bool dxgiBlockedThisPass   = false;
+        std::array<size_t, kMaxMonitors> heldFrames;
+        heldFrames.fill(kMaxMonitors);
 
         for (int m = 0; m < monitorCount; ++m) {
             const size_t mu = static_cast<size_t>(m);
@@ -701,6 +731,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
 
             monJobs.clear();
             batchReqs.clear();
+            watched[mu].clear();
 
             auto computeCompiledPatchBounds = [&](
                 const mask::runtime::CompiledScreenRoi& roi,
@@ -798,6 +829,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     }
                 }
                 monJobs.push_back(job);
+                watched[mu].push_back({pLeft, pTop, pW, pH, static_cast<uint8_t>(m), nullptr});
             };
 
             // 1. Collect capture jobs on this monitor
@@ -853,7 +885,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                         dxgiSlotIdx, batchReqs.data(), batchReqs.size()
                     );
                 }
-                dxgi.ReleaseAcquiredFrame(dxgiSlotIdx);
+                heldFrames[mu] = dxgiSlotIdx; // given back after the press: that call can take tens of microseconds
                 if (!batchOk) {
                     for (auto& job : monJobs) {
                         if (job.dxgiBatchQueued) {
@@ -897,6 +929,8 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             if (!batchReqs.empty()) (void)CaptureGdiBatch(gdi, batchReqs.data(), batchReqs.size());
 
             // 4. CPU color / template evaluation
+            const uint64_t shownUs = (status == DxgiDesktopCapture::AcquireStatus::FrameReady)
+                ? dxgi.FrameShownUs(dxgiSlotIdx) : 0ULL;
             for (const auto& job : monJobs) {
                 if (job.sharedCapture) {
                     // The root job was captured earlier in this pass. Copy only this
@@ -981,6 +1015,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     rts.cachedDecision = info.armed && !suppressed && rts.cachedPatch.valid && !info.isPreviewTarget;
                     rts.decisionX = info.screenX;
                     rts.decisionY = info.screenY;
+                    rts.frameUs   = shownUs;
                     EvaluateCompiledRoiSlot(
                         roi,
                         localSnapshot.get(),
@@ -1003,6 +1038,7 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                         rts.avgPipelineUs  = (rts.avgPipelineUs == 0U) ? pipeUs : ((rts.avgPipelineUs * 7U + pipeUs) / 8U);
                     }
                 } else {
+                    publishRois(); // the preview's own check is always the last job
                     EvaluateCompiledRoiSlot(
                         localPreviewDirectRoi,
                         localSnapshot.get(),
@@ -1028,29 +1064,14 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
                     }
                 }
             }
+            publishRois();
         }
 
-        // Publish debounced ScreenRoi bitmask to CompiledSnapshotHolder
-        if (holder != nullptr && localSnapshot != nullptr && !roiRuntimes.empty()) {
-            std::array<uint64_t, 4> matchedBits{};
-            if (!paused && !suppressed) {
-                for (size_t r = 0U; r < nRois; ++r) {
-                    if (roiRuntimes[r].publishedMatched) {
-                        const uint32_t roiIdx = localSnapshot->screenRois[r].roiIndex;
-                        if (roiIdx < mask::runtime::kMaxScreenRoiSensors) {
-                            matchedBits[roiIdx >> 6U] |= (1ULL << (roiIdx & 63U));
-                        }
-                    }
-                }
-            }
-            const bool changed = !hasPublishedRoiBits || (matchedBits != prevPublishedRoiBits);
-            if (changed) {
-                const mask::input::EngineBorrow borrow;
-                holder->PublishScreenRoiStates(localSnapshot->generation, matchedBits.data(), matchedBits.size());
-                prevPublishedRoiBits = matchedBits;
-                hasPublishedRoiBits  = true;
-                mask::input::WakeEngine();
-            }
+        publishRois(); // also when no monitor was looked at
+        for (size_t m = 0U; m < kMaxMonitors; ++m) {
+            if (heldFrames[m] >= kMaxMonitors) continue;
+            captures[m].ExpectChange(heldFrames[m], watched[m].data(), watched[m].size());
+            captures[m].ReleaseAcquiredFrame(heldFrames[m]);
         }
 
         // Publish 15x15 live preview snapshot via lock-free seqlock
@@ -1155,6 +1176,20 @@ void PixelTriggerEngine::WorkerLoop() noexcept {
             }
         } else if ((anyLegacyEnabled || anyCompiledRoiEnabled) && !paused && !previewOn) {
             waitUs = 4'000U;
+        }
+        // A delayed press is due soon: a timer can be half a millisecond late, so stay awake for the last stretch.
+        if (anyDelaySoon) {
+            uint64_t dueUs = ~0ULL;
+            for (const auto& rts : roiRuntimes) {
+                if (rts.reactionPending) dueUs = (std::min)(dueUs, rts.reactionFireAtUs);
+            }
+            const uint64_t fromUs = QueryMonotonicUs();
+            if (dueUs != ~0ULL && dueUs <= fromUs + kDueSpinUs) {
+                while (QueryMonotonicUs() < dueUs && !stopRequested_.load(std::memory_order_relaxed)) _mm_pause();
+                continue;
+            }
+            // Until then look for new frames at the usual pace, but wake early enough for that stretch.
+            if (dueUs != ~0ULL) waitUs = static_cast<uint32_t>((std::min<uint64_t>)(waitUs, dueUs - fromUs - kDueSpinUs));
         }
         WaitForNextTick(waitTimer, waitUs);
     }

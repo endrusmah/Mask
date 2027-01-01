@@ -104,6 +104,7 @@ bool RunVisionBenchmark() noexcept {
 // =====================================================================================
 
 bool PixelTriggerEngine::RunTriggerSelfTest(double& outAvgUs) noexcept {
+    if (!RunAvx2ChecksSelfTest()) return false;
     // Overlap, negative virtual desktop coordinates, disjoint tiles and
     // independent monitors. Every output must retain its own pixel origin.
     {

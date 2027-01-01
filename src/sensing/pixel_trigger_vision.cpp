@@ -119,6 +119,11 @@ struct LabLut {
 
 } // namespace
 
+LabTables GetLabTables() noexcept {
+    const LabLut& t = GetLabLut();
+    return {{t.xR, t.xG, t.xB}, {t.yR, t.yG, t.yB}, {t.zR, t.zG, t.zB}, t.fLut};
+}
+
 // ---- VisionAnalyzer ------------------------------------------------------------------
 
 VisionAnalyzer::VisionResult VisionAnalyzer::AnalyzeRgbLoupe(const mask::core::ColorTriggerConfig& cfg,
@@ -986,6 +991,9 @@ void EvaluateCompiledRoiSlot(
         if (!rts.rgb.ready) rts.rgb.Prepare(roi);
         rts.vision.hasBaseline = false;
         vRes.matched = rts.rgb.Matches(patch, sx, sy, (std::min<int>)(roi.radiusPx, kMaxZoneRadius));
+    } else if (armed && !suppressed && patch.valid && !outLoupeMask15x15 &&
+               TryMatchAvx2(roi, snap, explicitTemplatePtr, patch, sx, sy, rts.vision, vRes.matched)) {
+        // Decided; without a preview nobody reads the average or the distance.
     } else {
         vRes = VisionAnalyzer::AnalyzeCompiledRoi(roi, snap, explicitTemplatePtr, patch,
                                                   sx, sy, armed, rts.vision, outLoupeMask15x15);
@@ -1034,11 +1042,14 @@ void EvaluateCompiledRoiSlot(
                     const uint64_t span = (hi >= lo) ? (hi - lo + 1ULL) : 1ULL;
                     chosenUs            = lo + (NextReactionPrng(rts.prngState) % span);
                 }
-                if (chosenUs == 0ULL) {
+                // The delay counts from when the frame was shown, not from when it had been read back.
+                const uint64_t shownUs = (rts.frameUs != 0ULL && rts.frameUs <= evalUs && evalUs - rts.frameUs < 50'000ULL)
+                    ? rts.frameUs : evalUs;
+                if (shownUs + chosenUs <= evalUs) {
                     publishNow();
                 } else {
                     rts.reactionPending  = true;
-                    rts.reactionFireAtUs = evalUs + chosenUs;
+                    rts.reactionFireAtUs = shownUs + chosenUs;
                 }
             } else if (evalUs >= rts.reactionFireAtUs) {
                 publishNow();
