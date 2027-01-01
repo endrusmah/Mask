@@ -16,6 +16,8 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"Mask rule worker");
     auto& slot = workers_[slotIdx];
     uint32_t seenCmdGen = 0U;
+    bool justWorked = false;
+    const uint64_t lingerTsc = timingEngine_.MicrosecondsToTsc(50ULL);
     // Boosted for good: a sleeping thread costs nothing, while boosting it after a trigger arrived
     // roughly doubled the time to the first click after a pause.
     const HANDLE mmcss = mask::timing::TimingEngine::BoostThreadToProAudio();
@@ -24,6 +26,17 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         const uint32_t curCmdGen = slot.commandGen.load(std::memory_order_acquire);
         if (curCmdGen == seenCmdGen) {
             if (slot.wakeEvent != nullptr) {
+                // Right after a job, max precision looks for the next one a moment longer: a launch that comes in
+                // time needs no wake. Once only, so an idle worker still sleeps.
+                if (std::exchange(justWorked, false) && sharedState_.spinPolicy.load(std::memory_order_relaxed) == 1U) {
+                    const uint64_t start = mask::timing::TimingEngine::ReadTsc();
+                    while (slot.commandGen.load(std::memory_order_acquire) == seenCmdGen &&
+                           !slot.stopRequested.load(std::memory_order_relaxed) &&
+                           mask::timing::TimingEngine::ReadTsc() - start < lingerTsc) {
+                        _mm_pause();
+                    }
+                    continue;
+                }
                 // Say so, then look again. WakeWorkers publishes the job, then looks at `parked`. With both
                 // sides seq_cst at least one sees the other, so no job is left waiting.
                 slot.parked.store(true, std::memory_order_seq_cst);
@@ -97,6 +110,7 @@ void ParallelRuleScheduler::WorkerThreadLoop(size_t slotIdx) noexcept {
         }
 
         FreeWorkerSlot(slotIdx);
+        justWorked = true;
     }
 
     mask::timing::TimingEngine::RevertThreadProAudio(mmcss);
