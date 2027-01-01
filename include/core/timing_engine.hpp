@@ -158,6 +158,14 @@ private:
         return (high << 32) | (low >> 32);
     }
 
+    // Eases off the core between looks at the clock, except in the last stretch, where a pause (about 20 ns)
+    // would be most of the error.
+    __forceinline void RelaxUntil(uint64_t targetTsc, uint64_t nowTsc) const noexcept {
+        if (targetTsc - nowTsc > finalStretchTsc_) {
+            _mm_pause();
+        }
+    }
+
     [[nodiscard]] static uint64_t ComputeFixedQ32Ratio(uint64_t numerator, uint64_t denominator, uint64_t fallback) noexcept;
     void UpdateSpinLead(uint64_t lateTsc) noexcept;
 
@@ -168,6 +176,8 @@ private:
     uint64_t minSpinLeadTsc_{450'000ULL};
     uint64_t maxSpinLeadTsc_{6'000'000ULL};
     uint64_t leadMarginTsc_{300'000ULL};
+    uint64_t finalStretchTsc_{600ULL};
+    uint64_t quietStretchTsc_{9'000ULL};
     uint64_t minSleepTsc_{300'000ULL};
     uint64_t lateEmaTsc_{1'200'000ULL};
     HANDLE   mmcssHandle_{nullptr};

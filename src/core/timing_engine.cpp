@@ -133,9 +133,8 @@ void TimingEngine::CalibrateTscFrequency() noexcept {
     // Precompute threshold constants in TSC cycles
     sleepThresholdTsc_  = NanosecondsToTsc(1'500'000ULL); // 1.5 ms
     spinLeadTimeTsc_    = NanosecondsToTsc(1'000'000ULL); // 1.0 ms (adapts downward at runtime)
-    minSpinLeadTsc_     = NanosecondsToTsc(150'000ULL);   // 150 us
-    maxSpinLeadTsc_     = NanosecondsToTsc(2'000'000ULL); // 2 ms
-    leadMarginTsc_      = NanosecondsToTsc(100'000ULL);   // 100 us safety margin
+    finalStretchTsc_    = NanosecondsToTsc(200ULL);
+    quietStretchTsc_    = NanosecondsToTsc(3'000ULL);
     minSleepTsc_        = NanosecondsToTsc(100'000ULL);   // don't bother sleeping for < 100 us
     lateEmaTsc_         = NanosecondsToTsc(400'000ULL);
     spinPolicyApplied_  = false;
@@ -249,7 +248,7 @@ uint64_t TimingEngine::WaitUntilTsc(uint64_t targetTsc) noexcept {
     // Phase B: Sub-millisecond deterministic spin-wait with _mm_pause()
     nowTsc = ReadTsc();
     while (nowTsc < targetTsc) {
-        _mm_pause();
+        RelaxUntil(targetTsc, nowTsc);
         nowTsc = ReadTsc();
     }
 
@@ -319,7 +318,7 @@ bool TimingEngine::WaitUntilTscOrEvent(
         if (wakeSeq != nullptr && wakeSeq->load(std::memory_order_acquire) != expectedWakeSeq) {
             return false;
         }
-        _mm_pause();
+        RelaxUntil(targetTsc, nowTsc);
         nowTsc = ReadTsc();
     }
     if (wakeSeq != nullptr && wakeSeq->load(std::memory_order_acquire) != expectedWakeSeq) {
@@ -386,13 +385,15 @@ bool TimingEngine::WaitUntilTscOrCancel(
         if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
             return false;
         }
-        if (wakeEvent != nullptr && (cancelSeq == nullptr || (spinIter & 0xFFU) == 0U)) {
+        // The check is a system call of a few hundred nanoseconds: never start one that could end past the target.
+        if (wakeEvent != nullptr && targetTsc - nowTsc > quietStretchTsc_ &&
+            (cancelSeq == nullptr || (spinIter & 0xFFU) == 0U)) {
             if (WaitForSingleObject(wakeEvent, 0) == WAIT_OBJECT_0) {
                 return false;
             }
         }
         ++spinIter;
-        _mm_pause();
+        RelaxUntil(targetTsc, nowTsc);
         nowTsc = ReadTsc();
     }
     if (cancelSeq != nullptr && cancelSeq->load(std::memory_order_acquire) != expectedSeq) {
