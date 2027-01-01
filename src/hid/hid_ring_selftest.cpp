@@ -252,6 +252,12 @@ bool NativeHidTransport::RunRingStress(uint64_t frames, bool verbose) noexcept {
             auto owner = std::make_unique<NativeHidTransport>();
             auto& t = *owner;
             if (!t.InitializeLoopbackBench(true)) return Fail("stress: transport");
+            // Only the mouse lane has a simulated driver here; closing the other two keeps stops from
+            // waiting on unread one-frame sections (kReleaseWaitUs each).
+            AcquireSRWLockExclusive(&t.lifecycleLock_);
+            t.CloseSlotLocked(t.slots_[1]);
+            t.CloseSlotLocked(t.slots_[2]);
+            ReleaseSRWLockExclusive(&t.lifecycleLock_);
             auto& slot = t.slots_[0];
             auto& ack = *const_cast<HIDMaestroSharedAck*>(slot.ackView);
             if (!slot.ring.Open(nullptr, 0U - static_cast<uint32_t>(total / 2ULL))) return Fail("stress: ring");
@@ -357,6 +363,12 @@ bool NativeHidTransport::RunRingStress(uint64_t frames, bool verbose) noexcept {
                     stops ? ", stopping" : "", static_cast<unsigned long long>(sent), static_cast<unsigned long long>(received),
                     static_cast<unsigned long long>(neutrals), static_cast<unsigned long long>(stopped), static_cast<unsigned long long>(lost), static_cast<unsigned long long>(wrong),
                     restarts, static_cast<unsigned long long>(peak), seconds);
+                if (!ok) {
+                    std::printf("    detail: sentEdges=%llu accepted=%llu unaccepted=%u pending=%u missing=%llu floor=%llu\n",
+                        static_cast<unsigned long long>(slot.sentEdges.load()), static_cast<unsigned long long>(accepted),
+                        slot.unacceptedEdges.load(), slot.ring.Pending(), static_cast<unsigned long long>(missing),
+                        static_cast<unsigned long long>(floor));
+                }
             }
             if (!ok) return Fail("stress");
         }
