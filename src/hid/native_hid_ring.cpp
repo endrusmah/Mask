@@ -182,7 +182,8 @@ bool NativeHidTransport::WriteRingFrameLocked(
         }
     } else {
         const auto before = slot.lastState;
-        result = WaitForRoomLocked(slot, edges, wait);
+        uint64_t checkedTsc = 0ULL;
+        result = WaitForRoomLocked(slot, edges, wait, checkedTsc);
         if (!ring.InUse()) {
             edges = DiffEdges(slot, roleIdx, ext, extLen, nullptr, 0);
             return false;
