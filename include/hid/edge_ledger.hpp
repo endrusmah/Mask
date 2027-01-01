@@ -24,6 +24,11 @@ public:
     // Windows side. Returns false for an edge nothing was waiting for (such as a typematic repeat).
     bool OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept;
 
+    // The frame `seq` was dropped on purpose before the driver delivered it: its edges are lost, now.
+    void Discard(uint32_t seq) noexcept;
+    // The frame arrived, but this edge in it changed nothing, so Windows will never report it.
+    bool Withdraw(uint8_t code, bool down, uint32_t seq) noexcept;
+
     struct Arrival {
         uint64_t tsc{0};      // last report of this change; 0 while one is on its way, 1 if never reported
         uint64_t usualTsc{0}; // how long a report normally takes

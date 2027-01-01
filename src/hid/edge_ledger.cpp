@@ -112,6 +112,30 @@ bool EdgeLedger::OnObserved(uint8_t code, bool down, uint64_t nowTsc) noexcept {
     return true;
 }
 
+void EdgeLedger::Discard(uint32_t seq) noexcept {
+    if (Outstanding() == 0U) return;
+    const Guard g(guard_);
+    for (uint32_t i = head_; i != tail_; ++i) {
+        Entry& e = ring_[i % kCapacity];
+        if (e.open && e.seq == seq) LoseLocked(e, false);
+    }
+    TrimLocked();
+}
+
+bool EdgeLedger::Withdraw(uint8_t code, bool down, uint32_t seq) noexcept {
+    if (Outstanding() == 0U) return false;
+    const Guard g(guard_);
+    for (uint32_t i = head_; i != tail_; ++i) {
+        Entry& e = ring_[i % kCapacity];
+        if (!e.open || e.seq != seq || e.code != code || e.down != down) continue;
+        CloseLocked(e);
+        confirmable_.fetch_sub(1ULL, std::memory_order_relaxed);
+        TrimLocked();
+        return true;
+    }
+    return false;
+}
+
 EdgeLedger::Arrival EdgeLedger::ArrivalOf(uint8_t code, bool down) noexcept {
     const Guard g(guard_);
     Arrival out{arrivedTsc_[code * 2U + (down ? 1U : 0U)], usualTsc_, usualTsc_ + 4U * spreadTsc_};
@@ -172,15 +196,20 @@ bool EdgeLedger::RunEdgeLedgerSelfTest() noexcept {
     l.Expire(80, 20);
     if (!is(6, 2, 0) || !l.OnObserved(8, true, 90) || !is(7, 1, 0)) return false;
     if (l.OnObserved(9, false, 91) || !is(7, 1, 0)) return false; // nobody sent this
+    // Dropped before the driver had it: lost at once. A release of a key that never went down: neither.
+    l.OnSent(10, true, 16, 95);
+    l.OnSent(10, false, 18, 96);
+    l.Discard(16);
+    if (!is(7, 2, 1) || !l.Withdraw(10, false, 18) || l.Withdraw(10, false, 18) || !is(7, 2, 0)) return false;
     // Overfilling drops the oldest into "lost", never out of the count.
     for (uint32_t i = 0; i < kCapacity + 4U; ++i) l.OnSent(1, (i & 1U) == 0U, 100U + 2U * i, 100U);
-    if (!is(7, 5, kCapacity) || l.Confirmable() != 7U + 1U + kCapacity + 4U) return false;
+    if (!is(7, 6, kCapacity) || l.Confirmable() != 7U + 2U + kCapacity + 4U) return false;
     // A release report goes missing: the next press is a press, not a repeat, and nothing stays shifted.
     l.Reset(5);
     l.OnSent(4, true, 2, 10);
     l.OnSent(4, false, 4, 11);
     l.OnSent(4, true, 6, 12);
-    return l.OnObserved(4, true, 13) && l.OnObserved(4, true, 15) && l.Outstanding() == 0U && l.Lost() == 6U &&
+    return l.OnObserved(4, true, 13) && l.OnObserved(4, true, 15) && l.Outstanding() == 0U && l.Lost() == 7U &&
         l.ArrivalOf(4, true).tsc == 15U;
 }
 
